@@ -17,6 +17,7 @@
 use crate::error::Error;
 use crate::renderer::arc::render_arc;
 use crate::renderer::debug::DebugActions;
+use crate::renderer::pictures;
 use crate::renderer::image::create_texture;
 use crate::renderer::image::create_texture_from_ktx;
 use crate::renderer::image::draw_image_texture;
@@ -84,6 +85,8 @@ pub struct ImpellerRenderer {
     width: u32,
     height: u32,
     typography_context: impeller::TypographyContext,
+    /// The pictures of the last frame, drawn again while their content is the same.
+    pictures: pictures::PictureCache<impeller::DisplayList>,
     dpi: f32,
     display_rotation: DisplayRotation,
     screenshot: Option<Vec<u8>>,
@@ -169,6 +172,7 @@ impl Default for ImpellerRenderer {
             width: 0,
             height: 0,
             typography_context: impeller::TypographyContext::default(),
+            pictures: pictures::PictureCache::default(),
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::default(),
             screenshot: None,
@@ -215,6 +219,7 @@ impl ImpellerRenderer {
             width: 0,
             height: 0,
             typography_context: impeller::TypographyContext::new(),
+            pictures: pictures::PictureCache::default(),
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::CW0,
             screenshot: None,
@@ -504,8 +509,47 @@ impl Renderer for ImpellerRenderer {
         );
 
         let build_span = tracing::info_span!("build ImpellerDisplayList").entered();
+        // The builders: the frame's, and one per picture being recorded (display_list
+        // BeginPicture). A picture kept from an earlier frame is drawn from the cache and its
+        // entries are skipped (`skipping`: its id and the depth of pictures nested in it).
+        let mut builders = vec![dlb];
+        let mut open_pictures: Vec<(u32, u64)> = Vec::new();
+        let mut skipping: Option<(u32, usize)> = None;
         for entry in display_list {
+            if let Some((skipped_id, depth)) = skipping.as_mut() {
+                match &entry.appearance {
+                    DisplayListAppearance::BeginPicture { .. } => *depth += 1,
+                    DisplayListAppearance::EndPicture { id } if *depth == 0 && id == skipped_id => {
+                        skipping = None;
+                    }
+                    DisplayListAppearance::EndPicture { .. } => *depth -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            let dlb = builders.last_mut().expect("the frame's builder");
             match &entry.appearance {
+                DisplayListAppearance::BeginPicture { id, content_hash } => {
+                    if let Some(picture) = self.pictures.get(*id, *content_hash) {
+                        dlb.draw_display_list(picture, 1.0);
+                        skipping = Some((*id, 0));
+                    } else {
+                        open_pictures.push((*id, *content_hash));
+                        builders.push(DisplayListBuilder::new(None));
+                    }
+                }
+                DisplayListAppearance::EndPicture { id } => {
+                    let Some((open_id, content_hash)) = open_pictures.pop() else {
+                        log::error!("EndPicture {id} without BeginPicture");
+                        continue;
+                    };
+                    if open_id != *id {
+                        log::error!("EndPicture {id} closes picture {open_id}");
+                    }
+                    let recorded = builders.pop().expect("the picture's builder");
+                    let picture = self.pictures.insert(open_id, content_hash, recorded.create_display_list());
+                    builders.last_mut().expect("the frame's builder").draw_display_list(picture, 1.0);
+                }
                 DisplayListAppearance::PushTransform3D { transform, .. } => {
                     dlb.save();
                     let t = squoosh_transform_2_impeller_rowmatrix4(transform);
@@ -517,7 +561,7 @@ impl Renderer for ImpellerRenderer {
                 }
                 DisplayListAppearance::PushClipRegion { clip_region, .. } => {
                     dlb.save();
-                    self.debug_actions.draw_clip_region(&mut dlb, clip_region);
+                    self.debug_actions.draw_clip_region(dlb, clip_region);
                     match clip_region {
                         ClipRegion::Rect { rect, .. } => {
                             dlb.clip_rect(
@@ -575,11 +619,11 @@ impl Renderer for ImpellerRenderer {
                     dlb.restore();
                 }
                 DisplayListAppearance::Rect { rect, style } => {
-                    render_rect(&mut dlb, &squoosh_rect_2_impeller(rect), style, &self.resources);
+                    render_rect(dlb, &squoosh_rect_2_impeller(rect), style, &self.resources);
                 }
                 DisplayListAppearance::RoundedRect { corner_radius, style, rect, .. } => {
                     render_rounded_rect(
-                        &mut dlb,
+                        dlb,
                         &squoosh_rect_2_impeller(rect),
                         corner_radius,
                         style,
@@ -588,7 +632,7 @@ impl Renderer for ImpellerRenderer {
                 }
                 DisplayListAppearance::Text { text, style, area } => {
                     render_text(
-                        &mut dlb,
+                        dlb,
                         &self.typography_context,
                         text,
                         style,
@@ -598,7 +642,7 @@ impl Renderer for ImpellerRenderer {
                 }
                 DisplayListAppearance::StyledText { text, style, area } => {
                     render_styled_text(
-                        &mut dlb,
+                        dlb,
                         &self.typography_context,
                         text,
                         style,
@@ -609,7 +653,7 @@ impl Renderer for ImpellerRenderer {
                 DisplayListAppearance::Path { path, stroke, style } => {
                     let rect = bounds_as_size(entry);
                     render_path(
-                        &mut dlb,
+                        dlb,
                         &self.resources,
                         &rect,
                         path,
@@ -621,7 +665,7 @@ impl Renderer for ImpellerRenderer {
                 DisplayListAppearance::VectorRect { path, stroke, style, .. } => {
                     let rect = bounds_as_size(entry);
                     render_path(
-                        &mut dlb,
+                        dlb,
                         &self.resources,
                         &rect,
                         path,
@@ -645,7 +689,7 @@ impl Renderer for ImpellerRenderer {
                     // If there are pre-computed paths to draw for this Arc, just draw them.
                     if !path.is_empty() || !stroke.is_empty() {
                         render_path(
-                            &mut dlb,
+                            dlb,
                             &self.resources,
                             &rect,
                             path,
@@ -655,7 +699,7 @@ impl Renderer for ImpellerRenderer {
                         );
                     } else {
                         render_arc(
-                            &mut dlb,
+                            dlb,
                             &self.resources,
                             &rect,
                             style,
@@ -683,7 +727,7 @@ impl Renderer for ImpellerRenderer {
 
                     if let Some(image) = image {
                         draw_image_texture(
-                            &mut dlb,
+                            dlb,
                             width,
                             height,
                             &squoosh_rect_2_impeller(&entry.bounds),
@@ -738,7 +782,13 @@ impl Renderer for ImpellerRenderer {
         }
         drop(build_span);
 
+        let kept = self.pictures.end_frame();
+        log::trace!("pictures kept for the next frame: {kept}");
         let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
+        let dlb = builders.pop().expect("the frame's builder");
+        if !builders.is_empty() {
+            log::error!("{} pictures without EndPicture", builders.len());
+        }
         let dl = dlb.create_display_list();
         if let Some(surface) = &mut self.impeller_surface {
             surface.draw_display_list(&dl);
@@ -847,6 +897,8 @@ impl Renderer for ImpellerRenderer {
         self.dpi = dpi;
         self.width = width;
         self.height = height;
+        // recorded for the old surface and transforms
+        self.pictures.clear();
 
         // Resize the Impeller surface.
         let size = ImpellerISize { width: self.width as i64, height: self.height as i64 };

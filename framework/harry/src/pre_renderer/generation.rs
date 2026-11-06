@@ -21,6 +21,8 @@ use crate::pre_renderer::meters::{
 use crate::pre_renderer::PreRenderer;
 use customizations::render_customizations::RenderCustomizations;
 use customizations::Customized;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use display_list::ClipRegion;
 use display_list::DisplayList;
 use display_list::DisplayListEntry;
@@ -71,6 +73,7 @@ impl<'a> PreRenderer<'a> {
         view: &SquooshView,
         parent_absolute_bounds: Option<Rect>,
     ) {
+        let mut pictures = Vec::new();
         self.generate_dl_recursive(
             dl,
             view,
@@ -78,18 +81,20 @@ impl<'a> PreRenderer<'a> {
             &self.customizations.clone(),
             0,
             parent_absolute_bounds,
+            &mut pictures,
         );
     }
 
     #[allow(clippy::too_many_arguments)]
     fn generate_dl_recursive(
         &mut self,
-        dl: &mut DisplayList,
+        outer_dl: &mut DisplayList,
         view: &SquooshView,
         parent: Option<&SquooshView>,
         customizations: &RenderCustomizations,
         level: i32,
         parent_absolute_bounds: Option<Rect>,
+        pictures: &mut Vec<DefaultHasher>,
     ) {
         // the style of this frame: customizations and animation applied
         let style = view.drawn_style();
@@ -159,20 +164,41 @@ impl<'a> PreRenderer<'a> {
 
         // We provide lots of debug information during display list build.
         log::trace!("PUSH transform3D: {:?} at level {}.", matrix.clone(), level);
-        dl.push(DisplayListEntry {
+        outer_dl.push(DisplayListEntry {
             bounds,
             absolute_bounds,
             appearance: DisplayListAppearance::PushTransform3D { transform: matrix.clone(), level },
             name: get_name!(format!("{}_PushTransform", view_name), false),
             interactive: false,
         });
-        trailing_entries.push(DisplayListEntry {
+        let pop_transform = DisplayListEntry {
             bounds,
             absolute_bounds,
             appearance: DisplayListAppearance::PopTransform3D { level },
             name: get_name!(format!("{}_PopTransform", view_name), false),
             interactive: false,
-        });
+        };
+
+        // A picture: the subtree drawn in its own coordinates (the transform above is outside),
+        // so the renderer keeps it and draws it from what it kept while its content is the
+        // same, wherever it moved to (display_list BeginPicture). Pictures are the widgets
+        // (the children of the root) and the rows of lists (clones, moved by position
+        // overrides when a list scrolls); a moving node inside a picture changes only the
+        // picture it is in.
+        let is_picture = level == 1 || view_name.contains("@$List-");
+        let mut picture = DisplayList::new();
+        let dl: &mut DisplayList = if is_picture { &mut picture } else { outer_dl };
+        if is_picture {
+            pictures.push(DefaultHasher::new());
+        }
+        // What this node draws, into the hash of every picture it is in: the view's drawn
+        // version (its drawn style, text and bounds, squoosh) and the customizations the
+        // entries below read. Cheaper than hashing the entries, and exact as long as the
+        // entries are made from these alone.
+        let node_hash = node_content_hash(view, view_customization, !is_picture);
+        for hasher in pictures.iter_mut() {
+            node_hash.hash(hasher);
+        }
 
         // Check for a rotation-style meter customization here.
         if let Some(xform) = maybe_get_rotation_meter(style, view_customization) {
@@ -570,6 +596,7 @@ impl<'a> PreRenderer<'a> {
                 child_customization.unwrap_or(customizations),
                 level + 1,
                 Some(absolute_bounds),
+                pictures,
             );
 
             if child_customization.is_some() {
@@ -617,7 +644,53 @@ impl<'a> PreRenderer<'a> {
         while let Some(entry) = trailing_entries.pop() {
             dl.push(entry);
         }
+        if is_picture {
+            let id = view.unique_id();
+            let content_hash = pictures.pop().expect("the picture's hasher").finish();
+            outer_dl.push(DisplayListEntry {
+                bounds,
+                absolute_bounds,
+                appearance: DisplayListAppearance::BeginPicture { id, content_hash },
+                name: get_name!(format!("{}_BeginPicture", view_name), false),
+                interactive: false,
+            });
+            outer_dl.append(&mut picture);
+            outer_dl.push(DisplayListEntry {
+                bounds,
+                absolute_bounds,
+                appearance: DisplayListAppearance::EndPicture { id },
+                name: get_name!(format!("{}_EndPicture", view_name), false),
+                interactive: false,
+            });
+        }
+        outer_dl.push(pop_transform);
     }
+}
+
+/// The hash of what `view` draws: its drawn version (squoosh: drawn style, text, layout
+/// bounds; a new number on every change) and the customizations the display list reads for
+/// it (visibility, opacity, meter value, position, debug outline; a position override of a
+/// picture's own root is outside its picture, so it is not here).
+fn node_content_hash(
+    view: &SquooshView,
+    customization: Option<&impl Customized>,
+    with_position: bool,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    view.unique_id().hash(&mut hasher);
+    view.drawn_version().hash(&mut hasher);
+    customization.get_visibility().hash(&mut hasher);
+    customization.get_opacity().map(f32::to_bits).hash(&mut hasher);
+    customization.get_meter_value().map(f32::to_bits).hash(&mut hasher);
+    customization.get_background_clear().hash(&mut hasher);
+    if with_position {
+        if let Some(position) = customization.get_node_position_override() {
+            position.x().map(f32::to_bits).hash(&mut hasher);
+            position.y().map(f32::to_bits).hash(&mut hasher);
+        }
+    }
+    customization.get_debug_outline().is_some().hash(&mut hasher);
+    hasher.finish()
 }
 
 fn get_customized_children<'a, T: Customized>(
@@ -752,7 +825,7 @@ mod tests {
     use super::*;
     use crate::pre_renderer::test_utils::tests::create_test_prerenderer;
     use customizations::render_customizations::{ListCustomization, RenderCustomizationCollection};
-    use customizations::render_customizations::{NodeSelector, RenderCustomizations};
+    use customizations::render_customizations::{NodePositionOverride, NodeSelector, RenderCustomizations};
     use dc_bundle::design_compose_definition::DesignComposeDefinition;
     use squoosh::drawable::bounds::Size;
     use squoosh::drawable::layout::Dimension;
@@ -977,5 +1050,105 @@ mod tests {
             "DL: {:?}",
             dl
         );
+    }
+
+    /// A root with two widgets, each with a text label.
+    fn two_widgets() -> SquooshView {
+        use squoosh::drawable::drawable::Drawable;
+        let params = |r: Rect| SquooshViewParams {
+            bounds: Some(r),
+            view_size: Some(r.size()),
+            transform: None,
+            opacity: Some(1.0),
+            backgrounds: Some(vec![]),
+            stroke: Some(Default::default()),
+            container_shape: None,
+        };
+        let widget = |name: &str, id: u32, x: f32, text: &str| {
+            let label = SquooshViewBuilder::new()
+                .node_name(format!("{name}/label"))
+                .unique_id(id + 1)
+                .drawable(Drawable::Text { content: text.to_string(), res_name: None })
+                .layout_params(params(Rect::new(0.0, 0.0, 80.0, 20.0)))
+                .build();
+            SquooshViewBuilder::new()
+                .node_name(name.to_string())
+                .unique_id(id)
+                .children(vec![label])
+                .layout_params(params(Rect::new(x, 0.0, 100.0, 50.0)))
+                .build()
+        };
+        SquooshViewBuilder::new()
+            .node_name("root".to_string())
+            .unique_id(1)
+            .children(vec![widget("clock", 10, 0.0, "07:30"), widget("weather", 20, 100.0, "5 °C")])
+            .layout_params(params(Rect::new(0.0, 0.0, 200.0, 50.0)))
+            .build()
+    }
+
+    fn render(root: &SquooshView, customizations: RenderCustomizations) -> DisplayList {
+        let doc = DesignComposeDefinition::default();
+        let mut repository = SquooshVariantRepository::new(None);
+        let mut prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
+        let mut dl = DisplayList::new();
+        prerenderer.generate_dl(&mut dl, root, root.layout_params().bounds().cloned());
+        dl
+    }
+
+    /// (id, content_hash) of every picture in the list, in order.
+    fn pictures(dl: &DisplayList) -> Vec<(u32, u64)> {
+        dl.iter()
+            .filter_map(|e| match e.appearance {
+                DisplayListAppearance::BeginPicture { id, content_hash } => Some((id, content_hash)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_widgets_are_pictures_with_the_transform_outside() {
+        let dl = render(&two_widgets(), RenderCustomizations::new());
+        assert_eq!(pictures(&dl).iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![10, 20], "the children of the root");
+        let kinds: Vec<&str> = dl
+            .iter()
+            .map(|e| match e.appearance {
+                DisplayListAppearance::PushTransform3D { level: 1, .. } => "push",
+                DisplayListAppearance::PopTransform3D { level: 1 } => "pop",
+                DisplayListAppearance::BeginPicture { .. } => "begin",
+                DisplayListAppearance::EndPicture { .. } => "end",
+                _ => "",
+            })
+            .filter(|k| !k.is_empty())
+            .collect();
+        assert_eq!(kinds, vec!["push", "begin", "end", "pop", "push", "begin", "end", "pop"]);
+    }
+
+    #[test]
+    fn test_a_picture_hash_follows_its_inputs() {
+        let mut root = two_widgets();
+        let first = pictures(&render(&root, RenderCustomizations::new()));
+        assert_eq!(first, pictures(&render(&root, RenderCustomizations::new())), "nothing changed: the same hashes");
+
+        // the clock's text: set in place, as a frame does (squoosh bumps the drawn version)
+        root.children_mut().next().unwrap().children_mut().next().unwrap().set_text("07:31".to_string());
+        let clock_changed = pictures(&render(&root, RenderCustomizations::new()));
+        assert_ne!(clock_changed[0].1, first[0].1, "the clock's picture changed");
+        assert_eq!(clock_changed[1].1, first[1].1, "the weather's did not");
+
+        // a customization the entries read: the weather label's opacity
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_opacity("weather/label", 0.5);
+        let dimmed = pictures(&render(&root, customizations));
+        assert_eq!(dimmed[0].1, clock_changed[0].1, "the clock's picture is as before");
+        assert_ne!(dimmed[1].1, clock_changed[1].1, "the weather's picture changed");
+
+        // a moved widget keeps its picture: its position is outside
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_node_position_override("weather", NodePositionOverride::new(Some(120.0), None));
+        let moved = pictures(&render(&root, customizations));
+        assert_eq!(moved, clock_changed, "moved as a whole: the same hashes");
+
+        // a new tree with the same content: new drawn versions, so no old picture is taken for it
+        assert_ne!(pictures(&render(&two_widgets(), RenderCustomizations::new())), first);
     }
 }

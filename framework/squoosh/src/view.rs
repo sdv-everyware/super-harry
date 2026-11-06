@@ -34,6 +34,13 @@ use std::collections::HashMap;
 use std::slice::IterMut;
 use std::time::Instant;
 
+/// The next drawn version (`SquooshView::drawn_version`): a new tree starts with new numbers
+/// too, so a view with the same unique id in a rebuilt tree is never taken for the old one.
+fn next_drawn_version() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Builder pattern implementation for SquooshView.
 ///
 /// Allows explicit construction of SquooshViews without a gigantic new() ctor.
@@ -190,6 +197,7 @@ impl SquooshViewBuilder {
             running_animation: None,
             should_animate_children: false,
             drawn_style: None,
+            drawn_version: next_drawn_version(),
             update_request: UpdateRequest::None,
             list_data: self.list_data,
             variable_bindings: self.variable_bindings,
@@ -231,6 +239,10 @@ pub struct SquooshView {
     /// customizations and the running animation applied (`apply_customization`). `style`
     /// itself is never written by a frame, so the same tree serves frame after frame.
     drawn_style: Option<Style>,
+    /// A number that changes whenever what the view draws changes: its drawn style, its
+    /// text or its layout bounds. Unique across every view and tree (a global counter), so a
+    /// picture hashed from (unique id, drawn version) of its views names one drawing exactly.
+    drawn_version: u64,
     list_data: ListViewData,
     /// Bindings that link style properties to variables.
     variable_bindings: Vec<VariableBinding>,
@@ -265,6 +277,7 @@ impl SquooshView {
             running_animation: None,
             should_animate_children: false,
             drawn_style: None,
+            drawn_version: next_drawn_version(),
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -295,6 +308,7 @@ impl SquooshView {
             running_animation: None,
             should_animate_children: false,
             drawn_style: None,
+            drawn_version: next_drawn_version(),
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -673,7 +687,19 @@ impl SquooshView {
         self.layout_params = view_params;
 
         // The style to draw this frame; the resolved `style` stays as it is.
-        self.drawn_style = Some(customized_style);
+        if self.drawn_style.as_ref() != Some(&customized_style) {
+            self.drawn_style = Some(customized_style);
+            self.bump_drawn_version();
+        }
+    }
+
+    /// See `drawn_version`.
+    pub fn drawn_version(&self) -> u64 {
+        self.drawn_version
+    }
+
+    fn bump_drawn_version(&mut self) {
+        self.drawn_version = next_drawn_version();
     }
 
     /// The style the view is drawn with: the resolved style with the customizations and the
@@ -753,7 +779,10 @@ impl SquooshView {
 
     /// Sets the layout bounds for this view.
     pub fn set_layout_bounds(&mut self, bounds: Rect) {
-        self.layout_params.bounds = Some(bounds);
+        if self.layout_params.bounds != Some(bounds) {
+            self.layout_params.bounds = Some(bounds);
+            self.bump_drawn_version();
+        }
     }
 
     /// Removes the currently running animation from this view (if any).
@@ -805,7 +834,10 @@ impl SquooshView {
     /// Sets the text content of the view if it is a text drawable.
     pub fn set_text(&mut self, text: String) {
         if let Drawable::Text { content, .. } = &mut self.drawable {
-            *content = text;
+            if *content != text {
+                *content = text;
+                self.bump_drawn_version();
+            }
         }
     }
 

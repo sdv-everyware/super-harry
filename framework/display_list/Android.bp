@@ -46,3 +46,15 @@ rust_library {
         "//packages/services/display_safety:__subpackages__",
     ],
 }
+
+rust_test_host {
+    name: "libdisplay_list_tests",
+    crate_name: "display_list",
+    crate_root: "src/lib.rs",
+    edition: "2021",
+    rustlibs: [
+        "libsquoosh",
+        "libhar_types",
+    ],
+    test_suites: ["general-tests"],
+}

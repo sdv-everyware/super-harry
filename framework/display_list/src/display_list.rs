@@ -203,6 +203,24 @@ pub enum DisplayListAppearance {
         /// The nesting level of the clip region to pop.
         level: i32,
     },
+    /// The start of a picture: the entries up to the matching `EndPicture` draw one subtree of
+    /// the view tree in its own coordinates (its position is in the transform pushed before).
+    /// `content_hash` covers those entries, so a renderer that drew the same picture before
+    /// draws it again from what it kept and skips the entries (`content_hash()`). Pictures
+    /// nest. This is the layer tree of Flutter in a flat list: a picture layer per subtree,
+    /// re-recorded only when its content changed (inspired by Flutter's layer tree and raster
+    /// cache; the entries are still complete, so hit-testing needs no renderer).
+    BeginPicture {
+        /// The subtree: the unique id of its root view, stable from frame to frame.
+        id: u32,
+        /// `content_hash()` of the entries inside.
+        content_hash: u64,
+    },
+    /// The end of the picture `id`.
+    EndPicture {
+        /// The picture that ends.
+        id: u32,
+    },
     /// An embedded image.
     Image {
         /// An identifier for the image.
@@ -278,10 +296,42 @@ pub struct DisplayList {
     entries: Vec<DisplayListEntry>,
 }
 
+/// A hash of what `entries` draw: their appearance and layout bounds, not their names or
+/// absolute positions, so a subtree that moved as a whole keeps its hash. Streams the Debug
+/// form into the hasher, no allocation, but slow (tens of microseconds an entry): for tests
+/// and checks, not for a frame (harry hashes the views a picture is made from).
+pub fn content_hash(entries: &[DisplayListEntry]) -> u64 {
+    use std::fmt::Write;
+    use std::hash::Hasher;
+    struct HashWriter(std::collections::hash_map::DefaultHasher);
+    impl Write for HashWriter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(std::collections::hash_map::DefaultHasher::new());
+    for entry in entries {
+        // the bounds are relative to the parent (the layout), the appearance holds the rest
+        let _ = write!(writer, "{:?}{:?}", entry.bounds, entry.appearance);
+    }
+    writer.0.finish()
+}
+
 impl DisplayList {
     /// Creates a new, empty `DisplayList`.
     pub const fn new() -> Self {
         Self { entries: Vec::new() }
+    }
+
+    /// The entries as a slice.
+    pub fn entries(&self) -> &[DisplayListEntry] {
+        &self.entries
+    }
+
+    /// Moves the entries of `other` to the end of this list.
+    pub fn append(&mut self, other: &mut DisplayList) {
+        self.entries.append(&mut other.entries);
     }
 
     /// Adds a new entry to the end of the display list.
@@ -334,5 +384,28 @@ impl std::ops::Deref for DisplayList {
 
     fn deref(&self) -> &Self::Target {
         &self.entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_hash_ignores_names_and_absolute_position() {
+        let entry = |x: f32, name: &str, w: f32| DisplayListEntry {
+            bounds: Rect { x: 0.0, y: 0.0, width: w, height: 10.0 },
+            absolute_bounds: Rect { x, y: 0.0, width: w, height: 10.0 },
+            appearance: DisplayListAppearance::Rect {
+                rect: Rect { x: 0.0, y: 0.0, width: w, height: 10.0 },
+                style: Style::default(),
+            },
+            name: Some(name.to_string()),
+            interactive: false,
+        };
+        let a = content_hash(&[entry(0.0, "a", 10.0)]);
+        assert_eq!(a, content_hash(&[entry(500.0, "b", 10.0)]), "moved and renamed: the same");
+        assert_ne!(a, content_hash(&[entry(0.0, "a", 11.0)]), "another size: different");
+        assert_ne!(a, content_hash(&[entry(0.0, "a", 10.0), entry(0.0, "a", 10.0)]), "two entries");
     }
 }
