@@ -34,9 +34,14 @@ pub type BaselineCache = Arc<Mutex<HashMap<u32, f32>>>;
 #[derive(Clone, Default)]
 pub struct PreRenderCache {
     /// A hash of the `RenderCustomizations` that affect the structure or layout of the view tree.
-    /// This includes: `Variant`, `ListCustomization`, `TextContent`, `ImageContent`,
-    /// `ExternalImage`, `NodeSizeOverride`, and `NodePositionOverride`.
+    /// This includes: `Variant`, `ListCustomization`, which nodes have a `TextContent`,
+    /// `ImageContent`, `ExternalImage`, `NodeSizeOverride`, and `NodePositionOverride`.
     pub last_structural_layout_hash: u64,
+
+    /// A hash of the text contents (`TextContent`, also in list items). A text change keeps the
+    /// resolved tree: the texts are set in it and only their nodes are laid out again
+    /// (`DynamicLayout::relayout_texts`). Updated when the cached tree carries the texts.
+    pub last_content_hash: u64,
 
     /// A hash of the `RenderCustomizations` that only affect the visual display.
     /// This includes: `Visibility`, `Opacity`, `MeterValue`, `BackgroundClear`,
@@ -88,16 +93,36 @@ pub struct PreRenderCache {
 /// A prepared copy of the resolved tree and the `cached_tree_generation` it was made from.
 pub type SpareTree = Arc<Mutex<Option<(u64, SquooshView)>>>;
 
+/// The hashes of a set of customizations, see `customization_hashes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CustomizationHashes {
+    /// Customizations that change the tree or the layout: the resolved tree is rebuilt.
+    pub structural: u64,
+    /// Customizations that only change the drawing: a new display list.
+    pub display: u64,
+    /// The text contents: set in the resolved tree in place and laid out again there.
+    pub content: u64,
+}
+
 /// Calculates stable hashes for `RenderCustomizations`.
 ///
 /// Returns a tuple containing:
 /// 1. `structural_layout_hash`: Hash of customizations that affect structure or layout.
 /// 2. `display_hash`: Hash of customizations that only affect visual display.
 ///
-/// Sorting is performed once to ensure stability and performance.
+/// The text contents are in neither (`customization_hashes().content`).
 pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u64, u64) {
+    let hashes = customization_hashes(customizations);
+    (hashes.structural, hashes.display)
+}
+
+/// The structural, display and content hashes of the customizations (`CustomizationHashes`).
+///
+/// Sorting is performed once to ensure stability and performance.
+pub fn customization_hashes(customizations: &RenderCustomizations) -> CustomizationHashes {
     let mut structural_hasher = DefaultHasher::new();
     let mut display_hasher = DefaultHasher::new();
+    let mut content_hasher = DefaultHasher::new();
 
     let mut entries: Vec<_> = customizations.iter().collect();
     entries.sort_unstable_by_key(|(k, _)| *k);
@@ -121,18 +146,24 @@ pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u
             for item in v.items() {
                 item.unique_id().hash(&mut node_structural_hasher);
                 item.node_selector().hash(&mut node_structural_hasher);
-                let (item_structural, item_display) =
-                    compute_customization_hashes(item.render_customization());
-                item_structural.hash(&mut node_structural_hasher);
+                let item_hashes = customization_hashes(item.render_customization());
+                item_hashes.structural.hash(&mut node_structural_hasher);
                 item.content_descriptor().hash(&mut items_display_hasher);
-                item_display.hash(&mut items_display_hasher);
+                item_hashes.display.hash(&mut items_display_hasher);
+                key.hash(&mut content_hasher);
+                item.unique_id().hash(&mut content_hasher);
+                item_hashes.content.hash(&mut content_hasher);
             }
             list_display = Some(items_display_hasher.finish());
             has_structural_layout = true;
         }
+        // A text: that the node has one is structural (the override pass sets it in the tree),
+        // what it says is content (set in place, laid out again).
         if let Some(v) = collection.get_text() {
-            v.hash(&mut node_structural_hasher);
+            "text".hash(&mut node_structural_hasher);
             has_structural_layout = true;
+            key.hash(&mut content_hasher);
+            v.hash(&mut content_hasher);
         }
         if let Some(v) = collection.get_image_content() {
             v.hash(&mut node_structural_hasher);
@@ -210,7 +241,11 @@ pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u
         }
     }
 
-    (structural_hasher.finish(), display_hasher.finish())
+    CustomizationHashes {
+        structural: structural_hasher.finish(),
+        display: display_hasher.finish(),
+        content: content_hasher.finish(),
+    }
 }
 
 /// Calculates a hash for the `LocalVariableCollection`.
@@ -254,11 +289,15 @@ mod tests {
         let mut c2 = RenderCustomizations::new();
         c2.set_text_content("node1", "text2");
 
-        let (struct1, disp1) = compute_customization_hashes(&c1);
-        let (struct2, disp2) = compute_customization_hashes(&c2);
+        let h1 = customization_hashes(&c1);
+        let h2 = customization_hashes(&c2);
 
-        assert_ne!(struct1, struct2, "Structural hash should change when text changes");
-        assert_eq!(disp1, disp2, "Display hash should remain same for text changes");
+        assert_eq!(h1.structural, h2.structural, "a text change keeps the resolved tree");
+        assert_ne!(h1.content, h2.content, "the content hash tells the texts apart");
+        assert_eq!(h1.display, h2.display, "Display hash should remain same for text changes");
+        let mut c3 = RenderCustomizations::new();
+        c3.set_text_content("node2", "text1");
+        assert_ne!(customization_hashes(&c3).structural, h1.structural, "another node with a text: structural");
     }
 
     #[test]
@@ -336,12 +375,14 @@ mod tests {
         assert_ne!(disp1, disp2);
 
         let mut c3 = RenderCustomizations::new();
-        c3.set_text_content("node1", "new_text"); // Different structural
+        c3.set_text_content("node1", "new_text"); // Different content, same structure
         c3.set_opacity("node1", 0.5); // Same display as c1
 
-        let (struct3, disp3) = compute_customization_hashes(&c3);
-        assert_ne!(struct1, struct3);
-        assert_eq!(disp1, disp3);
+        let h1 = customization_hashes(&c1);
+        let h3 = customization_hashes(&c3);
+        assert_eq!(h1.structural, h3.structural);
+        assert_ne!(h1.content, h3.content);
+        assert_eq!(h1.display, h3.display);
     }
 
     #[test]
@@ -428,14 +469,15 @@ mod tests {
                     item,
                 )]),
             );
-            compute_customization_hashes(&c)
+            customization_hashes(&c)
         };
-        let (struct_a, disp_a) = list(0.5, "Wi-Fi");
-        let (struct_b, disp_b) = list(0.6, "Wi-Fi");
-        let (struct_c, _) = list(0.6, "Bluetooth");
-        assert_eq!(struct_a, struct_b, "fading a row is not structural");
-        assert_ne!(disp_a, disp_b, "but it needs a new display list");
-        assert_ne!(struct_b, struct_c, "a new row text is structural (text is measured)");
+        let a = list(0.5, "Wi-Fi");
+        let b = list(0.6, "Wi-Fi");
+        let c = list(0.6, "Bluetooth");
+        assert_eq!(a.structural, b.structural, "fading a row is not structural");
+        assert_ne!(a.display, b.display, "but it needs a new display list");
+        assert_eq!(b.structural, c.structural, "a new row text keeps the tree");
+        assert_ne!(b.content, c.content, "a new row text is content (laid out again in place)");
     }
 
     #[test]

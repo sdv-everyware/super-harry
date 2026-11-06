@@ -46,6 +46,8 @@ struct Stats {
     frames: u32,
     tree_rebuilds: u32,
     layout_computes: u32,
+    /// Frames whose texts changed: laid out again in place, the tree kept.
+    text_relayouts: u32,
     sum: [Duration; PASSES],
     max: [Duration; PASSES],
     total_sum: Duration,
@@ -83,14 +85,16 @@ impl FrameTimer {
         self.last = Some(now);
     }
 
-    /// Ends the frame. `rebuilt`/`relaid`: the resolved tree / the layout were recomputed.
-    pub(crate) fn finish(self, rebuilt: bool, relaid: bool) {
+    /// Ends the frame. `rebuilt`/`relaid`: the resolved tree / the layout were recomputed;
+    /// `texts_relaid`: only the changed texts were laid out again.
+    pub(crate) fn finish(self, rebuilt: bool, relaid: bool, texts_relaid: bool) {
         let Some(start) = self.start else { return };
         let total = start.elapsed();
         let Ok(mut s) = stats().lock() else { return };
         s.frames += 1;
         s.tree_rebuilds += rebuilt as u32;
         s.layout_computes += relaid as u32;
+        s.text_relayouts += texts_relaid as u32;
         for (i, d) in self.passes.iter().enumerate() {
             s.sum[i] += *d;
             s.max[i] = s.max[i].max(*d);
@@ -107,13 +111,14 @@ impl FrameTimer {
             .collect::<Vec<_>>()
             .join(", ");
         log::info!(
-            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {})",
+            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {})",
             s.frames,
             ms(s.total_sum) / n,
             ms(s.total_max),
             passes,
             s.tree_rebuilds,
-            s.layout_computes
+            s.layout_computes,
+            s.text_relayouts
         );
         *s = Stats::default();
     }
