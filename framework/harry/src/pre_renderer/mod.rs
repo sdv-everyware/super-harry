@@ -27,7 +27,7 @@ mod test_utils;
 use crate::design_tokens_and_variables::local_variable_collection::LocalVariableCollection;
 use crate::design_tokens_and_variables::DesignTokensAndVariables;
 use crate::pre_render_cache::{
-    compute_customization_hashes, hash_local_variable_collection, PreRenderCache,
+    customization_hashes, hash_local_variable_collection, PreRenderCache,
 };
 use crate::pre_renderer::layout::DynamicLayout;
 use crate::text_helper::TextHelper;
@@ -133,8 +133,9 @@ impl<'a> PreRenderer<'a> {
     ) -> (DisplayList, UpdatePolicy) {
         let mut timer = pass_timing::FrameTimer::start();
         let mut squoosh_view;
+        let hashes = customization_hashes(&self.customizations);
         let (current_structural_layout_hash, current_display_hash) =
-            compute_customization_hashes(&self.customizations);
+            (hashes.structural, hashes.display);
         let current_local_variable_collection_hash =
             hash_local_variable_collection(&self.local_variable_collection);
 
@@ -155,6 +156,9 @@ impl<'a> PreRenderer<'a> {
                 == current_local_variable_collection_hash
             && pre_render_cache.last_root_node_id == current_root_key;
 
+        // Texts whose content changed since the cached tree was built: set in place below and
+        // laid out again where they are, the tree and the rest of the layout are kept.
+        let mut changed_texts = Vec::new();
         if reuse_resolved_tree {
             log::trace!("*** Cache Hit: Reusing resolved tree ***");
             let generation = pre_render_cache.cached_tree_generation;
@@ -164,6 +168,18 @@ impl<'a> PreRenderer<'a> {
                         // Safe unwrap: reuse_resolved_tree checked is_some().
                         (**pre_render_cache.cached_resolved_tree.as_ref().unwrap()).clone()
                     });
+            if pre_render_cache.last_content_hash != hashes.content {
+                log::trace!("*** Texts changed: set in place ***");
+                changed_texts = overrides::set_texts(&mut squoosh_view, &self.customizations);
+                // The cached tree gets the texts too, so the next frames start from them; when
+                // the worker still holds it, the hash stays old and the next frame sets them.
+                if let Some(tree) =
+                    pre_render_cache.cached_resolved_tree.as_mut().and_then(Arc::get_mut)
+                {
+                    overrides::set_texts(tree, &self.customizations);
+                    pre_render_cache.last_content_hash = hashes.content;
+                }
+            }
         } else {
             log::trace!("*** Cache Miss: Rebuilding resolved tree ***");
             pass_timing::log_changed_customizations(&self.customizations);
@@ -219,6 +235,7 @@ impl<'a> PreRenderer<'a> {
             }
             pre_render_cache.cached_tree_generation += 1;
             pre_render_cache.last_structural_layout_hash = current_structural_layout_hash;
+            pre_render_cache.last_content_hash = hashes.content;
             pre_render_cache.last_tokens = design_tokens_and_variables.clone();
             pre_render_cache.last_local_variable_collection_hash =
                 current_local_variable_collection_hash;
@@ -244,7 +261,23 @@ impl<'a> PreRenderer<'a> {
             && (pre_render_cache.last_root_width - root_width).abs() < f32::EPSILON
             && (pre_render_cache.last_root_height - root_height).abs() < f32::EPSILON;
 
-        let dynamic_layout = if reuse_layout {
+        let texts_relaid = reuse_layout && !changed_texts.is_empty();
+        let dynamic_layout = if texts_relaid {
+            log::trace!("*** Cache Hit: Laying the changed texts out again ***");
+            // Safe unwrap: is_some checked above.
+            let layout = pre_render_cache.cached_layout.as_mut().unwrap();
+            match Arc::get_mut(layout) {
+                Some(layout) => {
+                    layout.relayout_texts(&changed_texts, &self.text_helper);
+                    pre_render_cache.cached_layout.as_ref().unwrap()
+                }
+                None => {
+                    log::warn!("the cached layout is shared, computing it again");
+                    let layout = DynamicLayout::compute(&squoosh_view, &self.text_helper);
+                    pre_render_cache.cached_layout.insert(Arc::new(layout))
+                }
+            }
+        } else if reuse_layout {
             log::trace!("*** Cache Hit: Reusing Layout ***");
             // Safe unwrap: is_some checked above.
             pre_render_cache.cached_layout.as_ref().unwrap()
@@ -303,7 +336,7 @@ impl<'a> PreRenderer<'a> {
         }
 
         timer.mark(pass_timing::Pass::Finish);
-        timer.finish(!reuse_resolved_tree, !reuse_layout);
+        timer.finish(!reuse_resolved_tree, !reuse_layout, texts_relaid);
         (dl, next_update)
     }
 }

@@ -33,6 +33,14 @@ pub struct DynamicLayout {
     layout_manager: LayoutManager,
     /// A mapping from design compose View `unique_id` members to layout IDs in the manager.
     view_to_layout: HashMap<u32, i32>,
+    /// The text views by layout ID, read by the measure callback; kept so that
+    /// `relayout_texts` can tell the callback which list item a changed text is in.
+    layout_to_view: Arc<Mutex<HashMap<i32, MeasurableView>>>,
+    /// The helper the measure callback measures text with, shared with the callback so a
+    /// later frame can lay changed texts out with its own customizations (`relayout_texts`).
+    measure_helper: Arc<Mutex<TextHelper>>,
+    /// The size the root was laid out with.
+    root_size: (f32, f32),
 }
 
 /// A struct to hold data needed to measure a view.
@@ -74,9 +82,10 @@ impl DynamicLayout {
         // We wrap it in an Arc/Mutex to be able to access it both here and in
         // the LayoutManager (which may run in a different thread).
         let mut layout_to_view = Arc::new(Mutex::new(HashMap::<i32, MeasurableView>::new()));
+        let measure_helper = Arc::new(Mutex::new(text_helper.clone()));
         let text_helper = text_helper.clone();
         // Create a closure to pass to the LayoutManager to assist with measuring views.
-        let measure_func = Self::create_measure_func(&text_helper, &mut layout_to_view);
+        let measure_func = Self::create_measure_func(&measure_helper, &mut layout_to_view);
 
         // Create the LayoutManager using the measurement closure above.
         let mut layout_manager = LayoutManager::new(measure_func);
@@ -221,14 +230,49 @@ impl DynamicLayout {
         // Now that everything has been added to the layout, we can compute it from the root down.
         layout_manager.compute_node_layout(ROOT_LAYOUT_ID, root_width, root_height);
 
-        DynamicLayout { layout_manager, view_to_layout }
+        DynamicLayout {
+            layout_manager,
+            view_to_layout,
+            layout_to_view,
+            measure_helper,
+            root_size: (root_width, root_height),
+        }
+    }
+
+    /// Lays the tree out again after only texts changed, in place: `changed` names the text
+    /// nodes whose content is new (already set in the tree) with the customizations of the
+    /// list item each is in (None outside items), `text_helper` carries the new
+    /// customizations. The changed nodes are measured again and taffy recomputes them and
+    /// their ancestors; the layout of everything else is kept.
+    pub fn relayout_texts(
+        &mut self,
+        changed: &[(u32, Option<Arc<RenderCustomizations>>)],
+        text_helper: &TextHelper,
+    ) {
+        if let Ok(mut helper) = self.measure_helper.lock() {
+            *helper = text_helper.clone();
+        }
+        for (unique_id, scope) in changed {
+            let Some(layout_id) = self.view_to_layout.get(unique_id) else {
+                log::warn!("relayout_texts: no layout for node {unique_id}");
+                continue;
+            };
+            if let Ok(mut map) = self.layout_to_view.lock() {
+                if let Some(measurable) = map.get_mut(layout_id) {
+                    measurable.subtree_customization = scope.clone();
+                }
+            }
+            self.layout_manager.mark_dirty(*layout_id);
+        }
+        let (width, height) = self.root_size;
+        self.layout_manager.compute_node_layout(ROOT_LAYOUT_ID, width, height);
     }
 
     fn create_measure_func(
-        text_helper: &TextHelper,
+        measure_helper: &Arc<Mutex<TextHelper>>,
         layout_to_view: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
     ) -> impl Fn(i32, f32, f32, f32, f32) -> (f32, f32) {
-        let text_helper = text_helper.clone();
+        let measure_helper = measure_helper.clone();
         let measure_layout_to_view = layout_to_view.clone();
         let measure_func = move |layout_id: i32,
                                  width: f32,
@@ -250,6 +294,10 @@ impl DynamicLayout {
                 view.name
             );
 
+            let Ok(text_helper) = measure_helper.lock() else {
+                log::error!("Unable to access the text helper while trying to measure");
+                return (width, height);
+            };
             // A text in a list item: look its content up in the item's customizations, as
             // generation does when it draws it.
             let item_helper;
@@ -258,7 +306,7 @@ impl DynamicLayout {
                     text_helper.with_subtree_customization(view.subtree_customization.clone());
                 &item_helper
             } else {
-                &text_helper
+                &*text_helper
             };
             if let Some(size) = text_helper.measure_view_size(
                 &view.name,
@@ -366,8 +414,65 @@ mod tests {
                 subtree_customization,
             },
         );
-        let measure_func = DynamicLayout::create_measure_func(&text_helper, &mut layout_to_view);
+        let measure_func =
+            DynamicLayout::create_measure_func(&Arc::new(Mutex::new(text_helper)), &mut layout_to_view);
         measure_func(1, 0.0, 0.0, f32::MAX, 100.0).0
+    }
+
+    fn text_helper(customizations: RenderCustomizations) -> TextHelper {
+        TextHelper::new(
+            customizations,
+            Arc::new(Mutex::new(MockLocalizedContentProvider)),
+            Some(Arc::new(Mutex::new(CharWidthLayoutHelper))),
+        )
+    }
+
+    /// A row of two hug texts: the layout of the second follows the width of the first.
+    fn row_of_two_texts() -> SquooshView {
+        use squoosh::drawable::layout::{Dimension, FlexDirection};
+        use squoosh::view::SquooshViewBuilder;
+        let text = |name: &str, id: u32| {
+            let mut style = Style::default();
+            style.layout.size.width = Dimension::Auto;
+            style.layout.size.height = Dimension::Auto;
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .drawable(Drawable::Text { content: "a".to_string(), res_name: None })
+                .style(style)
+                .build()
+        };
+        let mut row = Style::default();
+        row.layout.flex_direction = FlexDirection::Row;
+        row.layout.size.width = Dimension::Points(500.0);
+        row.layout.size.height = Dimension::Points(40.0);
+        row.node_size = DcSize::new(500.0, 40.0);
+        SquooshViewBuilder::new()
+            .node_name("row".into())
+            .unique_id(1)
+            .drawable(Drawable::Shape { shape: squoosh::drawable::shape::Shape::Rect { is_mask: false } })
+            .style(row)
+            .children(vec![text("first", 2), text("second", 3)])
+            .build()
+    }
+
+    #[test]
+    fn test_relayout_texts_moves_the_neighbour_like_a_full_layout() {
+        let mut root = row_of_two_texts();
+        let mut layout = DynamicLayout::compute(&root, &text_helper(RenderCustomizations::new()));
+        assert_eq!(layout.get_layout(3).unwrap().left, 10.0, "'a' is 10 px wide");
+
+        // the app sets a longer text on the first node: set in the tree, laid out again in place
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_text_content("first", "hello");
+        root.children_mut().next().unwrap().set_text("hello".to_string());
+        layout.relayout_texts(&[(2, None)], &text_helper(customizations.clone()));
+
+        let full = DynamicLayout::compute(&root, &text_helper(customizations));
+        for id in [1, 2, 3] {
+            assert_eq!(layout.get_layout(id), full.get_layout(id), "node {id}: as a full layout");
+        }
+        assert_eq!(layout.get_layout(3).unwrap().left, 50.0, "the second text moved behind 'hello'");
     }
 
     #[test]

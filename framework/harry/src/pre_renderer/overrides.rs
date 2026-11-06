@@ -15,11 +15,12 @@
  */
 
 use crate::pre_renderer::PreRenderer;
-use customizations::render_customizations::{DisplayState, NodeSelector};
+use customizations::render_customizations::{DisplayState, NodeSelector, RenderCustomizations};
 use customizations::Customized;
 use dc_bundle::definition::NodeQuery;
 use squoosh::repository::SquooshVariantRepository;
 use squoosh::view::SquooshView;
+use std::sync::Arc;
 
 impl<'a> PreRenderer<'a> {
     /// Performs all override customizations (variant swaps, list expansion, text/style overrides)
@@ -206,6 +207,52 @@ impl<'a> PreRenderer<'a> {
 
         uid_start
     }
+}
+
+/// Sets the texts of `customizations` in a resolved tree in place, as the overrides pass sets
+/// them when it builds the tree: a text in a list item from the item's customizations first,
+/// then the global ones (as the text helper resolves it for measuring and drawing). Returns
+/// the nodes whose text changed, each with the customizations of the item it is in (None
+/// outside items), for `DynamicLayout::relayout_texts`.
+pub(crate) fn set_texts(
+    view: &mut SquooshView,
+    customizations: &RenderCustomizations,
+) -> Vec<(u32, Option<Arc<RenderCustomizations>>)> {
+    fn visit(
+        view: &mut SquooshView,
+        global: &RenderCustomizations,
+        item: Option<&Arc<RenderCustomizations>>,
+        changed: &mut Vec<(u32, Option<Arc<RenderCustomizations>>)>,
+    ) {
+        let name = view.node_name().to_string();
+        let text = item
+            .and_then(|item| item.get(&name))
+            .or_else(|| global.get(&name))
+            .and_then(|customization| customization.get_text().cloned());
+        if let Some(text) = text {
+            if view.text().is_some_and(|current| *current != text) {
+                view.set_text(text);
+                changed.push((view.unique_id(), item.cloned()));
+            }
+        }
+        let scope = item.map(|i| i.as_ref()).unwrap_or(global);
+        let items = scope
+            .get(&name)
+            .and_then(|customization| customization.get_list_customization())
+            .map(|list| list.items());
+        for (index, child) in view.children_mut().enumerate() {
+            match items.and_then(|items| items.get(index)) {
+                Some(list_item) => {
+                    let item = Arc::new(list_item.render_customization().clone());
+                    visit(child, global, Some(&item), changed);
+                }
+                None => visit(child, global, item, changed),
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    visit(view, customizations, None, &mut changed);
+    changed
 }
 
 #[cfg(test)]
@@ -567,5 +614,48 @@ mod tests {
             .squoosh_repository
             .make_variant_query_string("VariantA".to_string(), "ComponentSet".to_string());
         assert!(prerenderer.squoosh_repository.get_squoosh_variant(&variant_key).is_some());
+    }
+
+    #[test]
+    fn test_set_texts_in_place_global_and_list_item() {
+        use squoosh::drawable::drawable::Drawable;
+        use squoosh::view::SquooshViewBuilder;
+        let text = |name: &str, id: u32, s: &str| {
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .drawable(Drawable::Text { content: s.to_string(), res_name: None })
+                .build()
+        };
+        let mut clone = new_squoosh_rect_view("list@$List-a", 3, None);
+        clone.set_children(vec![text("label", 4, "old"), text("other", 5, "same")]);
+        let mut list = new_squoosh_rect_view("list", 2, None);
+        list.set_children(vec![clone]);
+        let mut root = new_squoosh_rect_view("root", 1, None);
+        root.set_children(vec![text("title", 6, "07:30"), list]);
+
+        let mut item = RenderCustomizations::new();
+        item.set_text_content("label", "new");
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_text_content("title", "07:31");
+        customizations.set_text_content("other", "same");
+        customizations.set_list_override(
+            "list",
+            ListCustomization::new(vec![customizations::render_customizations::ListItem::new(
+                "a".to_string(),
+                "a".to_string(),
+                NodeSelector::simple_node("row"),
+                item,
+            )]),
+        );
+
+        let changed = set_texts(&mut root, &customizations);
+        let ids: Vec<u32> = changed.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![6, 4], "the title (global) and the label (item); 'other' is unchanged");
+        assert!(changed[0].1.is_none(), "the title is outside items");
+        assert!(changed[1].1.as_ref().is_some_and(|c| c.get("label").get_text().is_some()), "the label with its item");
+        assert_eq!(root.children()[0].text().unwrap(), "07:31");
+        assert_eq!(root.children()[1].children()[0].children()[0].text().unwrap(), "new");
+        assert!(set_texts(&mut root, &customizations).is_empty(), "nothing changes the second time");
     }
 }
