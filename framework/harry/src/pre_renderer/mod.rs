@@ -20,6 +20,8 @@ pub(crate) use generation::BumpExt;
 pub(crate) mod layout;
 mod meters;
 mod overrides;
+mod pass_timing;
+mod tree_worker;
 #[cfg(test)]
 mod test_utils;
 
@@ -134,6 +136,7 @@ impl<'a> PreRenderer<'a> {
         allocator: &mut rustutils::bump::Bump<'bump>,
         allocator_capacity: usize,
     ) -> Result<(DisplayList<'bump>, UpdatePolicy), rustutils::bump::AllocError> {
+        let mut timer = pass_timing::FrameTimer::start();
         let mut squoosh_view;
         let (current_structural_layout_hash, current_display_hash) =
             compute_customization_hashes(&self.customizations);
@@ -158,9 +161,16 @@ impl<'a> PreRenderer<'a> {
 
         if reuse_resolved_tree {
             log::trace!("*** Cache Hit: Reusing resolved tree ***");
-            squoosh_view = pre_render_cache.cached_resolved_tree.clone().unwrap();
+            let generation = pre_render_cache.cached_tree_generation;
+            squoosh_view =
+                tree_worker::take_spare(&pre_render_cache.spare_resolved_tree, generation)
+                    .unwrap_or_else(|| {
+                        // Safe unwrap: reuse_resolved_tree checked is_some().
+                        (**pre_render_cache.cached_resolved_tree.as_ref().unwrap()).clone()
+                    });
         } else {
             log::trace!("*** Cache Miss: Rebuilding resolved tree ***");
+            pass_timing::log_changed_customizations(&self.customizations);
             let root_node = NodeQuery::name(root_node_name);
             let root_key = root_node.encode();
 
@@ -205,7 +215,12 @@ impl<'a> PreRenderer<'a> {
             .expect("Error resolving variables in document");
 
             // Update the cache.
-            pre_render_cache.cached_resolved_tree = Some(squoosh_view.clone());
+            if let Some(old) =
+                pre_render_cache.cached_resolved_tree.replace(Arc::new(squoosh_view.clone()))
+            {
+                tree_worker::drop_shared_later(old);
+            }
+            pre_render_cache.cached_tree_generation += 1;
             pre_render_cache.last_structural_layout_hash = current_structural_layout_hash;
             pre_render_cache.last_tokens = design_tokens_and_variables.clone();
             pre_render_cache.last_local_variable_collection_hash =
@@ -214,6 +229,7 @@ impl<'a> PreRenderer<'a> {
         }
 
         pre_render_cache.last_display_hash = current_display_hash;
+        timer.mark(pass_timing::Pass::Resolve);
 
         // PASS 3: Compute the layout.
         log::trace!("*** Layout ***");
@@ -246,6 +262,7 @@ impl<'a> PreRenderer<'a> {
         };
 
         dynamic_layout.apply_to_view(&mut squoosh_view);
+        timer.mark(pass_timing::Pass::Layout);
 
         // PASS 4: Animate.
         log::trace!("*** Animate ***");
@@ -257,6 +274,7 @@ impl<'a> PreRenderer<'a> {
             pre_render_cache.previous_squoosh_view.as_mut(),
             false,
         );
+        timer.mark(pass_timing::Pass::Animate);
 
         // PASS 5: Generate DL.
         log::trace!("*** Generate DL ***");
@@ -273,9 +291,22 @@ impl<'a> PreRenderer<'a> {
             squoosh_view.layout_params().bounds().cloned(),
             allocator,
         )?;
+        timer.mark(pass_timing::Pass::GenerateDl);
 
         squoosh_view.refresh_update_request();
-        pre_render_cache.previous_squoosh_view = Some(squoosh_view.clone());
+        // Moved, not cloned: the tree is not used past this point, and a deep copy of every
+        // view and style per frame was the next largest cost after the layout pass.
+        if let Some(old) = pre_render_cache.previous_squoosh_view.replace(squoosh_view) {
+            tree_worker::drop_later(old);
+        }
+        // Copy the resolved tree for the next frame while this one is drawn.
+        if let Some(tree) = &pre_render_cache.cached_resolved_tree {
+            tree_worker::prepare_spare(
+                tree,
+                pre_render_cache.cached_tree_generation,
+                &pre_render_cache.spare_resolved_tree,
+            );
+        }
 
         let mut next_update = requested_updates.into_iter().min().unwrap_or(UpdatePolicy::Finished);
         if let Some(squoosh_view) = &pre_render_cache.previous_squoosh_view {
@@ -284,6 +315,9 @@ impl<'a> PreRenderer<'a> {
                 next_update = current_request;
             }
         }
+
+        timer.mark(pass_timing::Pass::Finish);
+        timer.finish(!reuse_resolved_tree, !reuse_layout);
 
         if dl.has_oom() {
             return Err(rustutils::bump::AllocError);
