@@ -67,6 +67,24 @@ impl<T> Iterator for IterAvailable<T> {
 }
 
 /// Converts a Receiver<T> to an IterAvailable<T> to iterate on batches of already available data.
+impl<T> IterAvailable<T> {
+    /// The available items, waiting at most `timeout` for the first: an empty batch when
+    /// nothing arrived in time, None when the channel is closed.
+    pub fn next_within(&mut self, timeout: std::time::Duration) -> Option<Vec<T>> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(first) => {
+                let mut result = vec![first];
+                while let Ok(item) = self.rx.try_recv() {
+                    result.push(item);
+                }
+                Some(result)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(Vec::new()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+        }
+    }
+}
+
 impl<T> From<Receiver<T>> for IterAvailable<T> {
     fn from(value: Receiver<T>) -> Self {
         IterAvailable { rx: value }

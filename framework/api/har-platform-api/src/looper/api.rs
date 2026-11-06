@@ -265,6 +265,11 @@ pub trait UiEventListener {
 
     /// Handles a container size change.
     fn handle_container_size_change(&self, _display_id: DisplayId, _width: u32, _height: u32) {}
+
+    /// A frame of `display_id` was drawn: the display list the looper had last for it is on
+    /// its way to the screen. harry's reducer paces its frames by this, one pre-render per
+    /// frame drawn, instead of one per action (`reducer::Actions::FramePresented`).
+    fn frame_presented(&mut self, _display_id: DisplayId) {}
 }
 
 /// Util struct for dispatching events.

@@ -23,12 +23,14 @@ use har_gl_context::HarGlContextManager;
 use har_monitoring::fps_monitor::FpsMonitor;
 use har_platform_api::error::Error;
 use har_platform_api::graphics::GlContextFactory;
+#[cfg(not(feature = "client"))]
 use har_platform_api::graphics::HarDirectRenderingContextId;
+#[cfg(feature = "client")]
+use har_platform_api::graphics::HarWaylandSurfaceContextId;
 use har_platform_api::looper::observer::SimpleRenderObserver;
 use har_platform_api::looper::ExternalScene;
 use har_platform_api::looper::HarGlDisplay;
 use har_platform_api::looper::TickOutput;
-use har_platform_api::looper::ViewDescriptor;
 use har_platform_api::looper::{filter_messages, ExternalRenderer, RedrawTarget};
 use har_platform_api::looper::{load_resources_from_doc, UiEventListener};
 use har_platform_api::looper::{DisplayId, Looper, LooperMessage, LooperOptions, RendererHelper};
@@ -36,6 +38,7 @@ use har_platform_api::looper::{ExternalRendererMessage, UserInputDispatcher};
 use har_platform_api::user_input::interactions::InteractionHelper;
 use har_platform_api::user_input::UserInputEvent;
 use har_platform_api::utils::channel_ext::IterAvailable;
+#[cfg(not(feature = "client"))]
 use har_types::color_format::ColorFormat;
 
 use har_platform_api::graphics::DisplayRotation;
@@ -47,6 +50,7 @@ use std::cell::RefCell;
 
 use std::collections::HashMap;
 use std::rc::Rc;
+#[cfg(not(feature = "client"))]
 use std::str::FromStr;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -74,10 +78,17 @@ struct DisplayContext {
     interaction_helper: InteractionHelper,
 }
 
+/// Whether `display_list` draws the image resource `token`.
+fn display_list_shows(display_list: &DisplayList, token: har_types::resources::ResourceToken) -> bool {
+    display_list
+        .iter()
+        .any(|e| matches!(&e.appearance, DisplayListAppearance::Image { name, .. } if *name == token))
+}
+
 impl DisplayContext {
-    fn update_ext_scene_visibility(&mut self, view: &ViewDescriptor) {
+    fn update_ext_scene_visibility(&mut self, display_list: &DisplayList) {
         // Reduce the display list to a list of external image tags.
-        let external_images: HashMap<String, _> = (view.display_list.iter())
+        let external_images: HashMap<String, _> = (display_list.iter())
             .filter_map(|e| match &e.appearance {
                 DisplayListAppearance::ExternalImage { tag, rect, .. } => Some((tag.clone(), rect)),
                 _ => None,
@@ -248,16 +259,69 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                     height: 0,
                 };
                 display_context.external_scenes.push(scene);
+                // A scene registered after the document was laid out would otherwise wait
+                // for the next layout (which a static document never produces) to learn
+                // its visibility and size.
+                if let Some(display_list) = self.last_display_lists.get(id) {
+                    display_context.update_ext_scene_visibility(display_list);
+                }
             }
         } else if let LooperMessage::ResourceManagerMessage(message) = message {
             log::trace!("Received ResourceManagerMessage {:?}", message);
-            for window_context in self.display_contexts.values_mut() {
-                window_context.renderer.handle_resource_manager_message(message.clone());
+            // New pixels for an existing image (a camera frame) change no layout: draw the
+            // last display list again instead of waiting for a new one. Without this the
+            // texture only showed up with the next display list, so an app had to run a full
+            // pre-render per camera frame to keep the video moving.
+            // Only when the display list shows that image: a paused camera keeps updating its
+            // own texture while a frozen copy is on screen.
+            let updated = match &message {
+                har_types::resources::ResourceManagerMessage::Update(token, _) => Some(*token),
+                _ => None,
+            };
+            let shows = |display_list: &&DisplayList| {
+                updated.is_some_and(|t| display_list_shows(display_list, t))
+            };
+            let mut token = None;
+            for (id, display_context) in self.display_contexts.iter_mut() {
+                display_context.renderer.handle_resource_manager_message(message.clone());
+                let Some(display_list) = self.last_display_lists.get(id).filter(shows) else {
+                    continue;
+                };
+                let token = token.get_or_insert_with(|| self.fps_monitor.frame_start());
+                // # Safety: No other thread has access to any renderer context. The textures
+                // of the display list's images are uploaded (if dirty) right after the context
+                // is current, as on a new display list with a camera frame.
+                unsafe {
+                    if let Err(e) = display_context.renderer.make_current() {
+                        log::error!("Redraw after a resource update: make_current failed: {e:?}");
+                        continue;
+                    }
+                    if let Err(e) = display_context.renderer.load_additional_images(display_list) {
+                        log::error!("Redraw after a resource update: image upload failed: {e:?}");
+                        continue;
+                    }
+                }
+                for renderer in display_context.external_renderers.values() {
+                    let _ = renderer.message_port.send(ExternalRendererMessage::RenderStart);
+                }
+                token.render_started();
+                // # Safety: The renderer's context was made current above.
+                unsafe {
+                    display_context.renderer.render(display_list);
+                }
+                token.render_finished();
+                for renderer in display_context.external_renderers.values() {
+                    let _ = renderer.message_port.send(ExternalRendererMessage::SwapComplete);
+                }
+            }
+            if let Some(token) = token {
+                self.fps_monitor.complete_frame(token);
             }
         } else {
             let mut token = self.fps_monitor.frame_start();
             let new_image_available = matches!(message, LooperMessage::DisplayListAndCamera { .. });
             let (view_descriptor, new_doc) = message.extract_view_descriptor();
+            let mut presented = Vec::new();
             for mut view_descriptor in view_descriptor {
                 let current_display_id = view_descriptor.display_id;
                 let display_context = self.display_contexts.get_mut(&current_display_id);
@@ -290,7 +354,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
 
                     // Update visibility of external renderers based on the contents of the
                     // display list.
-                    display_context.update_ext_scene_visibility(&view_descriptor);
+                    display_context.update_ext_scene_visibility(&view_descriptor.display_list);
 
                     // Let external renderers know that a new frame is starting to render.
                     for renderer in display_context.external_renderers.values() {
@@ -305,6 +369,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                         display_context.renderer.render(&view_descriptor.display_list);
                     }
                     token.render_finished();
+                    presented.push(current_display_id);
                     display_context.interaction_helper =
                         InteractionHelper::from_display_list(&view_descriptor.display_list);
 
@@ -320,6 +385,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                 self.last_display_lists.insert(current_display_id, view_descriptor.display_list);
             }
             self.fps_monitor.complete_frame(token);
+            self.frames_presented(&presented);
         }
         Ok(TickOutput::default())
     }
@@ -405,101 +471,129 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
     fn add_display(&mut self, options: LooperOptions) -> Result<(), Error> {
         let display_id = options.display_id.expect("Display id is not specified");
 
-        let display_path = options
-            .display_params
-            .get("path")
-            .cloned()
-            .unwrap_or("/dev/dri/card0".to_string())
-            .clone();
+        // Default build: this process owns the display and renders straight to KMS.
+        #[cfg(not(feature = "client"))]
+        let context_id = {
+            let display_path = options
+                .display_params
+                .get("path")
+                .cloned()
+                .unwrap_or("/dev/dri/card0".to_string())
+                .clone();
 
-        let display_interface_val = options.display_params.get("interface_type");
-        let display_interface = if let Some(value) = display_interface_val {
-            let interface_type = str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
-            Some(interface_type)
-        } else {
-            None
-        };
+            let display_interface_val = options.display_params.get("interface_type");
+            let display_interface = if let Some(value) = display_interface_val {
+                let interface_type =
+                    str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
+                Some(interface_type)
+            } else {
+                None
+            };
 
-        let display_interface_id_val = options.display_params.get("interface_id");
-        let display_interface_id: Option<u32> = if let Some(value) = display_interface_id_val {
-            let interface_id = str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
-            Some(interface_id)
-        } else {
-            None
-        };
+            let display_interface_id_val = options.display_params.get("interface_id");
+            let display_interface_id: Option<u32> = if let Some(value) = display_interface_id_val {
+                let interface_id =
+                    str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
+                Some(interface_id)
+            } else {
+                None
+            };
 
-        let edid_hash_val = options.display_params.get("edid_hash");
-        let edid_hash: Option<u64> = if let Some(value) = edid_hash_val {
-            let hash = str::parse::<u64>(value).map_err(|e| Error::Msg(e.to_string()))?;
-            Some(hash)
-        } else {
-            None
-        };
+            let edid_hash_val = options.display_params.get("edid_hash");
+            let edid_hash: Option<u64> = if let Some(value) = edid_hash_val {
+                let hash = str::parse::<u64>(value).map_err(|e| Error::Msg(e.to_string()))?;
+                Some(hash)
+            } else {
+                None
+            };
 
-        let z_order_val = options.display_params.get("z_order");
-        let z_order: Option<u32> = if let Some(value) = z_order_val {
-            let z_order = str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
-            Some(z_order)
-        } else {
-            None
-        };
+            let z_order_val = options.display_params.get("z_order");
+            let z_order: Option<u32> = if let Some(value) = z_order_val {
+                let z_order = str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
+                Some(z_order)
+            } else {
+                None
+            };
 
-        let use_preferred_mode = options.display_params.get("use_preferred_mode");
-        let use_preferred_mode = if let Some(value) = use_preferred_mode {
-            str::parse::<bool>(value).map_err(|e| Error::Msg(e.to_string()))?
-        } else {
-            true
-        };
+            let use_preferred_mode = options.display_params.get("use_preferred_mode");
+            let use_preferred_mode = if let Some(value) = use_preferred_mode {
+                str::parse::<bool>(value).map_err(|e| Error::Msg(e.to_string()))?
+            } else {
+                true
+            };
 
-        let use_exact_size = options.display_params.get("use_exact_size");
-        let use_exact_size = if let Some(value) = use_exact_size {
-            str::parse::<bool>(value).map_err(|e| Error::Msg(e.to_string()))?
-        } else {
-            true
-        };
+            let use_exact_size = options.display_params.get("use_exact_size");
+            let use_exact_size = if let Some(value) = use_exact_size {
+                str::parse::<bool>(value).map_err(|e| Error::Msg(e.to_string()))?
+            } else {
+                true
+            };
 
-        let color_format = if let Some(format_string) = options.display_params.get("color_format") {
-            match ColorFormat::from_str(format_string.as_str()) {
-                Ok(format) => Some(format),
-                Err(e) => {
-                    log::warn!("Color format configuration is invalid: {:?}", e);
+            let color_format =
+                if let Some(format_string) = options.display_params.get("color_format") {
+                    match ColorFormat::from_str(format_string.as_str()) {
+                        Ok(format) => Some(format),
+                        Err(e) => {
+                            log::warn!("Color format configuration is invalid: {:?}", e);
+                            None
+                        }
+                    }
+                } else {
                     None
-                }
-            }
-        } else {
-            None
+                };
+
+            let msaa_samples = options.display_params.get("msaa_samples");
+            let msaa_samples = if let Some(value) = msaa_samples {
+                str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?
+            } else {
+                1
+            };
+
+            let use_msaa_resolve_buffer = options.display_params.get("use_msaa_resolve_buffer");
+            let use_msaa_resolve_buffer = if let Some(value) = use_msaa_resolve_buffer {
+                str::parse::<bool>(value).map_err(|e| Error::Msg(e.to_string()))?
+            } else {
+                false
+            };
+
+            #[allow(deprecated)]
+            HarGlContextId::DirectRendering(HarDirectRenderingContextId {
+                path: display_path,
+                interface_type: display_interface,
+                interface_id: display_interface_id,
+                edid_hash,
+                z_order,
+                width: Some(options.width),
+                height: Some(options.height),
+                samples: Some(msaa_samples),
+                use_msaa_resolve_buffer,
+                use_preferred_mode,
+                use_exact_size,
+                color_format,
+            })
         };
 
-        let msaa_samples = options.display_params.get("msaa_samples");
-        let msaa_samples = if let Some(value) = msaa_samples {
-            str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?
-        } else {
-            1
-        };
-
-        let use_msaa_resolve_buffer = options.display_params.get("use_msaa_resolve_buffer");
-        let use_msaa_resolve_buffer = if let Some(value) = use_msaa_resolve_buffer {
-            str::parse::<bool>(value).map_err(|e| Error::Msg(e.to_string()))?
-        } else {
-            false
-        };
-
-        #[allow(deprecated)]
-        let context_id = HarGlContextId::DirectRendering(HarDirectRenderingContextId {
-            path: display_path,
-            interface_type: display_interface,
-            interface_id: display_interface_id,
-            edid_hash,
-            z_order,
-            width: Some(options.width),
-            height: Some(options.height),
-            samples: Some(msaa_samples),
-            use_msaa_resolve_buffer,
-            use_preferred_mode,
-            use_exact_size,
-            color_format,
+        // Client build (feature "client", like "headless"): this process is a client of a HAR
+        // master. The frame goes to the master's wl_surface instead of KMS; the master shows it
+        // in the document node named by "zone_tag". Everything above the context id is shared.
+        #[cfg(feature = "client")]
+        let context_id = HarGlContextId::WaylandSurface(HarWaylandSurfaceContextId {
+            socket: options.display_params.get("wayland_socket").cloned(),
+            tag: options
+                .display_params
+                .get("zone_tag")
+                .cloned()
+                .unwrap_or_else(|| format!("#zone/{}", display_id)),
+            render_node: options
+                .display_params
+                .get("render_node")
+                .cloned()
+                .unwrap_or_else(|| "/dev/dri/renderD128".to_string()),
+            width: options.width,
+            height: options.height,
         });
-        log::info!("Creating HAR Direct Rendering context with id: {:?}", context_id);
+
+        log::info!("Creating HAR GL context with id: {:?}", context_id);
         let impeller_gl_context = ImpellerGLContext {
             context_manager: self.gl_context_manager.clone(),
             context_id: context_id.clone(),
@@ -587,11 +681,22 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
 }
 
 impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
+    /// Tells the UI event listener that frames of `displays` were drawn (the reducer paces
+    /// its frames by this, see `UiEventListener::frame_presented`).
+    fn frames_presented(&mut self, displays: &[DisplayId]) {
+        if let Some(listener) = &mut self.event_handler {
+            for display_id in displays {
+                listener.frame_presented(*display_id);
+            }
+        }
+    }
+
     fn force_redraw(&mut self, target: RedrawTarget) {
         #[cfg(feature = "tracing-android")]
         let trace_span = crate::tracing::info_span!("looper: force_redraw", ?target).entered();
         if !self.last_display_lists.is_empty() {
             let mut token = self.fps_monitor.frame_start();
+            let mut presented = Vec::new();
             for (display_id, display_list) in &self.last_display_lists {
                 let should_redraw = match &target {
                     RedrawTarget::AllDisplays => true,
@@ -628,6 +733,7 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
                         display_context.renderer.render(display_list);
                     }
                     token.render_finished();
+                    presented.push(*display_id);
 
                     // Let external renderers know that a new frame is now visible.
                     for renderer in display_context.external_renderers.values() {
@@ -638,6 +744,7 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
                 }
             }
             self.fps_monitor.complete_frame(token);
+            self.frames_presented(&presented);
         }
         #[cfg(feature = "tracing-android")]
         drop(trace_span);

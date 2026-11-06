@@ -47,7 +47,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use task_scheduler::TaskScheduler;
 
 /// Executes the action on the state.
@@ -62,6 +62,59 @@ pub fn reducer<StateType, CustomType: Eq + Hash, ActionType: StateAction<StateTy
     side_effects
 }
 
+/// A frame that the looper did not report drawn within this time counts as drawn (a frame
+/// the looper dropped, or a platform that reports but missed one).
+const FRAME_PRESENTED_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Paces the frames by the display, as Flutter schedules one frame per vsync: after a frame
+/// was sent, the next one waits until the looper reports that frame drawn
+/// (`UiEventListener::frame_presented`, `Actions::FramePresented`); the actions in between
+/// change the state, and the next frame shows them all. Until the first report the platform
+/// may not send any (the reference loopers), then every batch is drawn as before.
+#[derive(Debug, Default)]
+pub(crate) struct FramePacing {
+    /// The looper reports frames: pace by them.
+    paced: bool,
+    /// When the last frame was sent, until the looper reports it drawn.
+    in_flight: Option<Instant>,
+    /// Changes since the last frame that are not drawn yet.
+    pending: bool,
+}
+
+impl FramePacing {
+    /// The looper drew the last frame.
+    pub(crate) fn presented(&mut self) {
+        self.paced = true;
+        self.in_flight = None;
+    }
+
+    /// Whether a frame may be sent now.
+    pub(crate) fn may_render(&self, now: Instant) -> bool {
+        !self.paced
+            || self
+                .in_flight
+                .is_none_or(|since| now.duration_since(since) >= FRAME_PRESENTED_TIMEOUT)
+    }
+
+    /// A frame was sent.
+    pub(crate) fn rendered(&mut self, now: Instant) {
+        if self.paced {
+            self.in_flight = Some(now);
+        }
+        self.pending = false;
+    }
+
+    /// Changes were not drawn, a frame is due when the looper is done.
+    pub(crate) fn skipped(&mut self) {
+        self.pending = true;
+    }
+
+    /// Changes are waiting to be drawn.
+    pub(crate) fn pending(&self) -> bool {
+        self.pending
+    }
+}
+
 /// Internal Actions type that supports customer defined actions (CustomActions).
 #[derive(Clone, Debug)]
 pub enum Actions<CustomActionsType> {
@@ -71,6 +124,9 @@ pub enum Actions<CustomActionsType> {
     SwapDocument(DocumentSwitch, ChannelResponder<GenericResponse>),
     /// Triggers a state change event without changing the state.
     Refresh,
+    /// The looper drew a frame (`UiEventListener::frame_presented`): the next frame may go.
+    /// Does not change the state (`FramePacing`).
+    FramePresented,
     /// Tells the reducer to stop receiving and complete its thread. When the reducer is dropped,
     /// all owned channels, including the Looper's sender will be dropped.
     /// This will make the Looper complete its main loop and shut down all renderers/windows.
@@ -102,7 +158,7 @@ where
         side_effects: &mut Vec<SideEffects<CustomSideEffectsType>>,
     ) {
         match self {
-            Actions::Refresh => {
+            Actions::Refresh | Actions::FramePresented => {
                 // Does not change the state
             }
             Actions::SaveAndLoadDocument(doc_update, responder) => {
@@ -155,6 +211,8 @@ pub struct DefaultReducer<
 > {
     action_tx: Sender<Actions<CustomActionsType>>,
     action_rx: Option<Receiver<Actions<CustomActionsType>>>,
+    /// One frame per frame drawn, see `FramePacing`.
+    pacing: FramePacing,
     side_effects_tx: Sender<CustomSideEffectsType>,
     state: StateType,
     model: UiModelType,
@@ -208,6 +266,7 @@ where
     ) -> Self {
         DefaultReducer {
             action_tx: tx,
+            pacing: FramePacing::default(),
             action_rx: Some(rx),
             state,
             model,
@@ -270,11 +329,23 @@ where
             .as_ref()
             .and_then(|factory| factory.new_layout_helper().ok())
             .map(|layout_helper| Arc::new(Mutex::new(layout_helper)));
-        let available_iterator =
+        let mut available_iterator =
             IterAvailable::from(self.action_rx.take().expect("Must have a receiver at start."));
         // Iterate the actions channel
         // Process all pending actions before creating a display list.
-        'receiver: for action_lists in available_iterator {
+        // With a frame pending (changes not drawn yet, the last frame still being drawn) the
+        // wait is bounded: the frame goes out when the looper reports the last one drawn, or
+        // after the timeout.
+        'receiver: loop {
+            let next = if self.pacing.pending() {
+                available_iterator.next_within(FRAME_PRESENTED_TIMEOUT)
+            } else {
+                available_iterator.next()
+            };
+            let Some(action_lists) = next else { break };
+            // The looper's reports alone change nothing: they only release a pending frame.
+            let only_reports = !action_lists.is_empty()
+                && action_lists.iter().all(|action| matches!(action, Actions::FramePresented));
             // Process the batch of actions.
             match self.process_action_batch(action_lists, &document_loader, &looper_tx) {
                 Ok((should_exit, doc_opt)) => {
@@ -314,6 +385,17 @@ where
             // Present the application state on the UI model
             PresenterType::present(&mut self.model, &self.state);
 
+            // One frame per frame drawn: while the last one is being drawn, the changes wait
+            // for the looper's report (FramePresented) and go out together. A report with
+            // nothing pending is the end of a frame, not the start of one.
+            if only_reports && !self.pacing.pending() {
+                continue;
+            }
+            if !self.pacing.may_render(Instant::now()) {
+                self.pacing.skipped();
+                continue;
+            }
+
             // We can only render if there is a document available. Skip otherwise, but keep
             // going.
             let mut fps_token = fps_monitor.frame_start();
@@ -334,6 +416,7 @@ where
 
                 if result.is_ok() {
                     new_doc_available = false;
+                    self.pacing.rendered(now);
                     if let Some(update_policy) = update_policy {
                         // Send the refresh action if the update policy requires it.
                         ui_update_timer.request_update(update_policy, || Actions::Refresh);
@@ -400,6 +483,10 @@ where
             if let Actions::Exit = action {
                 should_exit = true;
                 break;
+            }
+            if let Actions::FramePresented = action {
+                self.pacing.presented();
+                continue;
             }
             if let Actions::PerformUserInputEvent(input_event) = action {
                 if let Err(err) = looper_tx.send(LooperMessage::DispatchUserInputEvent(input_event))
@@ -1121,5 +1208,47 @@ mod reducer_tests {
 
     fn find_node(display: &ViewDescriptor, node_name: &str) -> Option<DisplayListEntry> {
         display.display_list.iter().find(|&node| node.name.as_deref() == Some(node_name)).cloned()
+    }
+}
+
+#[cfg(test)]
+mod frame_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn without_reports_every_batch_is_drawn() {
+        let mut pacing = FramePacing::default();
+        let now = Instant::now();
+        assert!(pacing.may_render(now));
+        pacing.rendered(now);
+        assert!(pacing.may_render(now), "no report ever: not paced");
+        assert!(!pacing.pending());
+    }
+
+    #[test]
+    fn with_reports_one_frame_per_frame_drawn() {
+        let mut pacing = FramePacing::default();
+        let now = Instant::now();
+        pacing.rendered(now);
+        pacing.presented();
+        assert!(pacing.may_render(now), "the last frame was drawn");
+        pacing.rendered(now);
+        assert!(!pacing.may_render(now), "the last frame is being drawn");
+        pacing.skipped();
+        assert!(pacing.pending());
+        pacing.presented();
+        assert!(pacing.may_render(now));
+        pacing.rendered(now);
+        assert!(!pacing.pending());
+    }
+
+    #[test]
+    fn a_report_that_does_not_come_is_assumed_after_the_timeout() {
+        let mut pacing = FramePacing::default();
+        let now = Instant::now();
+        pacing.presented();
+        pacing.rendered(now);
+        assert!(!pacing.may_render(now + Duration::from_millis(50)));
+        assert!(pacing.may_render(now + FRAME_PRESENTED_TIMEOUT));
     }
 }
