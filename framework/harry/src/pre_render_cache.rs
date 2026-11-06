@@ -45,8 +45,15 @@ pub struct PreRenderCache {
     /// The output of the "Resolve Variables" Pass from the previous frame.
     /// This is a `SquooshView` tree that has had structural overrides applied AND variables
     /// resolved.
-    /// It is ready for the Layout pass.
-    pub cached_resolved_tree: Option<SquooshView>,
+    /// It is ready for the Layout pass. Shared, so a worker thread can copy it for the next
+    /// frame (`pre_renderer::tree_worker`).
+    pub cached_resolved_tree: Option<Arc<SquooshView>>,
+
+    /// Bumped whenever `cached_resolved_tree` is replaced; tags the prepared copies.
+    pub cached_tree_generation: u64,
+
+    /// A copy of `cached_resolved_tree` prepared off the render thread for the next cache hit.
+    pub spare_resolved_tree: SpareTree,
 
     /// The fully resolved `SquooshView` tree from the previous frame's animation pass.
     /// This is used as the baseline for calculating animations (e.g., transitions) for the current
@@ -66,6 +73,9 @@ pub struct PreRenderCache {
     /// The ID of the root node requested in the last frame.
     pub last_root_node_id: String,
 }
+
+/// A prepared copy of the resolved tree and the `cached_tree_generation` it was made from.
+pub type SpareTree = Arc<Mutex<Option<(u64, SquooshView)>>>;
 
 /// Calculates stable hashes for `RenderCustomizations`.
 ///
@@ -90,10 +100,23 @@ pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u
             v.hash(&mut node_structural_hasher);
             has_structural_layout = true;
         }
+        // List items: which nodes get cloned, in which order, and each item's structural
+        // customizations (e.g. text) are structural. Their display customizations (opacity,
+        // position) and the content descriptor only need a new display list, so a list whose
+        // rows fade or slide does not rebuild the resolved tree every frame.
+        let mut list_display = None;
         if let Some(v) = collection.get_list_customization() {
-            // TODO: Implement Hash for ListCustomization properly.
-            // For now, use Debug as a placeholder for stability.
-            format!("{:?}", v).hash(&mut node_structural_hasher);
+            let mut items_display_hasher = DefaultHasher::new();
+            for item in v.items() {
+                item.unique_id().hash(&mut node_structural_hasher);
+                format!("{:?}", item.node_selector()).hash(&mut node_structural_hasher);
+                let (item_structural, item_display) =
+                    compute_customization_hashes(item.render_customization());
+                item_structural.hash(&mut node_structural_hasher);
+                item.content_descriptor().hash(&mut items_display_hasher);
+                item_display.hash(&mut items_display_hasher);
+            }
+            list_display = Some(items_display_hasher.finish());
             has_structural_layout = true;
         }
         if let Some(v) = collection.get_text() {
@@ -109,10 +132,6 @@ pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u
             has_structural_layout = true;
         }
         if let Some(v) = collection.get_node_size_override() {
-            format!("{:?}", v).hash(&mut node_structural_hasher);
-            has_structural_layout = true;
-        }
-        if let Some(v) = collection.get_node_position_override() {
             format!("{:?}", v).hash(&mut node_structural_hasher);
             has_structural_layout = true;
         }
@@ -155,6 +174,19 @@ pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u
         }
         if let Some(v) = collection.get_animation_customization() {
             format!("{:?}", v).hash(&mut node_display_hasher);
+            has_display = true;
+        }
+        // Display, not structural: the position override is only applied as a translation
+        // when the display list is generated (generation.rs); the layout never reads it.
+        // Hashed as structural it made every frame of a moving panel rebuild the resolved
+        // tree and rerun the whole layout.
+        if let Some(v) = collection.get_node_position_override() {
+            v.x().map(f32::to_bits).hash(&mut node_display_hasher);
+            v.y().map(f32::to_bits).hash(&mut node_display_hasher);
+            has_display = true;
+        }
+        if let Some(v) = list_display {
+            v.hash(&mut node_display_hasher);
             has_display = true;
         }
 
@@ -328,10 +360,6 @@ mod tests {
         let mut c_size = RenderCustomizations::new();
         c_size.set_node_size_override("n", NodeSizeOverride::new(Some(1.0), Some(1.0)));
         assert_ne!(compute_customization_hashes(&c_size).0, base_struct);
-
-        let mut c_pos = RenderCustomizations::new();
-        c_pos.set_node_position_override("n", NodePositionOverride::new(Some(1.0), Some(1.0)));
-        assert_ne!(compute_customization_hashes(&c_pos).0, base_struct);
     }
 
     #[test]
@@ -363,5 +391,49 @@ mod tests {
         use customizations::AnimationOverride;
         c_anim.set_animation_override("n", AnimationOverride::DisableAnimation);
         assert_ne!(compute_customization_hashes(&c_anim).1, base_disp);
+
+        let mut c_pos = RenderCustomizations::new();
+        c_pos.set_node_position_override("n", NodePositionOverride::new(Some(1.0), Some(1.0)));
+        assert_ne!(compute_customization_hashes(&c_pos).1, base_disp);
+    }
+
+    #[test]
+    fn test_list_item_fade_keeps_structural_hash() {
+        use customizations::render_customizations::{ListItem, NodeSelector};
+        let list = |alpha: f32, text: &str| {
+            let mut item = RenderCustomizations::new();
+            item.set_text_content("label", text);
+            item.set_opacity("row", alpha);
+            let mut c = RenderCustomizations::new();
+            c.set_list_override(
+                "items",
+                ListCustomization::new(vec![ListItem::new(
+                    "0".to_string(),
+                    format!("0|{alpha}"),
+                    NodeSelector::Node { node_id: "row".to_string() },
+                    item,
+                )]),
+            );
+            compute_customization_hashes(&c)
+        };
+        let (struct_a, disp_a) = list(0.5, "Wi-Fi");
+        let (struct_b, disp_b) = list(0.6, "Wi-Fi");
+        let (struct_c, _) = list(0.6, "Bluetooth");
+        assert_eq!(struct_a, struct_b, "fading a row is not structural");
+        assert_ne!(disp_a, disp_b, "but it needs a new display list");
+        assert_ne!(struct_b, struct_c, "a new row text is structural (text is measured)");
+    }
+
+    #[test]
+    fn test_position_override_keeps_structural_hash() {
+        // A moving panel must not invalidate the resolved tree and the layout.
+        let mut a = RenderCustomizations::new();
+        a.set_node_position_override("panel", NodePositionOverride::new(None, Some(10.0)));
+        let mut b = RenderCustomizations::new();
+        b.set_node_position_override("panel", NodePositionOverride::new(None, Some(11.0)));
+        let (struct_a, disp_a) = compute_customization_hashes(&a);
+        let (struct_b, disp_b) = compute_customization_hashes(&b);
+        assert_eq!(struct_a, struct_b);
+        assert_ne!(disp_a, disp_b);
     }
 }

@@ -1,0 +1,147 @@
+/*
+ * Copyright (C) 2025 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! Per-pass timing of `PreRenderer::render`, for finding where a frame goes on slow CPUs.
+//!
+//! Off unless the process runs with `HAR_PASS_TIMING=1`. When on, one info line every
+//! `REPORT_EVERY` frames with the average and the maximum of each pass in milliseconds.
+
+use customizations::render_customizations::RenderCustomizations;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The passes of `PreRenderer::render`, in order.
+#[derive(Clone, Copy)]
+pub(crate) enum Pass {
+    /// Cache lookup and clone, or rebuild: overrides and variable resolution.
+    Resolve,
+    /// `DynamicLayout::compute` (cache miss) or reuse, plus `apply_to_view`.
+    Layout,
+    Animate,
+    GenerateDl,
+    /// Storing the tree as the previous one and computing the next update policy.
+    Finish,
+}
+
+const PASSES: usize = 5;
+const NAMES: [&str; PASSES] = ["resolve", "layout", "animate", "dl", "finish"];
+const REPORT_EVERY: u32 = 30;
+
+#[derive(Default)]
+struct Stats {
+    frames: u32,
+    tree_rebuilds: u32,
+    layout_computes: u32,
+    sum: [Duration; PASSES],
+    max: [Duration; PASSES],
+    total_sum: Duration,
+    total_max: Duration,
+}
+
+fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("HAR_PASS_TIMING").is_ok_and(|v| v == "1"))
+}
+
+fn stats() -> &'static Mutex<Stats> {
+    static STATS: OnceLock<Mutex<Stats>> = OnceLock::new();
+    STATS.get_or_init(|| Mutex::new(Stats::default()))
+}
+
+/// Times one call of `PreRenderer::render`. All methods are no-ops when timing is off.
+pub(crate) struct FrameTimer {
+    start: Option<Instant>,
+    last: Option<Instant>,
+    passes: [Duration; PASSES],
+}
+
+impl FrameTimer {
+    pub(crate) fn start() -> Self {
+        let now = enabled().then(Instant::now);
+        Self { start: now, last: now, passes: [Duration::ZERO; PASSES] }
+    }
+
+    /// Ends `pass`: the time since the previous mark is charged to it.
+    pub(crate) fn mark(&mut self, pass: Pass) {
+        let Some(last) = self.last else { return };
+        let now = Instant::now();
+        self.passes[pass as usize] += now - last;
+        self.last = Some(now);
+    }
+
+    /// Ends the frame. `rebuilt`/`relaid`: the resolved tree / the layout were recomputed.
+    pub(crate) fn finish(self, rebuilt: bool, relaid: bool) {
+        let Some(start) = self.start else { return };
+        let total = start.elapsed();
+        let Ok(mut s) = stats().lock() else { return };
+        s.frames += 1;
+        s.tree_rebuilds += rebuilt as u32;
+        s.layout_computes += relaid as u32;
+        for (i, d) in self.passes.iter().enumerate() {
+            s.sum[i] += *d;
+            s.max[i] = s.max[i].max(*d);
+        }
+        s.total_sum += total;
+        s.total_max = s.total_max.max(total);
+        if s.frames < REPORT_EVERY {
+            return;
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let n = s.frames as f64;
+        let passes = (0..PASSES)
+            .map(|i| format!("{} {:.1}/{:.1}", NAMES[i], ms(s.sum[i]) / n, ms(s.max[i])))
+            .collect::<Vec<_>>()
+            .join(", ");
+        log::info!(
+            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {})",
+            s.frames,
+            ms(s.total_sum) / n,
+            ms(s.total_max),
+            passes,
+            s.tree_rebuilds,
+            s.layout_computes
+        );
+        *s = Stats::default();
+    }
+}
+
+/// Logs which nodes' customizations changed since the previous rebuild, to see what keeps the
+/// resolved-tree cache from hitting. Only with timing on, at most once a second.
+pub(crate) fn log_changed_customizations(customizations: &RenderCustomizations) {
+    if !enabled() {
+        return;
+    }
+    static PREVIOUS: OnceLock<Mutex<(HashMap<String, String>, Option<Instant>)>> = OnceLock::new();
+    let Ok(mut prev) = PREVIOUS.get_or_init(|| Mutex::new((HashMap::new(), None))).lock() else {
+        return;
+    };
+    let current: HashMap<String, String> =
+        customizations.iter().map(|(k, v)| (k.clone(), format!("{v:?}"))).collect();
+    let due = prev.1.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+    if due && !prev.0.is_empty() {
+        let mut changed: Vec<String> = current
+            .iter()
+            .filter(|(k, v)| prev.0.get(*k) != Some(*v))
+            .map(|(k, v)| format!("{k}: {}", v.chars().take(160).collect::<String>()))
+            .collect();
+        changed.extend(prev.0.keys().filter(|k| !current.contains_key(*k)).map(|k| format!("{k}: removed")));
+        changed.sort();
+        log::info!("pre-render tree rebuild, changed customizations: {changed:?}");
+        prev.1 = Some(Instant::now());
+    }
+    prev.0 = current;
+}
