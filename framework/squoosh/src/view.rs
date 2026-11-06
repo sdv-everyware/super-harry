@@ -191,6 +191,8 @@ impl SquooshViewBuilder {
             layout_params: self.layout_params,
             running_animation: None,
             should_animate_children: false,
+            drawn_style: None,
+            drawn_drawable: None,
             update_request: UpdateRequest::None,
             list_data: self.list_data,
             variable_bindings: self.variable_bindings,
@@ -228,6 +230,13 @@ pub struct SquooshView {
     should_animate_children: bool,
     /// The next update request time for animations in this view or its children.
     update_request: UpdateRequest,
+    /// The style the view is drawn with this frame: `style` (the resolved design) with the
+    /// customizations and the running animation applied (`apply_customization`). `style`
+    /// itself is never written by a frame, so the same tree serves frame after frame.
+    drawn_style: Option<Style>,
+    /// The drawable the view is drawn with this frame when an animation changes its shape
+    /// (`apply_customization`); `drawable` itself is never written by a frame either.
+    drawn_drawable: Option<Drawable>,
     list_data: ListViewData,
     /// Bindings that link style properties to variables.
     variable_bindings: Vec<VariableBinding>,
@@ -261,6 +270,8 @@ impl SquooshView {
             },
             running_animation: None,
             should_animate_children: false,
+            drawn_style: None,
+            drawn_drawable: None,
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -290,6 +301,8 @@ impl SquooshView {
             },
             running_animation: None,
             should_animate_children: false,
+            drawn_style: None,
+            drawn_drawable: None,
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -419,8 +432,12 @@ impl SquooshView {
             to_variant,
         );
 
+        // The tree is reused from frame to frame: what the last frame decided for the children
+        // does not carry over.
+        self.should_animate_children = false;
         if let Some(ref mut previous_view) = previous_view {
-            // This node has animations running already.
+            // This node has animations running already (a tree built this frame: the
+            // animations live in the previous frame's tree).
             // Move the animations from the last frame to the current animations map, so they will
             // be updated. These animations might be overwritten by newer ones.
             if let Some(animation) = previous_view.take_running_animation() {
@@ -688,14 +705,27 @@ impl SquooshView {
         // Update the view's animated parameters.
         self.layout_params = view_params;
 
-        // Update the view's style to match the current animation state.
-        self.style = customized_style;
+        // The style to draw this frame; the resolved `style` stays as it is.
+        self.drawn_style = Some(customized_style);
 
-        if let Some(shape) = out_shape {
-            if matches!(self.drawable, Drawable::Shape { .. }) {
-                self.drawable = Drawable::Shape { shape };
-            }
-        }
+        // The shape to draw this frame (an animation may change it); the resolved `drawable`
+        // stays as it is, like the style.
+        self.drawn_drawable = match (out_shape, &self.drawable) {
+            (Some(shape), Drawable::Shape { .. }) => Some(Drawable::Shape { shape }),
+            _ => None,
+        };
+    }
+
+    /// The style the view is drawn with: the resolved style with the customizations and the
+    /// animation of the last `apply_customization`, the resolved style before any.
+    pub fn drawn_style(&self) -> &Style {
+        self.drawn_style.as_ref().unwrap_or(&self.style)
+    }
+
+    /// The drawable the view is drawn with: the resolved drawable, or the shape of the last
+    /// `apply_customization` when an animation changes it.
+    pub fn drawn_drawable(&self) -> &Drawable {
+        self.drawn_drawable.as_ref().unwrap_or(&self.drawable)
     }
 
     /// Recursively updates this view's animation update request from its children.

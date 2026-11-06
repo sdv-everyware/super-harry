@@ -112,8 +112,9 @@ impl<'a> PreRenderer<'a> {
         // - drawing it, its masks and children.
         // , but only if the opacity is also zero
         let node_visible = view_customization.get_visibility().unwrap_or(true);
-        let node_opacity = view_customization.get_opacity().unwrap_or(view.style().opacity);
-        let style = view.style();
+        // the style of this frame: customizations and animation applied
+        let style = view.drawn_style();
+        let node_opacity = view_customization.get_opacity().unwrap_or(style.opacity);
         let should_render_subtree = node_visible
             && node_opacity > 0.0
             && style.layout.display != squoosh::drawable::layout::Display::None;
@@ -260,7 +261,7 @@ impl<'a> PreRenderer<'a> {
 
         // Try to generate a display list entry for this view's drawable data
         // (if any).
-        match &view.drawable() {
+        match view.drawn_drawable() {
             Drawable::Shape { shape } => {
                 // Shadow the original shape.
                 log::trace!("DL: Shape name \"{}\", shape: {:?}", view_name, &shape);
@@ -375,7 +376,7 @@ impl<'a> PreRenderer<'a> {
 
                         // See if there is a meter customization on this arc.
                         if let Some(arc_meter) = maybe_get_arc_meter(
-                            view.style(),
+                            view.drawn_style(),
                             view_customization,
                             stroke_cap,
                             *inner_radius,
@@ -743,7 +744,7 @@ impl<'a> PreRenderer<'a> {
 
             // Check to see if this child is a mask layer, and push a mask layer entry to
             // the display list if so.
-            if let Some(mask_layer) = maybe_get_mask_layer(child.drawable(), &mask_bounds, false) {
+            if let Some(mask_layer) = maybe_get_mask_layer(child.drawn_drawable(), &mask_bounds, false) {
                 // Pop the previous mask layer, if any.
                 if let Some(mask_layer_name) = current_mask_layer {
                     pop_mask_layer(dl, view_name, &mask_layer_name, level, allocator);
@@ -790,7 +791,7 @@ impl<'a> PreRenderer<'a> {
             // If this child was a mask layer, push another mask layer that will allow the
             // subsequent layers under the mask to be blended normally (otherwise, they might
             // override the blending mode that's needed for the alpha mask to work properly).
-            if let Some(mask_layer) = maybe_get_mask_layer(child.drawable(), &mask_bounds, true) {
+            if let Some(mask_layer) = maybe_get_mask_layer(child.drawn_drawable(), &mask_bounds, true) {
                 // Push layer for the following masked layers.
                 dl.push(DisplayListEntry {
                     bounds,
