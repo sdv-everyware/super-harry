@@ -67,6 +67,22 @@ impl TextHelper {
     pub fn base_customizations(&self) -> &RenderCustomizations {
         &self.customizations
     }
+
+    /// The customizations of the subtree (list item) this helper is in, if any.
+    pub(crate) fn subtree_customization(&self) -> Option<Arc<RenderCustomizations>> {
+        self.subtree_customization.clone()
+    }
+
+    /// A copy of this helper that looks customizations up in `subtree` first, as the helper
+    /// that visited the node did (layout measures text later, from a callback).
+    pub(crate) fn with_subtree_customization(
+        &self,
+        subtree: Option<Arc<RenderCustomizations>>,
+    ) -> Self {
+        let mut helper = self.clone();
+        helper.subtree_customization = subtree;
+        helper
+    }
 }
 
 impl TextHelper {

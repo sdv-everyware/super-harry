@@ -350,6 +350,86 @@ mod tests {
     }
 
     #[test]
+    fn test_opacity_in_list_item_reaches_the_drawn_style() {
+        use display_list::DisplayListAppearance;
+        use squoosh::drawable::drawable::Drawable;
+        use squoosh::drawable::shape::Shape;
+        use squoosh::drawable::style::Style;
+        use squoosh::view::SquooshViewBuilder;
+
+        let rect = || Drawable::Shape { shape: Shape::Rect { is_mask: false } };
+        let mut squoosh_variant_repository = SquooshVariantRepository::new(None);
+        let doc = DesignComposeDefinition {
+            variable_map: protobuf::MessageField::some(VariableMap::default()),
+            ..Default::default()
+        };
+        // a node's drawn opacity is its own times its parent's, and a builder's default style
+        // has opacity 0: the parents are opaque, so the dot's own opacity is what is drawn
+        let opaque = || Style { opacity: 1.0, ..Style::default() };
+        let root = SquooshViewBuilder::new()
+            .node_name("Root".into())
+            .unique_id(1)
+            .drawable(rect())
+            .style(opaque())
+            .build();
+        // the template: a dot that the design hides with opacity 0 and the item shows
+        let dot = SquooshViewBuilder::new()
+            .node_name("Dot".into())
+            .unique_id(3)
+            .drawable(rect())
+            .style(Style { opacity: 0.0, ..Style::default() })
+            .build();
+        let item = SquooshViewBuilder::new()
+            .node_name("Item".into())
+            .unique_id(2)
+            .drawable(rect())
+            .style(opaque())
+            .children(vec![dot])
+            .build();
+        squoosh_variant_repository.insert(NodeQuery::name("Root").encode(), root);
+        squoosh_variant_repository.insert(NodeQuery::name("Item").encode(), item);
+
+        let mut item_customizations = RenderCustomizations::new();
+        item_customizations.set_opacity("Dot", 1.0);
+        // interactive, so the entry keeps its name in release builds
+        item_customizations.set_interactive("Dot", true);
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_list_override(
+            "Root",
+            ListCustomization::new(vec![customizations::render_customizations::ListItem::new(
+                "a".to_string(),
+                "a".to_string(),
+                NodeSelector::simple_node("Item"),
+                item_customizations,
+            )]),
+        );
+
+        let mut prerenderer =
+            create_test_prerenderer(&doc, customizations, &mut squoosh_variant_repository);
+        let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+        // SAFETY: We transmute the backing slice's lifetime to 'static.
+        // This is safe because `backing` is declared locally in the unit test, and we do
+        // not move or drop it while `bump` is in use.
+        let backing_static: &'static mut [core::mem::MaybeUninit<u8>] = unsafe {
+            std::mem::transmute::<
+                &mut [core::mem::MaybeUninit<u8>],
+                &'static mut [core::mem::MaybeUninit<u8>],
+            >(backing.as_mut_slice())
+        };
+        let mut bump = rustutils::bump::Bump::new_slice(backing_static);
+        let (dl, _) = prerenderer
+            .render("Root", &mut PreRenderCache::default(), vec![], &mut bump, backing.len())
+            .unwrap();
+        let opacity = dl.iter().find_map(|entry| match (&entry.name, &entry.appearance) {
+            (Some(name), DisplayListAppearance::Rect { style, .. }) if name == "Dot" => {
+                Some(style.opacity)
+            }
+            _ => None,
+        });
+        assert_eq!(opacity, Some(1.0), "the item's opacity, not the 0 of the design");
+    }
+
+    #[test]
     #[should_panic(expected = "Could not find node")]
     fn test_render_pipeline_error_handling_missing_node() {
         let mut squoosh_variant_repository = SquooshVariantRepository::new(None);

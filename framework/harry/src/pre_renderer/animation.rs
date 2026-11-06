@@ -16,6 +16,7 @@
 
 use crate::pre_renderer::layout::DynamicLayout;
 use crate::pre_renderer::PreRenderer;
+use customizations::render_customizations::RenderCustomizations;
 use customizations::{AnimationOverride, AnimationSpec, Customized};
 use squoosh::drawable::bounds::Rect;
 use squoosh::view::SquooshView;
@@ -51,12 +52,13 @@ impl<'a> PreRenderer<'a> {
             animate_all_changes,
             &None,
             &None,
+            &self.customizations,
         );
     }
 
     #[allow(clippy::too_many_arguments)]
     fn animate_recursive(
-        &mut self,
+        &self,
         view: &mut SquooshView,
         dynamic_layout: &DynamicLayout,
         parent_opacity: f32,
@@ -64,8 +66,11 @@ impl<'a> PreRenderer<'a> {
         animate_all_changes: bool,
         parent_animation_override: &Option<AnimationOverride>,
         inherited_spec: &Option<AnimationSpec>,
+        customizations: &RenderCustomizations,
     ) {
-        let view_customization = self.customizations.get(view.node_name());
+        // `customizations` is the scope of the node: the global one, or inside a list item the
+        // item's own (as in generation, get_customized_children).
+        let view_customization = customizations.get(view.node_name());
         let layout = dynamic_layout.get_layout(view.unique_id()).unwrap();
 
         // Fetch the bounding box from the computed layout.
@@ -96,7 +101,14 @@ impl<'a> PreRenderer<'a> {
         let opacity = view.layout_params().opacity().cloned().unwrap_or(parent_opacity);
         let should_animate_children = view.should_animate_children();
 
-        for child in view.children_mut() {
+        // The children of a list node are its items, each with its own customizations.
+        let item_scopes: Vec<&RenderCustomizations> = view_customization
+            .and_then(|c| c.get_list_customization())
+            .map(|list| list.items().iter().map(|item| item.render_customization()).collect())
+            .unwrap_or_default();
+
+        for (child_index, child) in view.children_mut().enumerate() {
+            let child_customizations = item_scopes.get(child_index).copied().unwrap_or(customizations);
             // Find the child in the previous view tree that matches this child in
             // the current tree.
             let previous_child = previous_view.as_mut().and_then(|view| {
@@ -133,6 +145,7 @@ impl<'a> PreRenderer<'a> {
                 should_animate_children,
                 &delayed_animation_for_children,
                 &spec_for_children,
+                child_customizations,
             );
         }
     }
