@@ -116,13 +116,24 @@ impl<'a> PreRenderer<'a> {
         log::trace!("generate_dl ---> Node Name: {}", view_name);
         log::trace!("  bounds: {:?}", bounds);
 
-        // Calculate the absolute bounds of the node.
-        let absolute_bounds = if let Some(parent_bounds) = parent_absolute_bounds {
+        // Where the node is drawn: its layout position, or a NodePositionOverride in its place.
+        let (x, y) = match view_customization.get_node_position_override() {
+            Some(position_override) => {
+                (position_override.x().unwrap_or(bounds.x), position_override.y().unwrap_or(bounds.y))
+            }
+            None => (bounds.x, bounds.y),
+        };
+
+        // Calculate the absolute bounds of the node, at the position it is drawn at, so a
+        // moved node is also hit-tested where it is seen (InteractionHelper uses these).
+        let absolute_bounds = {
             let mut bounds = bounds;
-            bounds.x += parent_bounds.x;
-            bounds.y += parent_bounds.y;
-            bounds
-        } else {
+            bounds.x = x;
+            bounds.y = y;
+            if let Some(parent_bounds) = parent_absolute_bounds {
+                bounds.x += parent_bounds.x;
+                bounds.y += parent_bounds.y;
+            }
             bounds
         };
 
@@ -136,16 +147,8 @@ impl<'a> PreRenderer<'a> {
         //
         // The transform consists of the view's style transform (if any) concatenated
         // with the position specified by the dynamic layout.
-        // Check for a NosePositionOverride customization and use it for translation if it exists.
-        let bounds_matrix =
-            if let Some(position_override) = view_customization.get_node_position_override() {
-                let x = position_override.x().unwrap_or(bounds.x);
-                let y = position_override.y().unwrap_or(bounds.y);
-
-                Transform::make_translate(x, y, 0.0)
-            } else {
-                Transform::make_translate(bounds.x, bounds.y, 0.0)
-            };
+        // A NodePositionOverride customization replaces the layout position (x, y above).
+        let bounds_matrix = Transform::make_translate(x, y, 0.0);
         let matrix = if let Some(transform) = &style.transform {
             log::trace!("  transform: {:?}", DecomposedMatrix2D::from(transform.clone()));
             transform.clone() * bounds_matrix
