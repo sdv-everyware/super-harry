@@ -25,6 +25,8 @@ rust_defaults {
         "libthiserror",
         "libevdev",
         "libhar_platform_api",
+        // hotplug: a device that appears after the start (src/lib.rs, EvdevService::start)
+        "libinotify",
         "liblog_rust",
     ],
     product_available: true,

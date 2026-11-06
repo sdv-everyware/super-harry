@@ -23,11 +23,12 @@ use har_platform_api::user_input::{
     key_code, KeyAction, KeyEvent, RawInputEventType, RawUserInputEvent, UserInputEvent,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
-    path::Path,
-    sync::{atomic::AtomicBool, Arc},
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Arc, Mutex},
     thread,
+    time::Duration,
 };
 use thiserror::Error;
 
@@ -332,10 +333,25 @@ impl EvdevProcessor for MultiTouchState {
     }
 }
 
+/// The directory of the evdev nodes.
+const INPUT_DIR: &str = "/dev/input";
+/// How often the hotplug watcher looks at its stop flag while no node appears.
+const WATCH_POLL: Duration = Duration::from_millis(200);
+/// A new node may not be openable at once (ueventd sets its owner and mode after creating it).
+const OPEN_RETRIES: u32 = 10;
+const OPEN_RETRY_WAIT: Duration = Duration::from_millis(50);
+/// fetch_events on a device that is gone.
+const ENODEV: i32 = 19;
+
 /// A service that handles evdev input events.
+///
+/// Without explicit device paths it also watches /dev/input (inotify): a keyboard, touch or
+/// pointer device that appears later (a USB touch controller enumerated after the app started,
+/// a device plugged in again) gets its own thread, and the thread of a device that is gone
+/// ends.
 pub struct EvdevService {
     stop: Arc<AtomicBool>,
-    handles: Vec<thread::JoinHandle<()>>,
+    handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 }
 
 impl EvdevService {
@@ -353,8 +369,7 @@ impl EvdevService {
     where
         F: Fn(UserInputEvent) + Send + Sync + 'static,
     {
-        let devices = find_input_devices(devices_paths)?;
-        Self::with_devices(display_id, devices, callback)
+        Self::start(display_id, devices_paths, None, callback)
     }
 
     /// Like [`EvdevService::new`], but maps absolute touch/pointer positions from device
@@ -368,8 +383,82 @@ impl EvdevService {
     where
         F: Fn(UserInputEvent) + Send + Sync + 'static,
     {
-        let devices = find_input_devices(devices_paths)?;
-        Self::with_devices_scaled(display_id, devices, Some(display_size), callback)
+        Self::start(display_id, devices_paths, Some(display_size), callback)
+    }
+
+    /// Explicit paths: those devices, as before. No paths: the devices in /dev/input now (none
+    /// is not an error) and the ones that appear later.
+    fn start<F>(
+        display_id: DisplayId,
+        devices_paths: Option<Vec<impl AsRef<Path>>>,
+        display_size: Option<(u32, u32)>,
+        callback: F,
+    ) -> Result<Self, EvdevError>
+    where
+        F: Fn(UserInputEvent) + Send + Sync + 'static,
+    {
+        if devices_paths.is_some() {
+            let devices = find_input_devices(devices_paths)?;
+            return Self::with_devices_scaled(display_id, devices, display_size, callback);
+        }
+        log::info!("Starting evdev service for display {} (with hotplug)", display_id);
+        let callback = Arc::new(callback);
+        let service = Self { stop: Arc::new(AtomicBool::new(false)), handles: Arc::default() };
+        let opened: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+        // The watch first, then the scan: a node created in between is seen by the watch, and
+        // `opened` keeps it from being opened twice. Early in the boot /dev/input does not exist
+        // yet (ueventd creates it with the first input device): then /dev is watched until it
+        // appears.
+        let mut inotify = inotify::Inotify::init()?;
+        let mut input_watched = watch_input_dir(&mut inotify)?;
+        if input_watched {
+            for path in input_device_paths()? {
+                open_and_spawn(&service, &opened, path, display_id, display_size, &callback);
+            }
+        } else {
+            log::info!("{INPUT_DIR} does not exist yet; waiting for it");
+            inotify.watches().add("/dev", inotify::WatchMask::CREATE)?;
+        }
+        let watcher = {
+            let service = Self { stop: service.stop.clone(), handles: service.handles.clone() };
+            let opened = opened.clone();
+            thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while !service.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match inotify.read_events(&mut buffer) {
+                        Ok(events) => {
+                            let names: Vec<_> = events.filter_map(|e| e.name.map(|n| n.to_owned())).collect();
+                            if !input_watched && names.iter().any(|n| n == "input") {
+                                // the directory is there: watch it, then take what it holds
+                                match watch_input_dir(&mut inotify) {
+                                    Ok(true) => {
+                                        input_watched = true;
+                                        for path in input_device_paths().unwrap_or_default() {
+                                            open_and_spawn(&service, &opened, path, display_id, display_size, &callback);
+                                        }
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => log::error!("Watching {INPUT_DIR} failed: {e:?}"),
+                                }
+                            }
+                            for name in names {
+                                if input_watched && name.to_str().is_some_and(|n| n.starts_with("event")) {
+                                    let path = Path::new(INPUT_DIR).join(name);
+                                    open_and_spawn(&service, &opened, path, display_id, display_size, &callback);
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(WATCH_POLL),
+                        Err(e) => {
+                            log::error!("Watching {INPUT_DIR} failed: {e:?}; no further hotplug");
+                            break;
+                        }
+                    }
+                }
+            })
+        };
+        service.handles.lock().expect("evdev handles").push(watcher);
+        Ok(service)
     }
 
     /// Creates a new evdev service with a list of devices.
@@ -399,64 +488,151 @@ impl EvdevService {
         log::info!("Starting evdev service for display {}", display_id);
         let callback = Arc::new(callback);
         let stop = Arc::new(AtomicBool::new(false));
-        let mut handles = Vec::new();
-
-        for mut device in devices {
-            let callback = callback.clone();
-            let stop = stop.clone();
-
-            handles.push(thread::spawn(move || {
-                // Each thread gets its OWN state processor. No shared mutex.
-                let mut processor: Box<dyn EvdevProcessor + Send> = if is_multitouch(&device) {
-                    log::info!("Spawning thread for multi-touch device: {:?}", device);
-                    let scale = Scale::for_device(
-                        &device,
-                        AbsoluteAxisCode::ABS_MT_POSITION_X,
-                        AbsoluteAxisCode::ABS_MT_POSITION_Y,
-                        display_size,
-                    );
-                    Box::new(MultiTouchState::with_scale(display_id, scale))
-                } else if is_keyboard(&device) {
-                    log::info!("Spawning thread for keyboard device: {:?}", device);
-                    Box::new(KeyboardState)
-                } else {
-                    log::info!("Spawning thread for pointer device: {:?}", device);
-                    let scale = Scale::for_device(
-                        &device,
-                        AbsoluteAxisCode::ABS_X,
-                        AbsoluteAxisCode::ABS_Y,
-                        display_size,
-                    );
-                    Box::new(PointerState::with_scale(display_id, scale))
-                };
-
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    // Fetching events is a blocking call, so this loop is efficient.
-                    let fetch_result = match device.fetch_events() {
-                        Ok(events) => {
-                            for event in events {
-                                if let Some(user_input_event) = processor.process_event(&event) {
-                                    callback(user_input_event);
-                                }
-                            }
-                            Ok(())
-                        }
-                        Err(err) => Err(err),
-                    };
-                    if let Err(err) = fetch_result {
-                        log::error!("Failed to fetch events from device {:?}: {:?}", device, err);
-                    }
-                }
-            }));
-        }
-        Ok(Self { stop, handles })
+        let handles: Vec<_> = devices
+            .into_iter()
+            .map(|device| spawn_device(device, None, None, display_id, display_size, callback.clone(), stop.clone()))
+            .collect();
+        Ok(Self { stop, handles: Arc::new(Mutex::new(handles)) })
     }
 
     /// Stops the evdev service.
     pub fn stop(self) -> Vec<thread::JoinHandle<()>> {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.handles
+        std::mem::take(&mut *self.handles.lock().expect("evdev handles"))
     }
+}
+
+/// Opens `path` (a few tries: the node may be fresh) and, for a keyboard, touch or pointer
+/// device not open yet, starts its thread.
+fn open_and_spawn<F>(
+    service: &EvdevService,
+    opened: &Arc<Mutex<HashSet<PathBuf>>>,
+    path: PathBuf,
+    display_id: DisplayId,
+    display_size: Option<(u32, u32)>,
+    callback: &Arc<F>,
+) where
+    F: Fn(UserInputEvent) + Send + Sync + 'static,
+{
+    if opened.lock().expect("evdev paths").contains(&path) {
+        return;
+    }
+    let mut device = None;
+    for _ in 0..OPEN_RETRIES {
+        match Device::open(&path) {
+            Ok(d) => {
+                device = Some(d);
+                break;
+            }
+            Err(_) => thread::sleep(OPEN_RETRY_WAIT),
+        }
+    }
+    let Some(device) = device else {
+        log::warn!("Cannot open {}", path.display());
+        return;
+    };
+    if !(is_keyboard(&device) || is_touch(&device) || is_multitouch(&device)) {
+        return;
+    }
+    if !opened.lock().expect("evdev paths").insert(path.clone()) {
+        return;
+    }
+    log::info!("Input device {} ({:?})", path.display(), device.name());
+    let handle = spawn_device(
+        device,
+        Some(path),
+        Some(opened.clone()),
+        display_id,
+        display_size,
+        callback.clone(),
+        service.stop.clone(),
+    );
+    service.handles.lock().expect("evdev handles").push(handle);
+}
+
+/// The thread of one device: its own state processor, events to the callback until the service
+/// stops or the device is gone (its path then leaves `opened`, so it opens again when back).
+fn spawn_device<F>(
+    mut device: Device,
+    path: Option<PathBuf>,
+    opened: Option<Arc<Mutex<HashSet<PathBuf>>>>,
+    display_id: DisplayId,
+    display_size: Option<(u32, u32)>,
+    callback: Arc<F>,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()>
+where
+    F: Fn(UserInputEvent) + Send + Sync + 'static,
+{
+    thread::spawn(move || {
+        // Each thread gets its OWN state processor. No shared mutex.
+        let mut processor: Box<dyn EvdevProcessor + Send> = if is_multitouch(&device) {
+            log::info!("Spawning thread for multi-touch device: {:?}", device);
+            let scale = Scale::for_device(
+                &device,
+                AbsoluteAxisCode::ABS_MT_POSITION_X,
+                AbsoluteAxisCode::ABS_MT_POSITION_Y,
+                display_size,
+            );
+            Box::new(MultiTouchState::with_scale(display_id, scale))
+        } else if is_keyboard(&device) {
+            log::info!("Spawning thread for keyboard device: {:?}", device);
+            Box::new(KeyboardState)
+        } else {
+            log::info!("Spawning thread for pointer device: {:?}", device);
+            let scale = Scale::for_device(&device, AbsoluteAxisCode::ABS_X, AbsoluteAxisCode::ABS_Y, display_size);
+            Box::new(PointerState::with_scale(display_id, scale))
+        };
+
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            // Fetching events is a blocking call, so this loop is efficient.
+            let fetched = match device.fetch_events() {
+                Ok(events) => {
+                    for event in events {
+                        if let Some(user_input_event) = processor.process_event(&event) {
+                            callback(user_input_event);
+                        }
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            };
+            match fetched {
+                Ok(()) => {}
+                Err(err) if err.raw_os_error() == Some(ENODEV) => {
+                    log::info!("Input device gone: {:?}", path);
+                    break;
+                }
+                Err(err) => {
+                    log::error!("Failed to fetch events from device {:?}: {:?}", device, err);
+                }
+            }
+        }
+        if let (Some(path), Some(opened)) = (path, opened) {
+            opened.lock().expect("evdev paths").remove(&path);
+        }
+    })
+}
+
+/// Watches /dev/input for new nodes; false when it does not exist yet.
+fn watch_input_dir(inotify: &mut inotify::Inotify) -> Result<bool, EvdevError> {
+    match inotify.watches().add(INPUT_DIR, inotify::WatchMask::CREATE | inotify::WatchMask::ATTRIB) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The evdev nodes in /dev/input.
+fn input_device_paths() -> Result<Vec<PathBuf>, EvdevError> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(INPUT_DIR)? {
+        let path = entry?.path();
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("event")) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 /// Finds all input devices in the system.
