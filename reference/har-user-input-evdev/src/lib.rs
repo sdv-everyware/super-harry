@@ -47,6 +47,69 @@ trait EvdevProcessor {
     fn process_event(&mut self, event: &InputEvent) -> Option<UserInputEvent>;
 }
 
+/// Maps one absolute axis from device units to display pixels.
+///
+/// Touch panels report positions in their own units (e.g. 0..32767 on a Weida/eGalax panel)
+/// and only virtual devices such as Cuttlefish's touchscreen report pixels. Without a
+/// framework there is no InputFlinger to do this, so the service does it when a display size
+/// is given: `px = (value - min) / (max - min) * size`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AxisMap {
+    min: f64,
+    range: f64,
+    size: f64,
+}
+
+impl AxisMap {
+    fn apply(&self, value: i32) -> f64 {
+        (value as f64 - self.min) / self.range * self.size
+    }
+}
+
+/// X/Y mapping of a device; `None` on an axis keeps the raw value (previous behaviour).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Scale {
+    x: Option<AxisMap>,
+    y: Option<AxisMap>,
+}
+
+impl Scale {
+    /// Reads the axis ranges of `device` (EVIOCGABS). `size` is the display size in pixels.
+    fn for_device(
+        device: &Device,
+        x_axis: AbsoluteAxisCode,
+        y_axis: AbsoluteAxisCode,
+        size: Option<(u32, u32)>,
+    ) -> Self {
+        let Some((width, height)) = size else { return Self::default() };
+        let mut scale = Self::default();
+        if let Ok(infos) = device.get_absinfo() {
+            for (axis, info) in infos {
+                let range = (info.maximum() - info.minimum()) as f64;
+                if range <= 0.0 {
+                    continue;
+                }
+                let map = |size: u32| AxisMap { min: info.minimum() as f64, range, size: size as f64 };
+                if axis == x_axis {
+                    scale.x = Some(map(width));
+                } else if axis == y_axis {
+                    scale.y = Some(map(height));
+                }
+            }
+        }
+        log::info!("Touch scale for {:?} to {:?}: {:?}", device.name(), size, scale);
+        scale
+    }
+
+    fn x(&self, value: i32) -> f64 {
+        self.x.map_or(value as f64, |m| m.apply(value))
+    }
+
+    fn y(&self, value: i32) -> f64 {
+        self.y.map_or(value as f64, |m| m.apply(value))
+    }
+}
+
 /// State handler for keyboard events.
 #[derive(Default)]
 struct KeyboardState;
@@ -72,6 +135,7 @@ impl EvdevProcessor for KeyboardState {
 struct PointerState {
     event_template: RawUserInputEvent,
     is_pressed: bool,
+    scale: Scale,
 }
 
 impl PointerState {
@@ -85,7 +149,12 @@ impl PointerState {
                 pointer_id: Some(0),
             },
             is_pressed: false,
+            scale: Scale::default(),
         }
+    }
+
+    fn with_scale(display_id: DisplayId, scale: Scale) -> Self {
+        Self { scale, ..Self::new(display_id) }
     }
 }
 
@@ -117,12 +186,12 @@ impl EvdevProcessor for PointerState {
             }
             EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_X, value) => {
                 log::trace!("[PointerState] AbsoluteAxis X: {}. Storing in template.", value);
-                self.event_template.x = value as f64;
+                self.event_template.x = self.scale.x(value);
                 None
             }
             EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_Y, value) => {
                 log::trace!("[PointerState] AbsoluteAxis Y: {}. Storing in template.", value);
-                self.event_template.y = value as f64;
+                self.event_template.y = self.scale.y(value);
                 None
             }
             EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
@@ -152,11 +221,23 @@ struct MultiTouchState {
     // Cache the last known coordinates to handle taps without movement.
     last_x: f64,
     last_y: f64,
+    scale: Scale,
 }
 
 impl MultiTouchState {
     fn new(display_id: DisplayId) -> Self {
-        Self { display_id, slots: HashMap::new(), current_slot: 0, last_x: 0.0, last_y: 0.0 }
+        Self {
+            display_id,
+            slots: HashMap::new(),
+            current_slot: 0,
+            last_x: 0.0,
+            last_y: 0.0,
+            scale: Scale::default(),
+        }
+    }
+
+    fn with_scale(display_id: DisplayId, scale: Scale) -> Self {
+        Self { scale, ..Self::new(display_id) }
     }
 }
 
@@ -205,7 +286,7 @@ impl EvdevProcessor for MultiTouchState {
                 None
             }
             EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_X, value) => {
-                let x_f64 = value as f64;
+                let x_f64 = self.scale.x(value);
                 self.last_x = x_f64; // Cache the new X coordinate.
                 if let Some(touch) = self.slots.get_mut(&self.current_slot) {
                     log::trace!(
@@ -218,7 +299,7 @@ impl EvdevProcessor for MultiTouchState {
                 None
             }
             EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_Y, value) => {
-                let y_f64 = value as f64;
+                let y_f64 = self.scale.y(value);
                 self.last_y = y_f64; // Cache the new Y coordinate.
                 if let Some(touch) = self.slots.get_mut(&self.current_slot) {
                     log::trace!(
@@ -276,11 +357,40 @@ impl EvdevService {
         Self::with_devices(display_id, devices, callback)
     }
 
+    /// Like [`EvdevService::new`], but maps absolute touch/pointer positions from device
+    /// units to `display_size` pixels (width, height) using each device's axis ranges.
+    pub fn new_scaled<F>(
+        display_id: DisplayId,
+        devices_paths: Option<Vec<impl AsRef<Path>>>,
+        display_size: (u32, u32),
+        callback: F,
+    ) -> Result<Self, EvdevError>
+    where
+        F: Fn(UserInputEvent) + Send + Sync + 'static,
+    {
+        let devices = find_input_devices(devices_paths)?;
+        Self::with_devices_scaled(display_id, devices, Some(display_size), callback)
+    }
+
     /// Creates a new evdev service with a list of devices.
     /// This is the core logic where the fixes are implemented.
     pub fn with_devices<F>(
         display_id: DisplayId,
         devices: Vec<Device>,
+        callback: F,
+    ) -> Result<Self, EvdevError>
+    where
+        F: Fn(UserInputEvent) + Send + Sync + 'static,
+    {
+        Self::with_devices_scaled(display_id, devices, None, callback)
+    }
+
+    /// [`EvdevService::with_devices`] with an optional display size for position scaling;
+    /// `None` passes device units through unchanged.
+    pub fn with_devices_scaled<F>(
+        display_id: DisplayId,
+        devices: Vec<Device>,
+        display_size: Option<(u32, u32)>,
         callback: F,
     ) -> Result<Self, EvdevError>
     where
@@ -299,13 +409,25 @@ impl EvdevService {
                 // Each thread gets its OWN state processor. No shared mutex.
                 let mut processor: Box<dyn EvdevProcessor + Send> = if is_multitouch(&device) {
                     log::info!("Spawning thread for multi-touch device: {:?}", device);
-                    Box::new(MultiTouchState::new(display_id))
+                    let scale = Scale::for_device(
+                        &device,
+                        AbsoluteAxisCode::ABS_MT_POSITION_X,
+                        AbsoluteAxisCode::ABS_MT_POSITION_Y,
+                        display_size,
+                    );
+                    Box::new(MultiTouchState::with_scale(display_id, scale))
                 } else if is_keyboard(&device) {
                     log::info!("Spawning thread for keyboard device: {:?}", device);
                     Box::new(KeyboardState)
                 } else {
                     log::info!("Spawning thread for pointer device: {:?}", device);
-                    Box::new(PointerState::new(display_id))
+                    let scale = Scale::for_device(
+                        &device,
+                        AbsoluteAxisCode::ABS_X,
+                        AbsoluteAxisCode::ABS_Y,
+                        display_size,
+                    );
+                    Box::new(PointerState::with_scale(display_id, scale))
                 };
 
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -650,6 +772,28 @@ mod tests {
 
         // Subsequent sync should do nothing for this slot
         assert!(processor.process_event(&create_syn_report()).is_none());
+    }
+
+    #[test]
+    fn test_multitouch_scaled_to_display() {
+        // A panel reporting 0..32767 on both axes, shown on a 1920x1080 display.
+        let map = |size| AxisMap { min: 0.0, range: 32767.0, size };
+        let scale = Scale { x: Some(map(1920.0)), y: Some(map(1080.0)) };
+        let mut processor = MultiTouchState::with_scale(DisplayId::new(1), scale);
+
+        processor.process_event(&create_abs_event(AbsoluteAxisCode::ABS_MT_SLOT, 0));
+        processor.process_event(&create_abs_event(AbsoluteAxisCode::ABS_MT_TRACKING_ID, 7));
+        processor.process_event(&create_abs_event(AbsoluteAxisCode::ABS_MT_POSITION_X, 32767));
+        processor.process_event(&create_abs_event(AbsoluteAxisCode::ABS_MT_POSITION_Y, 16384));
+
+        match processor.process_event(&create_syn_report()) {
+            Some(UserInputEvent::RawUserInputEvent(event)) => {
+                assert_eq!(event.event_type, RawInputEventType::TouchStart);
+                assert_eq!(event.x, 1920.0);
+                assert!((event.y - 540.0).abs() < 0.1);
+            }
+            _ => panic!("Expected TouchStart event"),
+        }
     }
 
     #[test]
