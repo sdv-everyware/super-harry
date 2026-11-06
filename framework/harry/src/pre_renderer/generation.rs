@@ -91,7 +91,8 @@ impl<'a> PreRenderer<'a> {
         level: i32,
         parent_absolute_bounds: Option<Rect>,
     ) {
-        let style = view.style();
+        // the style of this frame: customizations and animation applied
+        let style = view.drawn_style();
         let view_name = view.node_name();
         let Some(bounds) = view.layout_params().bounds().copied() else {
             log::warn!("Node {} has no layout bounds. Skipping render.", view_name);
@@ -335,7 +336,7 @@ impl<'a> PreRenderer<'a> {
 
                         // See if there is a meter customization on this arc.
                         if let Some(arc_meter) = maybe_get_arc_meter(
-                            view.style(),
+                            view.drawn_style(),
                             view_customization,
                             stroke_cap,
                             *inner_radius,

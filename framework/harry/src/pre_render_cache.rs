@@ -19,11 +19,13 @@ use squoosh::view::SquooshView;
 /// - **Change Detection:** The cache stores hashes/values for `RenderCustomizations`,
 ///   `DesignTokensAndVariables`, and `LocalVariableCollection`. Before generating a new display
 ///   list, the renderer compares the current frame's inputs against these cached values.
-/// - **Resolved Tree Reuse:** If all inputs match, the `cached_resolved_tree` is reused. This tree
-///   represents the view hierarchy *after* structural overrides and variable resolution, but
-///   *before* layout.  This skips the costly tree traversal, cloning, and variable lookup steps.
-/// - **Animation State:** It also holds `previous_squoosh_view`, which is essential for
-///   calculating animations by diffing the current frame against the previous one.
+/// - **Tree Reuse:** If all inputs match, `tree` is reused as it is: the view hierarchy
+///   *after* structural overrides and variable resolution, with the drawn state of the last
+///   frame. A frame writes only that state (layout bounds, drawn styles, animations), never
+///   the resolved design, so no frame copies the tree. This skips the tree traversal, the
+///   copy and the variable lookups.
+/// - **Animation State:** When a frame builds a new tree, the running animations of the old
+///   one move over (the old tree is the previous frame's state for that one frame).
 #[derive(Clone, Default)]
 pub struct PreRenderCache {
     /// A hash of the `RenderCustomizations` that affect the structure or layout of the view tree.
@@ -48,22 +50,12 @@ pub struct PreRenderCache {
     pub last_local_variable_collection_hash: u64,
 
     /// The output of the "Resolve Variables" Pass from the previous frame.
-    /// This is a `SquooshView` tree that has had structural overrides applied AND variables
-    /// resolved.
-    /// It is ready for the Layout pass. Shared, so a worker thread can copy it for the next
-    /// frame (`pre_renderer::tree_worker`).
-    pub cached_resolved_tree: Option<Arc<SquooshView>>,
-
-    /// Bumped whenever `cached_resolved_tree` is replaced; tags the prepared copies.
-    pub cached_tree_generation: u64,
-
-    /// A copy of `cached_resolved_tree` prepared off the render thread for the next cache hit.
-    pub spare_resolved_tree: SpareTree,
-
-    /// The fully resolved `SquooshView` tree from the previous frame's animation pass.
-    /// This is used as the baseline for calculating animations (e.g., transitions) for the current
-    /// frame.
-    pub previous_squoosh_view: Option<SquooshView>,
+    /// The `SquooshView` tree: structural overrides applied and variables resolved, plus the
+    /// drawn state of the last frame (layout bounds, drawn styles, running animations). The
+    /// next frame takes it, works on it and puts it back; it is copied by nobody. A frame
+    /// whose structural inputs changed builds a new tree and takes the running animations
+    /// from this one.
+    pub tree: Option<SquooshView>,
 
     /// The computed layout from the previous frame.
     /// Reused if the resolved tree and root size match the current frame.
@@ -79,8 +71,6 @@ pub struct PreRenderCache {
     pub last_root_node_id: String,
 }
 
-/// A prepared copy of the resolved tree and the `cached_tree_generation` it was made from.
-pub type SpareTree = Arc<Mutex<Option<(u64, SquooshView)>>>;
 
 /// The hashes of a set of customizations, see `customization_hashes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

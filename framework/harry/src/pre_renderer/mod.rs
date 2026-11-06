@@ -20,7 +20,6 @@ pub(crate) mod layout;
 mod meters;
 mod overrides;
 mod pass_timing;
-mod tree_worker;
 #[cfg(test)]
 mod test_utils;
 
@@ -149,36 +148,29 @@ impl<'a> PreRenderer<'a> {
         // NodeQuery::name(id).encode() returns the string key used in the repository.
         let current_root_key = NodeQuery::name(root_node_name).encode();
 
-        let reuse_resolved_tree = pre_render_cache.cached_resolved_tree.is_some()
+        let reuse_resolved_tree = pre_render_cache.tree.is_some()
             && pre_render_cache.last_structural_layout_hash == current_structural_layout_hash
             && pre_render_cache.last_tokens == *design_tokens_and_variables
             && pre_render_cache.last_local_variable_collection_hash
                 == current_local_variable_collection_hash
             && pre_render_cache.last_root_node_id == current_root_key;
 
-        // Texts whose content changed since the cached tree was built: set in place below and
-        // laid out again where they are, the tree and the rest of the layout are kept.
+        // Texts whose content changed since the tree was built: set in place below and laid
+        // out again where they are, the tree and the rest of the layout are kept.
         let mut changed_texts = Vec::new();
+        // The tree of the previous frame, when this frame builds a new one: the animations
+        // running in it move to the new tree (PASS 4). A reused tree carries its own.
+        let mut previous_tree = None;
         if reuse_resolved_tree {
-            log::trace!("*** Cache Hit: Reusing resolved tree ***");
-            let generation = pre_render_cache.cached_tree_generation;
-            squoosh_view =
-                tree_worker::take_spare(&pre_render_cache.spare_resolved_tree, generation)
-                    .unwrap_or_else(|| {
-                        // Safe unwrap: reuse_resolved_tree checked is_some().
-                        (**pre_render_cache.cached_resolved_tree.as_ref().unwrap()).clone()
-                    });
+            log::trace!("*** Cache Hit: Reusing the tree ***");
+            // Safe unwrap: reuse_resolved_tree checked is_some(). The frame works on the tree
+            // itself, no copy: a frame writes only its drawn state (layout params, drawn
+            // style, animations), the resolved design and texts stay.
+            squoosh_view = pre_render_cache.tree.take().unwrap();
             if pre_render_cache.last_content_hash != hashes.content {
                 log::trace!("*** Texts changed: set in place ***");
                 changed_texts = overrides::set_texts(&mut squoosh_view, &self.customizations);
-                // The cached tree gets the texts too, so the next frames start from them; when
-                // the worker still holds it, the hash stays old and the next frame sets them.
-                if let Some(tree) =
-                    pre_render_cache.cached_resolved_tree.as_mut().and_then(Arc::get_mut)
-                {
-                    overrides::set_texts(tree, &self.customizations);
-                    pre_render_cache.last_content_hash = hashes.content;
-                }
+                pre_render_cache.last_content_hash = hashes.content;
             }
         } else {
             log::trace!("*** Cache Miss: Rebuilding resolved tree ***");
@@ -228,12 +220,7 @@ impl<'a> PreRenderer<'a> {
             .expect("Error resolving variables in document");
 
             // Update the cache.
-            if let Some(old) =
-                pre_render_cache.cached_resolved_tree.replace(Arc::new(squoosh_view.clone()))
-            {
-                tree_worker::drop_shared_later(old);
-            }
-            pre_render_cache.cached_tree_generation += 1;
+            previous_tree = pre_render_cache.tree.take();
             pre_render_cache.last_structural_layout_hash = current_structural_layout_hash;
             pre_render_cache.last_content_hash = hashes.content;
             pre_render_cache.last_tokens = design_tokens_and_variables.clone();
@@ -297,13 +284,7 @@ impl<'a> PreRenderer<'a> {
         // PASS 4: Animate.
         log::trace!("*** Animate ***");
         let root_opacity = squoosh_view.style().opacity;
-        self.animate(
-            &mut squoosh_view,
-            dynamic_layout,
-            root_opacity,
-            pre_render_cache.previous_squoosh_view.as_mut(),
-            false,
-        );
+        self.animate(&mut squoosh_view, dynamic_layout, root_opacity, previous_tree.as_mut(), false);
         timer.mark(pass_timing::Pass::Animate);
 
         // PASS 5: Generate DL.
@@ -313,27 +294,14 @@ impl<'a> PreRenderer<'a> {
         timer.mark(pass_timing::Pass::GenerateDl);
 
         squoosh_view.refresh_update_request();
-        // Moved, not cloned: the tree is not used past this point, and a deep copy of every
-        // view and style per frame was the next largest cost after the layout pass.
-        if let Some(old) = pre_render_cache.previous_squoosh_view.replace(squoosh_view) {
-            tree_worker::drop_later(old);
-        }
-        // Copy the resolved tree for the next frame while this one is drawn.
-        if let Some(tree) = &pre_render_cache.cached_resolved_tree {
-            tree_worker::prepare_spare(
-                tree,
-                pre_render_cache.cached_tree_generation,
-                &pre_render_cache.spare_resolved_tree,
-            );
-        }
-
         let mut next_update = requested_updates.into_iter().min().unwrap_or(UpdatePolicy::Finished);
-        if let Some(squoosh_view) = &pre_render_cache.previous_squoosh_view {
-            let current_request = (*squoosh_view.update_request()).into();
-            if next_update > current_request {
-                next_update = current_request;
-            }
+        let current_request = (*squoosh_view.update_request()).into();
+        if next_update > current_request {
+            next_update = current_request;
         }
+        // The tree stays for the next frame, moved, not copied.
+        pre_render_cache.tree = Some(squoosh_view);
+        drop(previous_tree);
 
         timer.mark(pass_timing::Pass::Finish);
         timer.finish(!reuse_resolved_tree, !reuse_layout, texts_relaid);
