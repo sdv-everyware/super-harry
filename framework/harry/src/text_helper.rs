@@ -224,7 +224,7 @@ impl TextHelper {
         let text = self.localize_text(node_name, resource, default_text);
 
         // Return the DisplayListAppearance for the text.
-        DisplayListAppearance::Text { area, text, style: style.clone() }
+        DisplayListAppearance::Text { area, text, style: std::sync::Arc::new(style.clone()) }
     }
 
     fn localize_text(
@@ -289,7 +289,7 @@ impl TextHelper {
         // Localize the runs of text, falling back to the default content of each run when necessary.
         let text = self.localize_styled_text(resource, default_text);
 
-        DisplayListAppearance::StyledText { area, text, style: style.clone() }
+        DisplayListAppearance::StyledText { area, text, style: std::sync::Arc::new(style.clone()) }
     }
 
     fn localize_styled_text(

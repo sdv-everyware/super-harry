@@ -31,6 +31,7 @@ use dc_bundle::variable::variable_value::Value;
 use dc_bundle::variable::VariableValue;
 use harry_animation::api::{Animator, UpdateRequest};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::slice::IterMut;
 use std::time::Instant;
 
@@ -238,7 +239,7 @@ pub struct SquooshView {
     /// The style the view is drawn with this frame: `style` (the resolved design) with the
     /// customizations and the running animation applied (`apply_customization`). `style`
     /// itself is never written by a frame, so the same tree serves frame after frame.
-    drawn_style: Option<Style>,
+    drawn_style: Option<Arc<Style>>,
     /// A number that changes whenever what the view draws changes: its drawn style, its
     /// text or its layout bounds. Unique across every view and tree (a global counter), so a
     /// picture hashed from (unique id, drawn version) of its views names one drawing exactly.
@@ -686,11 +687,17 @@ impl SquooshView {
         // Update the view's animated parameters.
         self.layout_params = view_params;
 
-        // The style to draw this frame; the resolved `style` stays as it is.
-        if self.drawn_style.as_ref() != Some(&customized_style) {
-            self.drawn_style = Some(customized_style);
+        // The style to draw this frame; the resolved `style` stays as it is. Shared: the
+        // display list entries of the view carry it without a copy.
+        if self.drawn_style.as_deref() != Some(&customized_style) {
+            self.drawn_style = Some(Arc::new(customized_style));
             self.bump_drawn_version();
         }
+    }
+
+    /// The drawn style to share (`drawn_style()`), a copy of the resolved style before any frame.
+    pub fn drawn_style_shared(&self) -> Arc<Style> {
+        self.drawn_style.clone().unwrap_or_else(|| Arc::new(self.style.clone()))
     }
 
     /// See `drawn_version`.
@@ -705,7 +712,7 @@ impl SquooshView {
     /// The style the view is drawn with: the resolved style with the customizations and the
     /// animation of the last `apply_customization`, the resolved style before any.
     pub fn drawn_style(&self) -> &Style {
-        self.drawn_style.as_ref().unwrap_or(&self.style)
+        self.drawn_style.as_deref().unwrap_or(&self.style)
     }
 
     /// Recursively updates this view's animation update request from its children.

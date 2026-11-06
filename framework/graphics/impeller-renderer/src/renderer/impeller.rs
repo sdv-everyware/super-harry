@@ -334,6 +334,11 @@ impl TakeScreenshot for ImpellerRenderer {
 /// Using bounds as size is incorrect, as the bounds changes when an element is rotated,
 /// this function should only exists until previous issue with incorrect bounds is fixed.
 /// TODO: b/351757317 - Remove this function when all incorrect bounds use is fixed.
+fn picture_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("HAR_PICTURE_STATS").is_ok_and(|v| v == "1"))
+}
+
 fn bounds_as_size(entry: &DisplayListEntry) -> ImpellerRect {
     let relative_rect = squoosh_rect_2_impeller(&entry.bounds);
     ImpellerRect { x: 0.0, y: 0.0, width: relative_rect.width, height: relative_rect.height }
@@ -782,8 +787,27 @@ impl Renderer for ImpellerRenderer {
         }
         drop(build_span);
 
-        let kept = self.pictures.end_frame();
-        log::trace!("pictures kept for the next frame: {kept}");
+        let stats = self.pictures.end_frame();
+        log::trace!("pictures: {stats:?}");
+        // HAR_PICTURE_STATS=1: a line every 60 frames, for measuring on a device.
+        if picture_stats_enabled() {
+            static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            static SUM: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
+            if let Ok(mut sum) = SUM.lock() {
+                sum.0 += stats.hits;
+                sum.1 += stats.records;
+                let frames = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if frames.is_multiple_of(60) {
+                    log::info!(
+                        "pictures over 60 frames: {} drawn from the cache, {} recorded, {} kept",
+                        sum.0,
+                        sum.1,
+                        stats.kept
+                    );
+                    *sum = (0, 0);
+                }
+            }
+        }
         let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
         let dlb = builders.pop().expect("the frame's builder");
         if !builders.is_empty() {

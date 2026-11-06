@@ -24,6 +24,7 @@ use squoosh::drawable::shape::VectorPath;
 use squoosh::drawable::style::Style;
 use squoosh::drawable::text::StyledTextRun;
 use squoosh::drawable::transform::Transform;
+use std::sync::{Arc, Mutex};
 
 /// Clip Regions which can be applied.
 /// To apply a clip region, a PushClipRegion is added to the display list, followed by
@@ -34,7 +35,7 @@ pub enum ClipRegion {
     /// A rectangular clipping region.
     Rect {
         /// The style associated with the clipping rectangle (may not be directly used for clipping but kept for consistency).
-        style: Style,
+        style: Arc<Style>,
         /// The rectangle defining the clipping area.
         rect: Rect,
     },
@@ -47,7 +48,7 @@ pub enum ClipRegion {
         /// Smoothing factor for the corners.
         corner_smoothing: f32,
         /// The style associated with the clipping region.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A path-based clipping region.
     Path {
@@ -56,7 +57,7 @@ pub enum ClipRegion {
         /// An optional stroke path (may not be directly used for clipping).
         stroke: VectorPath,
         /// The style associated with the clipping path.
-        style: Style,
+        style: Arc<Style>,
     },
 }
 
@@ -109,7 +110,7 @@ pub enum DisplayListAppearance {
         /// The geometry of the rectangle.
         rect: Rect,
         /// The style to apply to the rectangle.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A rectangle with rounded corners.
     RoundedRect {
@@ -120,7 +121,7 @@ pub enum DisplayListAppearance {
         /// Smoothing factor for the corners.
         corner_smoothing: f32,
         /// The style to apply to the rounded rectangle.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A block of simple text.
     Text {
@@ -129,7 +130,7 @@ pub enum DisplayListAppearance {
         /// The string content of the text.
         text: String,
         /// The style to apply to the text.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A block of text with multiple styles.
     StyledText {
@@ -138,7 +139,7 @@ pub enum DisplayListAppearance {
         /// A list of text runs, each with its own style.
         text: Vec<StyledTextRun>,
         /// The base style to apply to the text block.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A vector path.
     Path {
@@ -147,7 +148,7 @@ pub enum DisplayListAppearance {
         /// The elements defining the stroke path.
         stroke: VectorPath,
         /// The style to apply to the path.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A rectangle defined by vector paths (often used for complex borders or fills).
     VectorRect {
@@ -158,7 +159,7 @@ pub enum DisplayListAppearance {
         /// Radii for each corner [top-left, top-right, bottom-right, bottom-left].
         corner_radius: [f32; 4],
         /// The style to apply to the vector rectangle.
-        style: Style,
+        style: Arc<Style>,
     },
     /// An arc or a segment of a circle/ellipse.
     Arc {
@@ -177,7 +178,7 @@ pub enum DisplayListAppearance {
         /// The radius for rounded corners of the arc.
         corner_radius: f32,
         /// The style to apply to the arc.
-        style: Style,
+        style: Arc<Style>,
     },
     /// Pushes a 3D transformation onto the transform stack.
     PushTransform3D {
@@ -318,10 +319,32 @@ pub fn content_hash(entries: &[DisplayListEntry]) -> u64 {
     writer.0.finish()
 }
 
+/// Buffers of dropped display lists, for the next ones: a frame's list is a few hundred
+/// entries, big enough for the allocator to map and unmap it every frame otherwise (seen in
+/// profiles as madvise and page zeroing on both the frame and the render thread).
+static POOL: Mutex<Vec<Vec<DisplayListEntry>>> = Mutex::new(Vec::new());
+const POOLED: usize = 8;
+
+impl Drop for DisplayList {
+    fn drop(&mut self) {
+        let mut entries = std::mem::take(&mut self.entries);
+        if entries.capacity() == 0 {
+            return;
+        }
+        entries.clear();
+        if let Ok(mut pool) = POOL.lock() {
+            if pool.len() < POOLED {
+                pool.push(entries);
+            }
+        }
+    }
+}
+
 impl DisplayList {
-    /// Creates a new, empty `DisplayList`.
-    pub const fn new() -> Self {
-        Self { entries: Vec::new() }
+    /// Creates a new, empty `DisplayList`, with the buffer of a dropped one when there is any.
+    pub fn new() -> Self {
+        let entries = POOL.lock().ok().and_then(|mut pool| pool.pop()).unwrap_or_default();
+        Self { entries }
     }
 
     /// The entries as a slice.
@@ -332,6 +355,11 @@ impl DisplayList {
     /// Moves the entries of `other` to the end of this list.
     pub fn append(&mut self, other: &mut DisplayList) {
         self.entries.append(&mut other.entries);
+    }
+
+    /// The entry at `index`, to change (a BeginPicture gets its hash when its subtree is done).
+    pub fn entry_mut(&mut self, index: usize) -> Option<&mut DisplayListEntry> {
+        self.entries.get_mut(index)
     }
 
     /// Adds a new entry to the end of the display list.
@@ -365,8 +393,9 @@ impl IntoIterator for DisplayList {
     type Item = DisplayListEntry;
     type IntoIter = std::vec::IntoIter<Self::Item>;
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
+    fn into_iter(mut self) -> Self::IntoIter {
+        // taken, not moved: the list has a Drop (its buffer goes back to the pool)
+        std::mem::take(&mut self.entries).into_iter()
     }
 }
 
@@ -398,7 +427,7 @@ mod tests {
             absolute_bounds: Rect { x, y: 0.0, width: w, height: 10.0 },
             appearance: DisplayListAppearance::Rect {
                 rect: Rect { x: 0.0, y: 0.0, width: w, height: 10.0 },
-                style: Style::default(),
+                style: Arc::new(Style::default()),
             },
             name: Some(name.to_string()),
             interactive: false,

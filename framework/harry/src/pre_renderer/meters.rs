@@ -83,7 +83,7 @@ pub fn maybe_get_arc_meter(
             stroke_cap: *stroke_cap,
             inner_radius,
             corner_radius: *corner_radius,
-            style: style.clone(),
+            style: std::sync::Arc::new(style.clone()),
         });
     } else {
         log::warn!("Got non-Arc meter data for an Arc shape: {:?}", meter_data);

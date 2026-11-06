@@ -23,6 +23,7 @@ use customizations::render_customizations::RenderCustomizations;
 use customizations::Customized;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use display_list::ClipRegion;
 use display_list::DisplayList;
 use display_list::DisplayListEntry;
@@ -74,15 +75,18 @@ impl<'a> PreRenderer<'a> {
         parent_absolute_bounds: Option<Rect>,
     ) {
         let mut pictures = Vec::new();
+        // Taken out for the walk, not cloned: the walk only reads them.
+        let customizations = std::mem::replace(&mut self.customizations, RenderCustomizations::new());
         self.generate_dl_recursive(
             dl,
             view,
             None,
-            &self.customizations.clone(),
+            &customizations,
             0,
             parent_absolute_bounds,
             &mut pictures,
         );
+        self.customizations = customizations;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -96,8 +100,10 @@ impl<'a> PreRenderer<'a> {
         parent_absolute_bounds: Option<Rect>,
         pictures: &mut Vec<DefaultHasher>,
     ) {
-        // the style of this frame: customizations and animation applied
-        let style = view.drawn_style();
+        // the style of this frame: customizations and animation applied; shared with the
+        // entries, which carry it without a copy
+        let shared_style = view.drawn_style_shared();
+        let style: &Style = &shared_style;
         let view_name = view.node_name();
         let Some(bounds) = view.layout_params().bounds().copied() else {
             log::warn!("Node {} has no layout bounds. Skipping render.", view_name);
@@ -186,18 +192,35 @@ impl<'a> PreRenderer<'a> {
         // overrides when a list scrolls); a moving node inside a picture changes only the
         // picture it is in.
         let is_picture = level == 1 || view_name.contains("@$List-");
-        let mut picture = DisplayList::new();
-        let dl: &mut DisplayList = if is_picture { &mut picture } else { outer_dl };
+        // The picture's entries follow in place; its BeginPicture gets the hash of the subtree
+        // when the subtree is done (the entries are not buffered: every move of an entry
+        // showed in the profile).
+        let begin_index = outer_dl.len();
         if is_picture {
             pictures.push(DefaultHasher::new());
+            outer_dl.push(DisplayListEntry {
+                bounds,
+                absolute_bounds,
+                appearance: DisplayListAppearance::BeginPicture { id: view.unique_id(), content_hash: 0 },
+                name: get_name!(format!("{}_BeginPicture", view_name), false),
+                interactive: false,
+            });
         }
+        let dl: &mut DisplayList = outer_dl;
         // What this node draws, into the hash of every picture it is in: the view's drawn
         // version (its drawn style, text and bounds, squoosh) and the customizations the
         // entries below read. Cheaper than hashing the entries, and exact as long as the
-        // entries are made from these alone.
-        let node_hash = node_content_hash(view, view_customization, !is_picture);
-        for hasher in pictures.iter_mut() {
+        // entries are made from these alone. The position of a picture's own root is in
+        // the transform outside it: not in its hash, in the hashes of the pictures around
+        // it, where that transform is recorded.
+        let node_hash = node_content_hash(view, view_customization, true);
+        let own_hash = if is_picture { node_content_hash(view, view_customization, false) } else { node_hash };
+        let (own, outer) = pictures.split_last_mut().map_or((None, &mut [][..]), |(own, outer)| (Some(own), outer));
+        for hasher in outer {
             node_hash.hash(hasher);
+        }
+        if let Some(hasher) = own {
+            (if is_picture { own_hash } else { node_hash }).hash(hasher);
         }
 
         // Check for a rotation-style meter customization here.
@@ -280,7 +303,7 @@ impl<'a> PreRenderer<'a> {
                         dl.push(DisplayListEntry {
                             bounds,
                             absolute_bounds,
-                            appearance: DisplayListAppearance::Rect { style: style.clone(), rect },
+                            appearance: DisplayListAppearance::Rect { style: shared_style.clone(), rect },
                             name: get_name!(view_name.to_string(), interactive),
                             interactive,
                         });
@@ -290,7 +313,7 @@ impl<'a> PreRenderer<'a> {
                                 bounds,
                                 absolute_bounds,
                                 appearance: DisplayListAppearance::PushClipRegion {
-                                    clip_region: rectangular_clip_region(shape, &rect, style)
+                                    clip_region: rectangular_clip_region(shape, &rect, &shared_style)
                                         .unwrap(),
                                     level: 0,
                                 },
@@ -389,7 +412,7 @@ impl<'a> PreRenderer<'a> {
                                     sweep_angle_degrees: *sweep_degrees,
                                     inner_radius: *inner_radius,
                                     corner_radius: *corner_radius,
-                                    style: style.clone(),
+                                    style: shared_style.clone(),
                                 },
                                 name: get_name!(view_name.to_string(), interactive),
                                 interactive,
@@ -409,7 +432,7 @@ impl<'a> PreRenderer<'a> {
                             appearance: DisplayListAppearance::Path {
                                 path,
                                 stroke,
-                                style: style.clone(),
+                                style: shared_style.clone(),
                             },
                             name: get_name!(view_name.to_string(), interactive),
                             interactive,
@@ -423,7 +446,7 @@ impl<'a> PreRenderer<'a> {
                                     clip_region: ClipRegion::Path {
                                         path: paths.clone(),
                                         stroke: strokes.clone(),
-                                        style: style.clone(),
+                                        style: shared_style.clone(),
                                     },
                                     level,
                                 },
@@ -463,7 +486,7 @@ impl<'a> PreRenderer<'a> {
                             appearance: DisplayListAppearance::RoundedRect {
                                 corner_radius: *corner_radii,
                                 corner_smoothing: *corner_smoothing,
-                                style: style.clone(),
+                                style: shared_style.clone(),
                                 rect,
                             },
                             name: get_name!(view_name.to_string(), interactive),
@@ -475,7 +498,7 @@ impl<'a> PreRenderer<'a> {
                                 bounds,
                                 absolute_bounds,
                                 appearance: DisplayListAppearance::PushClipRegion {
-                                    clip_region: rectangular_clip_region(shape, &rect, style)
+                                    clip_region: rectangular_clip_region(shape, &rect, &shared_style)
                                         .unwrap(),
                                     level,
                                 },
@@ -500,7 +523,7 @@ impl<'a> PreRenderer<'a> {
                                 appearance: DisplayListAppearance::RoundedRect {
                                     corner_radius: *corner_radii,
                                     corner_smoothing: 0.0,
-                                    style: style.clone(),
+                                    style: shared_style.clone(),
                                     rect: Rect {
                                         x: progress.x,
                                         y: progress.y,
@@ -519,7 +542,7 @@ impl<'a> PreRenderer<'a> {
                                     path: paths.clone(),
                                     stroke: strokes.clone(),
                                     corner_radius: *corner_radii,
-                                    style: style.clone(),
+                                    style: shared_style.clone(),
                                 },
                                 name: get_name!(view_name.to_string(), interactive),
                                 interactive,
@@ -647,14 +670,9 @@ impl<'a> PreRenderer<'a> {
         if is_picture {
             let id = view.unique_id();
             let content_hash = pictures.pop().expect("the picture's hasher").finish();
-            outer_dl.push(DisplayListEntry {
-                bounds,
-                absolute_bounds,
-                appearance: DisplayListAppearance::BeginPicture { id, content_hash },
-                name: get_name!(format!("{}_BeginPicture", view_name), false),
-                interactive: false,
-            });
-            outer_dl.append(&mut picture);
+            if let Some(begin) = outer_dl.entry_mut(begin_index) {
+                begin.appearance = DisplayListAppearance::BeginPicture { id, content_hash };
+            }
             outer_dl.push(DisplayListEntry {
                 bounds,
                 absolute_bounds,
@@ -747,7 +765,11 @@ fn pop_mask_layer(dl: &mut DisplayList, view_name: &str, mask_layer_name: &str, 
     });
 }
 
-fn rectangular_clip_region(shape: &Shape, rect: &Rect, style: &Style) -> Result<ClipRegion, Error> {
+fn rectangular_clip_region(
+    shape: &Shape,
+    rect: &Rect,
+    style: &Arc<Style>,
+) -> Result<ClipRegion, Error> {
     let StrokeWeight::Individual { top, right, bottom, left } = (match &style.stroke.stroke_align {
         StrokeAlign::Unspecified => scale_to_individual(&style.stroke.stroke_weight, 0.5),
         StrokeAlign::Inside => scale_to_individual(&style.stroke.stroke_weight, 1.0),
@@ -946,7 +968,7 @@ mod tests {
 
         // Inside
         style.stroke.stroke_align = StrokeAlign::Inside;
-        let clip_region = rectangular_clip_region(&shape, &rect, &style).unwrap();
+        let clip_region = rectangular_clip_region(&shape, &rect, &Arc::new(style.clone())).unwrap();
         if let ClipRegion::Rect { rect: clip_rect, .. } = clip_region {
             assert_eq!(clip_rect, Rect::new(10.0, 10.0, 80.0, 80.0));
         } else {
@@ -955,7 +977,7 @@ mod tests {
 
         // Center
         style.stroke.stroke_align = StrokeAlign::Center;
-        let clip_region = rectangular_clip_region(&shape, &rect, &style).unwrap();
+        let clip_region = rectangular_clip_region(&shape, &rect, &Arc::new(style.clone())).unwrap();
         if let ClipRegion::Rect { rect: clip_rect, .. } = clip_region {
             assert_eq!(clip_rect, Rect::new(5.0, 5.0, 90.0, 90.0));
         } else {
@@ -964,7 +986,7 @@ mod tests {
 
         // Outside
         style.stroke.stroke_align = StrokeAlign::Outside;
-        let clip_region = rectangular_clip_region(&shape, &rect, &style).unwrap();
+        let clip_region = rectangular_clip_region(&shape, &rect, &Arc::new(style.clone())).unwrap();
         if let ClipRegion::Rect { rect: clip_rect, .. } = clip_region {
             assert_eq!(clip_rect, Rect::new(0.0, 0.0, 100.0, 100.0));
         } else {

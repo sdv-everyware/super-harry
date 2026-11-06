@@ -31,11 +31,25 @@ pub struct PictureCache<T> {
     pictures: HashMap<u32, (u64, T)>,
     /// The ids the frame being drawn mentioned; the rest is dropped at `end_frame`.
     seen: HashSet<u32>,
+    /// This frame: pictures drawn from the cache, pictures recorded.
+    hits: u32,
+    records: u32,
+}
+
+/// What a frame did with its pictures (`PictureCache::end_frame`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// Pictures kept for the next frame.
+    pub kept: usize,
+    /// Pictures drawn from the cache.
+    pub hits: u32,
+    /// Pictures recorded (new or changed).
+    pub records: u32,
 }
 
 impl<T> Default for PictureCache<T> {
     fn default() -> Self {
-        Self { pictures: HashMap::new(), seen: HashSet::new() }
+        Self { pictures: HashMap::new(), seen: HashSet::new(), hits: 0, records: 0 }
     }
 }
 
@@ -44,7 +58,10 @@ impl<T> PictureCache<T> {
     pub fn get(&mut self, id: u32, content_hash: u64) -> Option<&T> {
         self.seen.insert(id);
         match self.pictures.get(&id) {
-            Some((hash, picture)) if *hash == content_hash => Some(picture),
+            Some((hash, picture)) if *hash == content_hash => {
+                self.hits += 1;
+                Some(picture)
+            }
             _ => None,
         }
     }
@@ -52,14 +69,18 @@ impl<T> PictureCache<T> {
     /// Keeps the picture `id` recorded from entries with `content_hash`.
     pub fn insert(&mut self, id: u32, content_hash: u64, picture: T) -> &T {
         self.seen.insert(id);
+        self.records += 1;
         &self.pictures.entry(id).insert_entry((content_hash, picture)).into_mut().1
     }
 
-    /// Drops the pictures the frame did not mention; returns how many are kept.
-    pub fn end_frame(&mut self) -> usize {
+    /// Drops the pictures the frame did not mention; what the frame did.
+    pub fn end_frame(&mut self) -> FrameStats {
         let seen = std::mem::take(&mut self.seen);
         self.pictures.retain(|id, _| seen.contains(id));
-        self.pictures.len()
+        let stats = FrameStats { kept: self.pictures.len(), hits: self.hits, records: self.records };
+        self.hits = 0;
+        self.records = 0;
+        stats
     }
 
     /// Drops every picture (the renderer lost what they were recorded for).
@@ -88,9 +109,9 @@ mod tests {
         let mut cache = PictureCache::<&str>::default();
         cache.insert(1, 10, "a");
         cache.insert(2, 20, "b");
-        assert_eq!(cache.end_frame(), 2);
+        assert_eq!(cache.end_frame(), FrameStats { kept: 2, hits: 0, records: 2 });
         cache.get(1, 10);
-        assert_eq!(cache.end_frame(), 1, "2 was not mentioned");
+        assert_eq!(cache.end_frame(), FrameStats { kept: 1, hits: 1, records: 0 }, "2 was not mentioned");
         assert!(cache.get(2, 20).is_none());
         assert_eq!(cache.get(1, 10), Some(&"a"));
     }
