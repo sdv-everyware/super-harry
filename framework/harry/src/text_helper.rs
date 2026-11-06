@@ -39,8 +39,11 @@ use std::sync::Mutex;
 /// `DisplayListAppearance` objects.
 #[derive(Clone)]
 pub struct TextHelper {
-    customizations: RenderCustomizations,
-    subtree_customization: Option<RenderCustomizations>,
+    // Shared, not owned: DynamicLayout::compute clones the helper for every child it visits,
+    // and a clone of the whole map per node made the layout pass O(nodes x customizations)
+    // (b/460154248). Both maps are only read after creation.
+    customizations: Arc<RenderCustomizations>,
+    subtree_customization: Option<Arc<RenderCustomizations>>,
     localized_content_provider: Arc<Mutex<dyn LocalizedContentProvider + Send>>,
     locale: Locale,
     layout_helper: Option<Arc<Mutex<dyn LayoutHelper + Send>>>,
@@ -57,7 +60,7 @@ impl TextHelper {
         &mut self,
         subtree_customization: &RenderCustomizations,
     ) {
-        self.subtree_customization = Some(subtree_customization.clone());
+        self.subtree_customization = Some(Arc::new(subtree_customization.clone()));
     }
 
     /// Returns the base render customizations.
@@ -85,7 +88,7 @@ impl TextHelper {
             .map(|p| p.current_locale().clone())
             .unwrap_or(Locale::Default);
         Self {
-            customizations,
+            customizations: Arc::new(customizations),
             localized_content_provider,
             locale,
             layout_helper,
