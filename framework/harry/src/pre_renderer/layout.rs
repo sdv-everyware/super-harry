@@ -15,6 +15,7 @@
  */
 
 use crate::text_helper::TextHelper;
+use customizations::render_customizations::RenderCustomizations;
 use dc_bundle::geometry::Size;
 use har_layout::{ComputedLayout as Layout, LayoutManager};
 use squoosh::conversion::get_customized_children;
@@ -42,6 +43,9 @@ pub struct MeasurableView {
     drawable: Drawable,
     /// The style applied to the view.
     style: Style,
+    /// The customizations of the list item the view is in: its text comes from there, so the
+    /// text is measured with it (not with the text of the design).
+    subtree_customization: Option<Arc<RenderCustomizations>>,
 }
 
 const ROOT_LAYOUT_ID: i32 = 0;
@@ -98,6 +102,7 @@ impl DynamicLayout {
                 my_id: i32,
                 view: &SquooshView,
                 map: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
+                subtree_customization: Option<Arc<RenderCustomizations>>,
             ) {
                 let map = &mut map.lock().expect("Failed to get access to layout map");
                 let name = view.node_name().to_string();
@@ -107,7 +112,7 @@ impl DynamicLayout {
                     "Assign my_id: {my_id} - unique_id: {} to name: {name}",
                     view.unique_id()
                 );
-                map.insert(my_id, MeasurableView { name, drawable, style });
+                map.insert(my_id, MeasurableView { name, drawable, style, subtree_customization });
             }
 
             // Store a mapping from View unique_id to layout id so we can look it up later
@@ -124,7 +129,7 @@ impl DynamicLayout {
                 Drawable::Text { .. } | Drawable::StyledText { .. } => {
                     // Store a representation of the Text view in the layout
                     // map so it can be referenced in a measurement callback.
-                    add_to_map(my_id, view, layout_to_view);
+                    add_to_map(my_id, view, layout_to_view, text_helper.subtree_customization());
 
                     let native_layout = view.style().layout.clone();
 
@@ -245,6 +250,16 @@ impl DynamicLayout {
                 view.name
             );
 
+            // A text in a list item: look its content up in the item's customizations, as
+            // generation does when it draws it.
+            let item_helper;
+            let text_helper = if view.subtree_customization.is_some() {
+                item_helper =
+                    text_helper.with_subtree_customization(view.subtree_customization.clone());
+                &item_helper
+            } else {
+                &text_helper
+            };
             if let Some(size) = text_helper.measure_view_size(
                 &view.name,
                 &view.drawable,
@@ -293,5 +308,73 @@ impl DynamicLayout {
         for child in view.children_mut() {
             self.apply_to_view(child);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pre_renderer::test_utils::tests::MockLocalizedContentProvider;
+    use display_list::DisplayListAppearance;
+    use har_platform_api::looper::LayoutHelper;
+    use squoosh::drawable::bounds::Size as DcSize;
+
+    /// Measures a text as 10 px per character, so the width tells which text was measured.
+    struct CharWidthLayoutHelper;
+
+    impl LayoutHelper for CharWidthLayoutHelper {
+        unsafe fn load_font(
+            &mut self,
+            _: Vec<har_platform_api::graphics::FontInfo>,
+            _: &'static [u8],
+        ) -> Result<(), har_platform_api::error::Error> {
+            Ok(())
+        }
+
+        fn loaded_fonts(
+            &self,
+        ) -> Result<
+            std::collections::HashSet<har_platform_api::graphics::FontInfo>,
+            har_platform_api::error::Error,
+        > {
+            Ok(std::collections::HashSet::new())
+        }
+
+        fn measure_appearance(
+            &self,
+            appearance: &DisplayListAppearance,
+        ) -> Result<Option<DcSize>, har_platform_api::error::Error> {
+            let DisplayListAppearance::Text { text, .. } = appearance else { return Ok(None) };
+            Ok(Some(DcSize::new(10.0 * text.chars().count() as f32, 20.0)))
+        }
+    }
+
+    fn measure(subtree_customization: Option<Arc<RenderCustomizations>>) -> f32 {
+        let text_helper = TextHelper::new(
+            RenderCustomizations::new(),
+            Arc::new(Mutex::new(MockLocalizedContentProvider)),
+            Some(Arc::new(Mutex::new(CharWidthLayoutHelper))),
+        );
+        let mut layout_to_view = Arc::new(Mutex::new(HashMap::new()));
+        layout_to_view.lock().unwrap().insert(
+            1,
+            MeasurableView {
+                name: "label".to_string(),
+                // the text of the design
+                drawable: Drawable::Text { content: " ".to_string(), res_name: None },
+                style: Style::default(),
+                subtree_customization,
+            },
+        );
+        let measure_func = DynamicLayout::create_measure_func(&text_helper, &mut layout_to_view);
+        measure_func(1, 0.0, 0.0, f32::MAX, 100.0).0
+    }
+
+    #[test]
+    fn test_text_in_list_item_is_measured_with_the_item_text() {
+        let mut item = RenderCustomizations::new();
+        item.set_text_content("label", "hello");
+        assert_eq!(measure(Some(Arc::new(item))), 50.0, "the item's text, 5 characters");
+        assert_eq!(measure(None), 10.0, "outside a list item: the text of the design");
     }
 }
