@@ -1,0 +1,78 @@
+// Copyright (C) 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// C shim over libwayland-server plus Rust bindings for it: the master harry's
+// side of the multi-process display design. See include/har_wayland_server.h.
+// Same reasoning as the client shim: libwayland's generated server API is
+// static inline over varargs, which bindgen cannot wrap, and the resource
+// bookkeeping is simpler in C next to the protocol headers.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+cc_library_static {
+    name: "libhar_wayland_server",
+    srcs: ["har_wayland_server.c"],
+    export_include_dirs: ["include"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+    // whole: a Rust consumer links this archive alone, so it must carry
+    // libwayland and the protocol objects itself.
+    whole_static_libs: [
+        "libhar_zone_server_protocol",
+        "libwayland_extension_server_protocols",
+        "libwayland_server",
+        "libffi",
+    ],
+    shared_libs: ["liblog"],
+    vendor_available: true,
+    product_available: true,
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    min_sdk_version: "29",
+    visibility: ["//packages/services/display_safety:__subpackages__"],
+}
+
+rust_bindgen {
+    name: "libhar_wayland_server_bindgen",
+    crate_name: "har_wayland_server_bindgen",
+    wrapper_src: "include/har_wayland_server.h",
+    source_stem: "bindings",
+    bindgen_flags: [
+        "--allowlist-function=hws_.*",
+        "--allowlist-type=hws_.*",
+        "--allowlist-var=HWS_.*",
+    ],
+    vendor_available: true,
+    product_available: true,
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    min_sdk_version: "29",
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: ["//packages/services/display_safety:__subpackages__"],
+}

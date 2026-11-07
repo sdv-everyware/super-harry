@@ -1,0 +1,75 @@
+// Copyright (C) 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// C shim over libwayland-client plus Rust bindings for it. See
+// include/har_wayland_client.h for why a shim: libwayland's generated client
+// API is static inline over varargs, which bindgen cannot wrap.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+cc_library_static {
+    name: "libhar_wayland_client",
+    srcs: ["har_wayland_client.c"],
+    export_include_dirs: ["include"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+    // whole: a Rust consumer links this archive alone, so it must carry
+    // libwayland and the protocol objects itself.
+    whole_static_libs: [
+        "libhar_zone_client_protocol",
+        "libwayland_client_static",
+        "libwayland_extension_client_protocols",
+    ],
+    shared_libs: ["liblog"],
+    vendor_available: true,
+    product_available: true,
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    min_sdk_version: "30", // memfd_create for the wl_shm pool
+    visibility: ["//packages/services/display_safety:__subpackages__"],
+}
+
+rust_bindgen {
+    name: "libhar_wayland_client_bindgen",
+    crate_name: "har_wayland_client_bindgen",
+    wrapper_src: "include/har_wayland_client.h",
+    source_stem: "bindings",
+    bindgen_flags: [
+        "--allowlist-function=hwc_.*",
+        "--allowlist-type=hwc_.*",
+        "--allowlist-var=HWC_.*",
+    ],
+    vendor_available: true,
+    product_available: true,
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    min_sdk_version: "30", // memfd_create for the wl_shm pool
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: ["//packages/services/display_safety:__subpackages__"],
+}

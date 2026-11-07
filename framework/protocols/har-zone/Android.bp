@@ -1,0 +1,81 @@
+// Copyright (C) 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// har_zone: the one Wayland extension of the HAR multi-process display design.
+// Generated with wayland_scanner the same way external/wayland-protocols builds
+// its extension libraries.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+genrule {
+    name: "har_zone_protocol_sources",
+    cmd: "$(location wayland_scanner) private-code < $(in) > $(out)",
+    srcs: ["har-zone.xml"],
+    out: ["har-zone-protocol.c"],
+    tools: ["wayland_scanner"],
+}
+
+genrule {
+    name: "har_zone_client_protocol_headers",
+    cmd: "$(location wayland_scanner) client-header < $(in) > $(out)",
+    srcs: ["har-zone.xml"],
+    out: ["har-zone-client-protocol.h"],
+    tools: ["wayland_scanner"],
+}
+
+genrule {
+    name: "har_zone_server_protocol_headers",
+    cmd: "$(location wayland_scanner) server-header < $(in) > $(out)",
+    srcs: ["har-zone.xml"],
+    out: ["har-zone-server-protocol.h"],
+    tools: ["wayland_scanner"],
+}
+
+cc_defaults {
+    name: "har_zone_protocol_defaults",
+    vendor_available: true,
+    product_available: true,
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+    generated_sources: ["har_zone_protocol_sources"],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    min_sdk_version: "29",
+    visibility: ["//packages/services/display_safety:__subpackages__"],
+}
+
+cc_library_static {
+    name: "libhar_zone_client_protocol",
+    defaults: ["har_zone_protocol_defaults"],
+    static_libs: ["libwayland_client_static"],
+    generated_headers: ["har_zone_client_protocol_headers"],
+    export_generated_headers: ["har_zone_client_protocol_headers"],
+}
+
+cc_library_static {
+    name: "libhar_zone_server_protocol",
+    defaults: ["har_zone_protocol_defaults"],
+    static_libs: ["libwayland_server"],
+    generated_headers: ["har_zone_server_protocol_headers"],
+    export_generated_headers: ["har_zone_server_protocol_headers"],
+}

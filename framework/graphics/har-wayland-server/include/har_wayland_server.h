@@ -1,0 +1,218 @@
+/*
+ * Copyright (C) 2026 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef HAR_WAYLAND_SERVER_H
+#define HAR_WAYLAND_SERVER_H
+
+/*
+ * Thin C shim over libwayland-server for the HAR master.
+ *
+ * The master harry is the Wayland server of the multi-process display design:
+ * clients submit dmabuf buffers, the master draws each one into a node of its
+ * own document. This shim owns the wl_display, the globals and every protocol
+ * object; the Rust side (wayland_bridge in harry) only sees opaque zones and
+ * buffers plus a queue of events it drains after each dispatch.
+ *
+ * Globals served:
+ *   wl_compositor v4                         surfaces, attach/commit/frame
+ *   wl_shm v1                                CPU buffers (ARGB/XRGB/ABGR/XBGR8888)
+ *   zwp_linux_dmabuf_v1 v3                   dmabuf import with modifiers
+ *   zwp_linux_explicit_synchronization_v1 v2 acquire and release fences
+ *   har_zone_manager v1                      surface -> document node tag
+ *
+ * Not served yet (foreign clients, phase 2): wl_subcompositor, xdg_wm_base,
+ * wl_seat.
+ *
+ * Ownership rules, so the Rust side never guesses:
+ *   - A zone pointer is valid from HWS_EVENT_ZONE_BOUND until the
+ *     HWS_EVENT_ZONE_UNBOUND carrying it has been returned by hws_next_event.
+ *   - A buffer pointer is valid from the first HWS_EVENT_ZONE_COMMIT carrying
+ *     it until the HWS_EVENT_BUFFER_DESTROYED carrying it has been returned.
+ *     Its plane fds (hws_buffer_get_info) are owned by the shim and stay open
+ *     exactly that long; dup them if they must outlive the buffer.
+ *   - An acquire fence fd in HWS_EVENT_ZONE_COMMIT is owned by the caller.
+ *   - The release fence fd passed to hws_buffer_release is owned by the shim.
+ *
+ * Threading: every function must be called from one thread, the thread that
+ * drives the master's looper. libwayland-server is not thread safe.
+ */
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct hws_server hws_server;
+typedef struct hws_zone hws_zone;
+typedef struct hws_buffer hws_buffer;
+
+/* DRM_FORMAT_MOD_INVALID and DRM_FORMAT_MOD_LINEAR, as libdrm defines them. */
+#define HWS_MODIFIER_INVALID 0x00ffffffffffffffULL
+#define HWS_MODIFIER_LINEAR 0x0ULL
+
+#define HWS_MAX_PLANES 4u
+#define HWS_MAX_TAG 128u
+
+/* hws_buffer_info.kind */
+#define HWS_BUFFER_DMABUF 0u
+/* wl_shm: CPU pixels, read with hws_buffer_shm_read; planes[0].stride is the row pitch. */
+#define HWS_BUFFER_SHM 1u
+
+/* hws_event.type */
+#define HWS_EVENT_NONE 0u
+/* A client bound a surface to a document node. zone, tag. */
+#define HWS_EVENT_ZONE_BOUND 1u
+/* The binding is gone (destroy request or client disconnect). zone. */
+#define HWS_EVENT_ZONE_UNBOUND 2u
+/*
+ * The client committed. buffer is the newly attached buffer, or NULL when the
+ * client attached nothing (unmap: the node shows its document fallback).
+ * acquire_fence_fd is the fence to wait for before sampling the buffer, or -1.
+ * frame_requested is 1 when the client asked for a frame callback; answer it
+ * with hws_zone_frame_done once the frame carrying this buffer is on screen.
+ */
+#define HWS_EVENT_ZONE_COMMIT 3u
+/* The client destroyed the wl_buffer (or disconnected). buffer. */
+#define HWS_EVENT_BUFFER_DESTROYED 4u
+
+typedef struct hws_event {
+    uint32_t type;
+    hws_zone* zone;
+    hws_buffer* buffer;
+    int32_t acquire_fence_fd;
+    uint32_t frame_requested;
+    char tag[HWS_MAX_TAG];
+} hws_event;
+
+typedef struct hws_plane {
+    int32_t fd;
+    uint32_t offset;
+    uint32_t stride;
+} hws_plane;
+
+typedef struct hws_buffer_info {
+    uint32_t width;
+    uint32_t height;
+    uint32_t fourcc;
+    uint64_t modifier;
+    uint32_t num_planes;
+    uint32_t flags; /* zwp_linux_buffer_params_v1 flags (y_invert, interlaced, bottom_first) */
+    hws_plane planes[HWS_MAX_PLANES];
+    uint32_t kind; /* HWS_BUFFER_DMABUF or HWS_BUFFER_SHM */
+} hws_buffer_info;
+
+/*
+ * Creates the display and listens on the socket `name` in $XDG_RUNTIME_DIR
+ * (NULL: "wayland-0"). Returns NULL on failure. On Android the master's init
+ * service should set XDG_RUNTIME_DIR to a directory it owns, or use
+ * hws_create_fd with a socket from init instead.
+ */
+hws_server* hws_create(const char* name);
+
+/*
+ * Creates the display on an already bound and listening unix socket, for
+ * example one created by init through the `socket` option of the service.
+ * The fd is owned by the shim afterwards.
+ */
+hws_server* hws_create_fd(int listen_fd);
+
+/* Disconnects every client and frees everything. Pending events are dropped. */
+void hws_destroy(hws_server* server);
+
+/*
+ * Advertises one (format, modifier) pair to dmabuf clients. Call before the
+ * first client connects; later calls reach only clients that bind afterwards.
+ * Use HWS_MODIFIER_INVALID when the modifier is unknown (clients then import
+ * with implicit layout). Returns 0 or -ENOMEM.
+ */
+int hws_add_format(hws_server* server, uint32_t fourcc, uint64_t modifier);
+
+/* Fd of the server event loop, for the caller's own poll. */
+int hws_get_fd(const hws_server* server);
+
+/*
+ * Runs the event loop once: accepts connections, reads and dispatches client
+ * requests, then flushes pending events to clients. `timeout_ms` 0 returns
+ * immediately, -1 blocks until something arrives. Returns 0, or a negative
+ * errno when the event loop failed.
+ */
+int hws_dispatch(hws_server* server, int timeout_ms);
+
+/* Flushes pending events to clients without dispatching. */
+void hws_flush(hws_server* server);
+
+/*
+ * Pops the oldest queued event. Returns 1 and fills `out`, or 0 when the
+ * queue is empty. Drain it after every hws_dispatch.
+ */
+int hws_next_event(hws_server* server, hws_event* out);
+
+/* Per-zone and per-buffer slot for the caller (a node id, a texture id). */
+void hws_zone_set_user_data(hws_zone* zone, void* data);
+void* hws_zone_get_user_data(const hws_zone* zone);
+void hws_buffer_set_user_data(hws_buffer* buffer, void* data);
+void* hws_buffer_get_user_data(const hws_buffer* buffer);
+
+/* Document node tag the zone is bound to. Valid as long as the zone is. */
+const char* hws_zone_tag(const hws_zone* zone);
+
+/* Sends har_zone.configure(width, height). */
+void hws_zone_configure(hws_zone* zone, int32_t width, int32_t height);
+
+/* Sends har_zone.visible(state), 1 shown, 0 hidden. */
+void hws_zone_set_visible(hws_zone* zone, uint32_t state);
+
+/*
+ * Completes every frame callback the zone has collected since the last call:
+ * sends wl_callback.done(time_ms) and destroys them. Call once per frame in
+ * which the zone's current buffer was shown. No-op when nothing is pending.
+ */
+void hws_zone_frame_done(hws_zone* zone, uint32_t time_ms);
+
+/* 1 while the zone has frame callbacks waiting for hws_zone_frame_done. */
+int hws_zone_frame_pending(const hws_zone* zone);
+
+/* Buffer currently committed on the zone, or NULL. */
+hws_buffer* hws_zone_current_buffer(const hws_zone* zone);
+
+/* Planes, size, format, modifier of a buffer. Fds are owned by the shim. */
+void hws_buffer_get_info(const hws_buffer* buffer, hws_buffer_info* out);
+
+/*
+ * Copies the pixels of a wl_shm buffer (stride * height bytes, row 0 on top)
+ * into `dst`, at most `dst_len` bytes. Returns the number of bytes copied, or
+ * -1 for a dmabuf buffer or one the client already destroyed. Call it right
+ * after the commit event and release the buffer: the client may not touch the
+ * memory before that.
+ */
+int32_t hws_buffer_shm_read(hws_buffer* buffer, void* dst, uint32_t dst_len);
+
+/*
+ * Tells the client it may reuse the buffer. If the client asked for a release
+ * object (explicit sync) and `release_fence_fd` is >= 0 the shim sends
+ * fenced_release(fd), with -1 immediate_release; without a release object it
+ * sends wl_buffer.release and closes the fd. Ownership of the fd passes to
+ * the shim. Safe to call once per commit of that buffer; later calls are
+ * ignored until the buffer is committed again.
+ */
+void hws_buffer_release(hws_buffer* buffer, int release_fence_fd);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HAR_WAYLAND_SERVER_H */
