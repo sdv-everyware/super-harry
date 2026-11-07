@@ -33,6 +33,8 @@
 #define DMABUF_VERSION 3
 #define SYNC_VERSION 2
 #define HAR_ZONE_VERSION 1
+/* wl_touch.frame/cancel are v1, release v3; shape/orientation (v6) are not sent. */
+#define SEAT_VERSION 5
 
 /* wl_shm names ARGB8888 and XRGB8888 0 and 1; every other format is its DRM fourcc. */
 #define DRM_FOURCC_ARGB8888 0x34325241u
@@ -69,6 +71,8 @@ struct hws_server {
     struct wl_global* dmabuf_global;
     struct wl_global* sync_global;
     struct wl_global* zone_manager_global;
+    struct wl_global* seat_global;
+    struct wl_list touches;  /* wl_touch resources, via wl_resource_get_link */
     struct hws_format* formats;
     size_t num_formats;
     size_t cap_formats;
@@ -1083,6 +1087,128 @@ static void bind_compositor(struct wl_client* client, void* data, uint32_t versi
 }
 
 /* ------------------------------------------------------------------------- */
+/* wl_seat: touch only                                                        */
+/* ------------------------------------------------------------------------- */
+
+/* The master owns the panel's input. A touch that starts on a zone is sent to
+ * the zone's client as wl_touch, in the zone's own coordinates; the standard
+ * seat so that foreign clients (a browser) get input the same way as harry
+ * clients. Pointer and keyboard are not offered (capabilities = touch). */
+
+static void resource_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void touch_resource_destroy(struct wl_resource* resource) {
+    wl_list_remove(wl_resource_get_link(resource));
+}
+
+static const struct wl_touch_interface touch_implementation = {
+        .release = resource_destroy_request,
+};
+
+static const struct wl_pointer_interface pointer_implementation = {
+        .set_cursor = NULL,
+        .release = resource_destroy_request,
+};
+
+static const struct wl_keyboard_interface keyboard_implementation = {
+        .release = resource_destroy_request,
+};
+
+static void seat_get_touch(struct wl_client* client, struct wl_resource* seat, uint32_t id) {
+    hws_server* server = wl_resource_get_user_data(seat);
+    struct wl_resource* touch =
+            wl_resource_create(client, &wl_touch_interface, wl_resource_get_version(seat), id);
+    if (touch == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(touch, &touch_implementation, server, touch_resource_destroy);
+    wl_list_insert(&server->touches, wl_resource_get_link(touch));
+}
+
+/* Without the capability a client should not ask, but a request must still get
+ * a live object: an inert one that never sends anything. */
+static void seat_get_pointer(struct wl_client* client, struct wl_resource* seat, uint32_t id) {
+    struct wl_resource* r =
+            wl_resource_create(client, &wl_pointer_interface, wl_resource_get_version(seat), id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &pointer_implementation, NULL, NULL);
+}
+
+static void seat_get_keyboard(struct wl_client* client, struct wl_resource* seat, uint32_t id) {
+    struct wl_resource* r =
+            wl_resource_create(client, &wl_keyboard_interface, wl_resource_get_version(seat), id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &keyboard_implementation, NULL, NULL);
+}
+
+static const struct wl_seat_interface seat_implementation = {
+        .get_pointer = seat_get_pointer,
+        .get_keyboard = seat_get_keyboard,
+        .get_touch = seat_get_touch,
+        .release = resource_destroy_request,
+};
+
+static void bind_seat(struct wl_client* client, void* data, uint32_t version, uint32_t id) {
+    hws_server* server = data;
+    struct wl_resource* seat = wl_resource_create(client, &wl_seat_interface, (int)version, id);
+    if (seat == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(seat, &seat_implementation, server, NULL);
+    wl_seat_send_capabilities(seat, WL_SEAT_CAPABILITY_TOUCH);
+    if (version >= WL_SEAT_NAME_SINCE_VERSION) {
+        wl_seat_send_name(seat, "har");
+    }
+}
+
+void hws_zone_touch(hws_zone* zone, uint32_t phase, int32_t id, double x, double y,
+                    uint32_t time_ms) {
+    if (zone == NULL || zone->surface == NULL || zone->surface->resource == NULL) {
+        return;
+    }
+    hws_server* server = zone->server;
+    struct wl_resource* surface = zone->surface->resource;
+    struct wl_client* owner = wl_resource_get_client(surface);
+    wl_fixed_t fx = wl_fixed_from_double(x);
+    wl_fixed_t fy = wl_fixed_from_double(y);
+    struct wl_resource* touch;
+    wl_resource_for_each(touch, &server->touches) {
+        if (wl_resource_get_client(touch) != owner) {
+            continue;
+        }
+        switch (phase) {
+            case HWS_TOUCH_DOWN:
+                wl_touch_send_down(touch, wl_display_next_serial(server->display), time_ms,
+                                   surface, id, fx, fy);
+                break;
+            case HWS_TOUCH_MOTION:
+                wl_touch_send_motion(touch, time_ms, id, fx, fy);
+                break;
+            case HWS_TOUCH_UP:
+                wl_touch_send_up(touch, wl_display_next_serial(server->display), time_ms, id);
+                break;
+            default:
+                wl_touch_send_cancel(touch);
+                continue;
+        }
+        wl_touch_send_frame(touch);
+    }
+    /* Input is latency bound: do not wait for the next pass of the event loop. */
+    wl_display_flush_clients(server->display);
+}
+
+/* ------------------------------------------------------------------------- */
 /* Server lifecycle                                                           */
 /* ------------------------------------------------------------------------- */
 
@@ -1095,6 +1221,7 @@ static hws_server* server_alloc(void) {
     wl_list_init(&server->surfaces);
     wl_list_init(&server->zones);
     wl_list_init(&server->buffers);
+    wl_list_init(&server->touches);
     server->display = wl_display_create();
     if (server->display == NULL) {
         ALOGE("wl_display_create failed");
@@ -1122,8 +1249,11 @@ static int server_add_globals(hws_server* server) {
                              SYNC_VERSION, server, bind_sync);
     server->zone_manager_global = wl_global_create(server->display, &har_zone_manager_interface,
                                                    HAR_ZONE_VERSION, server, bind_zone_manager);
+    server->seat_global =
+            wl_global_create(server->display, &wl_seat_interface, SEAT_VERSION, server, bind_seat);
     if (server->compositor_global == NULL || server->dmabuf_global == NULL ||
-        server->sync_global == NULL || server->zone_manager_global == NULL) {
+        server->sync_global == NULL || server->zone_manager_global == NULL ||
+        server->seat_global == NULL) {
         ALOGE("wl_global_create failed");
         return -ENOMEM;
     }
