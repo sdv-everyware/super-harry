@@ -183,6 +183,23 @@ void hws_zone_set_visible(hws_zone* zone, uint32_t state);
  */
 void hws_zone_frame_done(hws_zone* zone, uint32_t time_ms);
 
+/*
+ * xdg-shell (ordinary Wayland apps, a browser): an xdg_toplevel becomes a zone
+ * at its first commit, with the tag mapped from its app_id, else the default
+ * tag. Without either it is configured but not shown. The zone then behaves
+ * like a har_zone one (BOUND/COMMIT/UNBOUND events, hws_zone_configure sends
+ * an xdg configure: node size, fullscreen, activated). Call before clients
+ * connect. Return 0 or a negative errno (-ENOSPC: 16 mappings at most).
+ */
+int hws_map_app_id(hws_server* server, const char* app_id, const char* tag);
+/* NULL clears it. */
+int hws_set_default_xdg_tag(hws_server* server, const char* tag);
+/* Render node wl_drm names to Mesa EGL clients (default /dev/dri/renderD128).
+ * The path is opened by the client, inside its own root. */
+void hws_set_render_node(hws_server* server, const char* path);
+/* Mode wl_output reports (default 1920x1080). */
+void hws_set_output_size(hws_server* server, int32_t width, int32_t height);
+
 /* Touch phases for hws_zone_touch. */
 #define HWS_TOUCH_DOWN 0u
 #define HWS_TOUCH_MOTION 1u

@@ -28,6 +28,8 @@
 #include "har-zone-server-protocol.h"
 #include "linux-dmabuf-unstable-v1-server-protocol.h"
 #include "linux-explicit-synchronization-unstable-v1-server-protocol.h"
+#include "xdg-shell-server-protocol.h"
+#include "wayland-drm-server-protocol.h"
 
 #define COMPOSITOR_VERSION 4
 #define DMABUF_VERSION 3
@@ -35,6 +37,13 @@
 #define HAR_ZONE_VERSION 1
 /* wl_touch.frame/cancel are v1, release v3; shape/orientation (v6) are not sent. */
 #define SEAT_VERSION 5
+/* xdg-shell as generated in the tree: v3 (popup reposition), no configure_bounds. */
+#define XDG_WM_BASE_VERSION 3
+#define OUTPUT_VERSION 3
+#define MAX_XDG_MAPS 16
+/* wl_drm v2: capabilities(PRIME); only for device discovery by Mesa. */
+#define WL_DRM_VERSION 2
+#define DEFAULT_RENDER_NODE "/dev/dri/renderD128"
 
 /* wl_shm names ARGB8888 and XRGB8888 0 and 1; every other format is its DRM fourcc. */
 #define DRM_FOURCC_ARGB8888 0x34325241u
@@ -63,6 +72,7 @@ struct event_node {
 };
 
 struct hws_surface;
+struct hws_xdg;
 
 struct hws_server {
     struct wl_display* display;
@@ -73,6 +83,17 @@ struct hws_server {
     struct wl_global* zone_manager_global;
     struct wl_global* seat_global;
     struct wl_list touches;  /* wl_touch resources, via wl_resource_get_link */
+    struct wl_global* xdg_global;
+    struct wl_global* output_global;
+    /* xdg_toplevel app_id -> zone tag; unmapped app_ids go to xdg_default_tag (or nowhere). */
+    char xdg_app_ids[MAX_XDG_MAPS][HWS_MAX_TAG];
+    char xdg_tags[MAX_XDG_MAPS][HWS_MAX_TAG];
+    size_t num_xdg_maps;
+    char xdg_default_tag[HWS_MAX_TAG];
+    int32_t output_width;
+    int32_t output_height;
+    struct wl_global* drm_global;
+    char render_node[64];
     struct hws_format* formats;
     size_t num_formats;
     size_t cap_formats;
@@ -103,6 +124,7 @@ struct hws_zone {
     struct hws_surface* surface;   /* NULL once the surface is gone */
     char tag[HWS_MAX_TAG];
     struct wl_list frame_callbacks; /* wl_callback resources, via wl_resource_get_link */
+    struct hws_xdg* xdg;           /* owner when the zone came from an xdg_toplevel */
     int unbound_queued;
     int unbound_drained;
     void* user_data;
@@ -113,6 +135,7 @@ struct hws_surface {
     hws_server* server;
     struct wl_resource* resource; /* wl_surface */
     struct hws_zone* zone;
+    struct hws_xdg* xdg; /* xdg_surface role, or NULL */
     struct wl_resource* sync; /* zwp_linux_surface_synchronization_v1 or NULL */
     /* Pending state, applied on commit. */
     int pending_attached;
@@ -133,6 +156,20 @@ struct hws_params {
     int modifier_set;
     int used;
 };
+
+/* xdg_surface role of a wl_surface (xdg-shell): the toplevel becomes a zone. */
+struct hws_xdg {
+    hws_server* server;
+    struct hws_surface* surface;  /* NULL once the wl_surface is gone */
+    struct wl_resource* resource; /* xdg_surface */
+    struct wl_resource* toplevel; /* xdg_toplevel, or NULL */
+    char app_id[HWS_MAX_TAG];
+    int bound_once;               /* a zone was made (or refused) at the first commit */
+};
+
+static void xdg_bind_zone(struct hws_xdg* xdg);
+static void xdg_surface_gone(struct hws_xdg* xdg);
+static void xdg_send_configure(struct hws_xdg* xdg, int32_t width, int32_t height);
 
 /* ------------------------------------------------------------------------- */
 /* Helpers                                                                    */
@@ -179,7 +216,7 @@ static int format_supported(const hws_server* server, uint32_t fourcc) {
 /* ------------------------------------------------------------------------- */
 
 static void zone_try_free(struct hws_zone* zone) {
-    if (zone->resource != NULL || !zone->unbound_drained) {
+    if (zone->resource != NULL || zone->xdg != NULL || !zone->unbound_drained) {
         return;
     }
     wl_list_remove(&zone->link);
@@ -863,6 +900,11 @@ static void surface_commit_request(struct wl_client* client, struct wl_resource*
         return;
     }
 
+    /* An xdg toplevel becomes a zone at its first commit: app_id is set by then. */
+    if (surface->xdg != NULL && surface->zone == NULL) {
+        xdg_bind_zone(surface->xdg);
+    }
+
     struct hws_zone* zone = surface->zone;
     int frame_requested = !wl_list_empty(&surface->pending_callbacks);
 
@@ -994,7 +1036,18 @@ static void surface_resource_destroy(struct wl_resource* resource) {
         return;
     }
     if (surface->zone != NULL) {
-        zone_unbind(surface->zone); /* clears surface->zone */
+        struct hws_zone* zone = surface->zone;
+        zone_unbind(zone); /* clears surface->zone */
+        if (zone->xdg != NULL) {
+            /* An xdg zone has no resource of its own: without its surface it is
+             * over, free it once the UNBOUND event is drained. */
+            zone->xdg = NULL;
+            zone_try_free(zone);
+        }
+    }
+    if (surface->xdg != NULL) {
+        xdg_surface_gone(surface->xdg);
+        surface->xdg = NULL;
     }
     if (surface->sync != NULL) {
         wl_resource_set_user_data(surface->sync, NULL);
@@ -1209,6 +1262,509 @@ void hws_zone_touch(hws_zone* zone, uint32_t phase, int32_t id, double x, double
 }
 
 /* ------------------------------------------------------------------------- */
+/* xdg-shell: ordinary Wayland apps (a browser) as zones                      */
+/* ------------------------------------------------------------------------- */
+
+/* A foreign client does not speak har_zone; it asks for a window with
+ * xdg_wm_base and names itself with xdg_toplevel.set_app_id. At the first
+ * commit the toplevel becomes a zone whose tag comes from the app_id map
+ * (hws_map_app_id) or the default tag. From then on it is a zone like any
+ * other: configure carries the node size, fullscreen and activated, so the
+ * app draws no decorations. Popups are dismissed at once (no menus on the
+ * panel), move/resize/minimize requests are ignored. */
+
+static void xdg_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+/* -- xdg_positioner: kept only so popups can be created and dismissed -- */
+static void pos_set_size(struct wl_client* c, struct wl_resource* r, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)w; (void)h;
+}
+static void pos_set_anchor_rect(struct wl_client* c, struct wl_resource* r, int32_t x, int32_t y,
+                                int32_t w, int32_t h) {
+    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+}
+static void pos_set_u32(struct wl_client* c, struct wl_resource* r, uint32_t v) {
+    (void)c; (void)r; (void)v;
+}
+static void pos_set_offset(struct wl_client* c, struct wl_resource* r, int32_t x, int32_t y) {
+    (void)c; (void)r; (void)x; (void)y;
+}
+static void pos_set_reactive(struct wl_client* c, struct wl_resource* r) {
+    (void)c; (void)r;
+}
+
+static const struct xdg_positioner_interface positioner_implementation = {
+        .destroy = xdg_destroy_request,
+        .set_size = pos_set_size,
+        .set_anchor_rect = pos_set_anchor_rect,
+        .set_anchor = pos_set_u32,
+        .set_gravity = pos_set_u32,
+        .set_constraint_adjustment = pos_set_u32,
+        .set_offset = pos_set_offset,
+        .set_reactive = pos_set_reactive,
+        .set_parent_size = pos_set_size,
+        .set_parent_configure = pos_set_u32,
+};
+
+/* -- xdg_popup: dismissed right away -- */
+static void popup_grab(struct wl_client* c, struct wl_resource* r, struct wl_resource* seat,
+                       uint32_t serial) {
+    (void)c; (void)r; (void)seat; (void)serial;
+}
+static void popup_reposition(struct wl_client* c, struct wl_resource* r,
+                             struct wl_resource* positioner, uint32_t token) {
+    (void)c; (void)r; (void)positioner; (void)token;
+}
+
+static const struct xdg_popup_interface popup_implementation = {
+        .destroy = xdg_destroy_request,
+        .grab = popup_grab,
+        .reposition = popup_reposition,
+};
+
+/* -- xdg_toplevel -- */
+static void toplevel_set_parent(struct wl_client* c, struct wl_resource* r,
+                                struct wl_resource* parent) {
+    (void)c; (void)r; (void)parent;
+}
+static void toplevel_set_title(struct wl_client* c, struct wl_resource* r, const char* title) {
+    (void)c; (void)r; (void)title;
+}
+static void toplevel_set_app_id(struct wl_client* client, struct wl_resource* resource,
+                                const char* app_id) {
+    (void)client;
+    struct hws_xdg* xdg = wl_resource_get_user_data(resource);
+    if (xdg == NULL || app_id == NULL) {
+        return;
+    }
+    strncpy(xdg->app_id, app_id, HWS_MAX_TAG - 1);
+    xdg->app_id[HWS_MAX_TAG - 1] = '\0';
+}
+static void toplevel_show_window_menu(struct wl_client* c, struct wl_resource* r,
+                                      struct wl_resource* seat, uint32_t serial, int32_t x,
+                                      int32_t y) {
+    (void)c; (void)r; (void)seat; (void)serial; (void)x; (void)y;
+}
+static void toplevel_move(struct wl_client* c, struct wl_resource* r, struct wl_resource* seat,
+                          uint32_t serial) {
+    (void)c; (void)r; (void)seat; (void)serial;
+}
+static void toplevel_resize(struct wl_client* c, struct wl_resource* r, struct wl_resource* seat,
+                            uint32_t serial, uint32_t edges) {
+    (void)c; (void)r; (void)seat; (void)serial; (void)edges;
+}
+static void toplevel_set_size(struct wl_client* c, struct wl_resource* r, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)w; (void)h;
+}
+static void toplevel_no_arg(struct wl_client* c, struct wl_resource* r) {
+    (void)c; (void)r;
+}
+static void toplevel_set_fullscreen(struct wl_client* c, struct wl_resource* r,
+                                    struct wl_resource* output) {
+    (void)c; (void)r; (void)output;
+}
+
+static const struct xdg_toplevel_interface toplevel_implementation = {
+        .destroy = xdg_destroy_request,
+        .set_parent = toplevel_set_parent,
+        .set_title = toplevel_set_title,
+        .set_app_id = toplevel_set_app_id,
+        .show_window_menu = toplevel_show_window_menu,
+        .move = toplevel_move,
+        .resize = toplevel_resize,
+        .set_max_size = toplevel_set_size,
+        .set_min_size = toplevel_set_size,
+        .set_maximized = toplevel_no_arg,
+        .unset_maximized = toplevel_no_arg,
+        .set_fullscreen = toplevel_set_fullscreen,
+        .unset_fullscreen = toplevel_no_arg,
+        .set_minimized = toplevel_no_arg,
+};
+
+/* The zone this xdg surface is shown in, or NULL. */
+static struct hws_zone* xdg_zone(struct hws_xdg* xdg) {
+    return xdg->surface != NULL ? xdg->surface->zone : NULL;
+}
+
+static void toplevel_resource_destroy(struct wl_resource* resource) {
+    struct hws_xdg* xdg = wl_resource_get_user_data(resource);
+    if (xdg == NULL) {
+        return;
+    }
+    xdg->toplevel = NULL;
+    struct hws_zone* zone = xdg_zone(xdg);
+    if (zone != NULL && zone->xdg == xdg) {
+        zone->xdg = NULL;
+        zone_unbind(zone);
+        zone_try_free(zone);
+    }
+}
+
+static void xdg_send_configure(struct hws_xdg* xdg, int32_t width, int32_t height) {
+    if (xdg->toplevel == NULL || xdg->resource == NULL) {
+        return;
+    }
+    struct wl_array states;
+    wl_array_init(&states);
+    uint32_t* st = wl_array_add(&states, 2 * sizeof(uint32_t));
+    if (st != NULL) {
+        st[0] = XDG_TOPLEVEL_STATE_FULLSCREEN;
+        st[1] = XDG_TOPLEVEL_STATE_ACTIVATED;
+    }
+    xdg_toplevel_send_configure(xdg->toplevel, width, height, &states);
+    wl_array_release(&states);
+    xdg_surface_send_configure(xdg->resource, wl_display_next_serial(xdg->server->display));
+}
+
+static const char* xdg_tag_for(hws_server* server, const char* app_id) {
+    for (size_t i = 0; i < server->num_xdg_maps; i++) {
+        if (strcmp(server->xdg_app_ids[i], app_id) == 0) {
+            return server->xdg_tags[i];
+        }
+    }
+    return server->xdg_default_tag[0] != '\0' ? server->xdg_default_tag : NULL;
+}
+
+static void xdg_bind_zone(struct hws_xdg* xdg) {
+    if (xdg->bound_once || xdg->toplevel == NULL || xdg->surface == NULL) {
+        return;
+    }
+    xdg->bound_once = 1;
+    hws_server* server = xdg->server;
+    const char* tag = xdg_tag_for(server, xdg->app_id);
+    if (tag == NULL) {
+        ALOGW("xdg toplevel app_id=\"%s\": no zone for it, not shown", xdg->app_id);
+        /* Still configure: a client waits for it before drawing. */
+        xdg_send_configure(xdg, 0, 0);
+        return;
+    }
+    struct hws_zone* zone = calloc(1, sizeof(*zone));
+    if (zone == NULL) {
+        wl_client_post_no_memory(wl_resource_get_client(xdg->resource));
+        return;
+    }
+    zone->server = server;
+    zone->surface = xdg->surface;
+    zone->xdg = xdg;
+    strncpy(zone->tag, tag, HWS_MAX_TAG - 1);
+    wl_list_init(&zone->frame_callbacks);
+    wl_list_insert(&server->zones, &zone->link);
+    xdg->surface->zone = zone;
+
+    hws_event ev;
+    event_init(&ev, HWS_EVENT_ZONE_BOUND);
+    ev.zone = zone;
+    strncpy(ev.tag, zone->tag, HWS_MAX_TAG - 1);
+    if (push_event(server, &ev) != 0) {
+        wl_client_post_no_memory(wl_resource_get_client(xdg->resource));
+        return;
+    }
+    ALOGI("xdg toplevel app_id=\"%s\" -> zone %s", xdg->app_id, zone->tag);
+    /* The node size follows from the bridge (hws_zone_configure) once the scene
+     * is known; until then 0x0 lets the client pick its own size. */
+    xdg_send_configure(xdg, 0, 0);
+}
+
+/* -- xdg_surface -- */
+static void xdg_surface_get_toplevel(struct wl_client* client, struct wl_resource* resource,
+                                     uint32_t id) {
+    struct hws_xdg* xdg = wl_resource_get_user_data(resource);
+    struct wl_resource* toplevel = wl_resource_create(client, &xdg_toplevel_interface,
+                                                      wl_resource_get_version(resource), id);
+    if (toplevel == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(toplevel, &toplevel_implementation, xdg,
+                                   toplevel_resource_destroy);
+    if (xdg != NULL) {
+        xdg->toplevel = toplevel;
+    }
+}
+
+static void xdg_surface_get_popup(struct wl_client* client, struct wl_resource* resource,
+                                  uint32_t id, struct wl_resource* parent,
+                                  struct wl_resource* positioner) {
+    (void)parent;
+    (void)positioner;
+    struct wl_resource* popup = wl_resource_create(client, &xdg_popup_interface,
+                                                   wl_resource_get_version(resource), id);
+    if (popup == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(popup, &popup_implementation, NULL, NULL);
+    /* Not shown: tell the client the popup is gone. */
+    xdg_popup_send_popup_done(popup);
+}
+
+static void xdg_surface_set_window_geometry(struct wl_client* c, struct wl_resource* r, int32_t x,
+                                            int32_t y, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+}
+
+static void xdg_surface_ack_configure(struct wl_client* c, struct wl_resource* r,
+                                      uint32_t serial) {
+    (void)c; (void)r; (void)serial;
+}
+
+static const struct xdg_surface_interface xdg_surface_implementation = {
+        .destroy = xdg_destroy_request,
+        .get_toplevel = xdg_surface_get_toplevel,
+        .get_popup = xdg_surface_get_popup,
+        .set_window_geometry = xdg_surface_set_window_geometry,
+        .ack_configure = xdg_surface_ack_configure,
+};
+
+static void xdg_surface_resource_destroy(struct wl_resource* resource) {
+    struct hws_xdg* xdg = wl_resource_get_user_data(resource);
+    if (xdg == NULL) {
+        return;
+    }
+    if (xdg->toplevel != NULL) {
+        /* The toplevel must go first, but a disconnecting client destroys its
+         * objects in any order: release the zone now and detach the toplevel so
+         * its own destructor later does not touch freed memory. (The destructor
+         * clears xdg->toplevel, hence the copy.) */
+        struct wl_resource* toplevel = xdg->toplevel;
+        toplevel_resource_destroy(toplevel);
+        wl_resource_set_user_data(toplevel, NULL);
+    }
+    if (xdg->surface != NULL) {
+        xdg->surface->xdg = NULL;
+    }
+    free(xdg);
+}
+
+/* The wl_surface went first: the role object outlives it until destroyed. */
+static void xdg_surface_gone(struct hws_xdg* xdg) {
+    xdg->surface = NULL;
+}
+
+/* -- xdg_wm_base -- */
+static void wm_base_create_positioner(struct wl_client* client, struct wl_resource* resource,
+                                      uint32_t id) {
+    struct wl_resource* pos = wl_resource_create(client, &xdg_positioner_interface,
+                                                 wl_resource_get_version(resource), id);
+    if (pos == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(pos, &positioner_implementation, NULL, NULL);
+}
+
+static void wm_base_get_xdg_surface(struct wl_client* client, struct wl_resource* resource,
+                                    uint32_t id, struct wl_resource* surface_resource) {
+    hws_server* server = wl_resource_get_user_data(resource);
+    struct hws_surface* surface = wl_resource_get_user_data(surface_resource);
+    if (surface == NULL || surface->xdg != NULL || surface->zone != NULL) {
+        wl_resource_post_error(resource, XDG_WM_BASE_ERROR_ROLE, "surface already has a role");
+        return;
+    }
+    struct hws_xdg* xdg = calloc(1, sizeof(*xdg));
+    if (xdg == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    xdg->resource = wl_resource_create(client, &xdg_surface_interface,
+                                       wl_resource_get_version(resource), id);
+    if (xdg->resource == NULL) {
+        free(xdg);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    xdg->server = server;
+    xdg->surface = surface;
+    surface->xdg = xdg;
+    wl_resource_set_implementation(xdg->resource, &xdg_surface_implementation, xdg,
+                                   xdg_surface_resource_destroy);
+}
+
+static void wm_base_pong(struct wl_client* c, struct wl_resource* r, uint32_t serial) {
+    (void)c; (void)r; (void)serial;
+}
+
+static const struct xdg_wm_base_interface wm_base_implementation = {
+        .destroy = xdg_destroy_request,
+        .create_positioner = wm_base_create_positioner,
+        .get_xdg_surface = wm_base_get_xdg_surface,
+        .pong = wm_base_pong,
+};
+
+static void bind_xdg_wm_base(struct wl_client* client, void* data, uint32_t version, uint32_t id) {
+    struct wl_resource* r = wl_resource_create(client, &xdg_wm_base_interface, (int)version, id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &wm_base_implementation, data, NULL);
+}
+
+/* -- wl_output: the panel, so apps know its size and scale -- */
+static void output_release(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct wl_output_interface output_implementation = {
+        .release = output_release,
+};
+
+static void bind_output(struct wl_client* client, void* data, uint32_t version, uint32_t id) {
+    hws_server* server = data;
+    struct wl_resource* r = wl_resource_create(client, &wl_output_interface, (int)version, id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &output_implementation, server, NULL);
+    wl_output_send_geometry(r, 0, 0, 0, 0, WL_OUTPUT_SUBPIXEL_UNKNOWN, "HAR", "panel",
+                            WL_OUTPUT_TRANSFORM_NORMAL);
+    wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+                        server->output_width, server->output_height, 60000);
+    if (version >= WL_OUTPUT_SCALE_SINCE_VERSION) {
+        wl_output_send_scale(r, 1);
+    }
+    if (version >= WL_OUTPUT_DONE_SINCE_VERSION) {
+        wl_output_send_done(r);
+    }
+}
+
+int hws_map_app_id(hws_server* server, const char* app_id, const char* tag) {
+    if (server == NULL || app_id == NULL || tag == NULL || strlen(app_id) >= HWS_MAX_TAG ||
+        strlen(tag) >= HWS_MAX_TAG) {
+        return -EINVAL;
+    }
+    if (server->num_xdg_maps == MAX_XDG_MAPS) {
+        return -ENOSPC;
+    }
+    strcpy(server->xdg_app_ids[server->num_xdg_maps], app_id);
+    strcpy(server->xdg_tags[server->num_xdg_maps], tag);
+    server->num_xdg_maps++;
+    return 0;
+}
+
+int hws_set_default_xdg_tag(hws_server* server, const char* tag) {
+    if (server == NULL) {
+        return -EINVAL;
+    }
+    if (tag == NULL) {
+        server->xdg_default_tag[0] = '\0';
+        return 0;
+    }
+    if (strlen(tag) >= HWS_MAX_TAG) {
+        return -EINVAL;
+    }
+    strcpy(server->xdg_default_tag, tag);
+    return 0;
+}
+
+void hws_set_output_size(hws_server* server, int32_t width, int32_t height) {
+    if (server != NULL && width > 0 && height > 0) {
+        server->output_width = width;
+        server->output_height = height;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* wl_drm: which GPU to use, for Mesa EGL clients                             */
+/* ------------------------------------------------------------------------- */
+
+/* Mesa's Wayland EGL finds its device from zwp_linux_dmabuf v4 feedback or,
+ * failing that, from wl_drm.device. The tree's linux-dmabuf is v3, so without
+ * this global a browser's EGL renders in software on the CPU. Buffers are not
+ * created here: with zwp_linux_dmabuf_v1 bound Mesa uses that. */
+
+static void drm_authenticate(struct wl_client* client, struct wl_resource* resource, uint32_t id) {
+    (void)client;
+    (void)id;
+    /* A render node needs no DRM authentication. */
+    wl_drm_send_authenticated(resource);
+}
+
+static void drm_create_buffer(struct wl_client* c, struct wl_resource* r, uint32_t id,
+                              uint32_t name, int32_t w, int32_t h, uint32_t stride,
+                              uint32_t format) {
+    (void)c; (void)id; (void)name; (void)w; (void)h; (void)stride; (void)format;
+    wl_resource_post_error(r, WL_DRM_ERROR_INVALID_NAME, "flink names are not supported");
+}
+
+static void drm_create_planar_buffer(struct wl_client* c, struct wl_resource* r, uint32_t id,
+                                     uint32_t name, int32_t w, int32_t h, uint32_t format,
+                                     int32_t o0, int32_t s0, int32_t o1, int32_t s1, int32_t o2,
+                                     int32_t s2) {
+    (void)c; (void)id; (void)name; (void)w; (void)h; (void)format;
+    (void)o0; (void)s0; (void)o1; (void)s1; (void)o2; (void)s2;
+    wl_resource_post_error(r, WL_DRM_ERROR_INVALID_NAME, "flink names are not supported");
+}
+
+/* Mesa sends a buffer here instead of through zwp_linux_dmabuf_v1 when its
+ * image has no explicit modifier: one dmabuf plane, implicit layout. It
+ * becomes the same hws_buffer a single-plane dmabuf would. */
+static void drm_create_prime_buffer(struct wl_client* client, struct wl_resource* resource,
+                                    uint32_t id, int32_t fd, int32_t w, int32_t h, uint32_t format,
+                                    int32_t o0, int32_t s0, int32_t o1, int32_t s1, int32_t o2,
+                                    int32_t s2) {
+    (void)o1; (void)s1; (void)o2; (void)s2; /* RGB formats: one plane */
+    struct hws_params params;
+    memset(&params, 0, sizeof(params));
+    params.server = wl_resource_get_user_data(resource);
+    params.resource = resource; /* errors go to the wl_drm object */
+    for (uint32_t i = 0; i < HWS_MAX_PLANES; i++) {
+        params.planes[i].fd = -1;
+    }
+    params.planes[0].fd = fd; /* ownership passes to the buffer (or is closed below) */
+    params.planes[0].offset = (uint32_t)o0;
+    params.planes[0].stride = (uint32_t)s0;
+    params.plane_set[0] = 1;
+    params.modifier = HWS_MODIFIER_INVALID;
+    params.modifier_set = 1;
+    if (params_make_buffer(client, &params, id, w, h, format, 0) == NULL) {
+        close_fd(&params.planes[0].fd);
+    }
+}
+
+static const struct wl_drm_interface drm_implementation = {
+        .authenticate = drm_authenticate,
+        .create_buffer = drm_create_buffer,
+        .create_planar_buffer = drm_create_planar_buffer,
+        .create_prime_buffer = drm_create_prime_buffer,
+};
+
+static void bind_drm(struct wl_client* client, void* data, uint32_t version, uint32_t id) {
+    hws_server* server = data;
+    struct wl_resource* r = wl_resource_create(client, &wl_drm_interface, (int)version, id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &drm_implementation, server, NULL);
+    wl_drm_send_device(r, server->render_node);
+    /* WL_DRM_FORMAT_* are the DRM fourccs. */
+    for (size_t i = 0; i < server->num_formats; i++) {
+        int seen = 0;
+        for (size_t j = 0; j < i; j++) {
+            seen |= server->formats[j].fourcc == server->formats[i].fourcc;
+        }
+        if (!seen) {
+            wl_drm_send_format(r, server->formats[i].fourcc);
+        }
+    }
+    if (version >= 2) {
+        wl_drm_send_capabilities(r, WL_DRM_CAPABILITY_PRIME);
+    }
+}
+
+void hws_set_render_node(hws_server* server, const char* path) {
+    if (server != NULL && path != NULL && strlen(path) < sizeof(server->render_node)) {
+        strcpy(server->render_node, path);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Server lifecycle                                                           */
 /* ------------------------------------------------------------------------- */
 
@@ -1222,6 +1778,9 @@ static hws_server* server_alloc(void) {
     wl_list_init(&server->zones);
     wl_list_init(&server->buffers);
     wl_list_init(&server->touches);
+    server->output_width = 1920;
+    server->output_height = 1080;
+    strcpy(server->render_node, DEFAULT_RENDER_NODE);
     server->display = wl_display_create();
     if (server->display == NULL) {
         ALOGE("wl_display_create failed");
@@ -1251,9 +1810,16 @@ static int server_add_globals(hws_server* server) {
                                                    HAR_ZONE_VERSION, server, bind_zone_manager);
     server->seat_global =
             wl_global_create(server->display, &wl_seat_interface, SEAT_VERSION, server, bind_seat);
+    server->xdg_global = wl_global_create(server->display, &xdg_wm_base_interface,
+                                          XDG_WM_BASE_VERSION, server, bind_xdg_wm_base);
+    server->output_global = wl_global_create(server->display, &wl_output_interface,
+                                             OUTPUT_VERSION, server, bind_output);
+    server->drm_global =
+            wl_global_create(server->display, &wl_drm_interface, WL_DRM_VERSION, server, bind_drm);
     if (server->compositor_global == NULL || server->dmabuf_global == NULL ||
         server->sync_global == NULL || server->zone_manager_global == NULL ||
-        server->seat_global == NULL) {
+        server->seat_global == NULL || server->xdg_global == NULL ||
+        server->output_global == NULL || server->drm_global == NULL) {
         ALOGE("wl_global_create failed");
         return -ENOMEM;
     }
@@ -1419,6 +1985,9 @@ const char* hws_zone_tag(const hws_zone* zone) {
 void hws_zone_configure(hws_zone* zone, int32_t width, int32_t height) {
     if (zone->resource != NULL) {
         har_zone_send_configure(zone->resource, width, height);
+    }
+    if (zone->xdg != NULL) {
+        xdg_send_configure(zone->xdg, width, height);
     }
 }
 

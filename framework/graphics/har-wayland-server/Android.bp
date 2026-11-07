@@ -37,6 +37,7 @@ cc_library_static {
     // libwayland and the protocol objects itself.
     whole_static_libs: [
         "libhar_zone_server_protocol",
+        "libwl_drm_server_protocol",
         "libwayland_extension_server_protocols",
         "libwayland_server",
         "libffi",
