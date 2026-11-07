@@ -20,6 +20,7 @@
 
 #include <errno.h>
 #include <log/log.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -41,6 +42,9 @@
 #define XDG_WM_BASE_VERSION 3
 #define OUTPUT_VERSION 3
 #define MAX_XDG_MAPS 16
+/* wl_touch ids are seat slots, 0..N-1, reused once the finger lifts (as libinput
+ * and Weston number them); clients size tables by it (Cog drops ids >= 10). */
+#define TOUCH_SLOTS 10
 /* wl_drm v2: capabilities(PRIME); only for device discovery by Mesa. */
 #define WL_DRM_VERSION 2
 #define DEFAULT_RENDER_NODE "/dev/dri/renderD128"
@@ -83,6 +87,9 @@ struct hws_server {
     struct wl_global* zone_manager_global;
     struct wl_global* seat_global;
     struct wl_list touches;  /* wl_touch resources, via wl_resource_get_link */
+    /* Slot i is held by the master's pointer id touch_ids[i] while touch_used[i]. */
+    int32_t touch_ids[TOUCH_SLOTS];
+    bool touch_used[TOUCH_SLOTS];
     struct wl_global* xdg_global;
     struct wl_global* output_global;
     /* xdg_toplevel app_id -> zone tag; unmapped app_ids go to xdg_default_tag (or nowhere). */
@@ -1225,12 +1232,59 @@ static void bind_seat(struct wl_client* client, void* data, uint32_t version, ui
     }
 }
 
-void hws_zone_touch(hws_zone* zone, uint32_t phase, int32_t id, double x, double y,
+/* The slot that carries the master's pointer id, or -1. */
+static int touch_slot_find(const hws_server* server, int32_t id) {
+    for (int i = 0; i < TOUCH_SLOTS; i++) {
+        if (server->touch_used[i] && server->touch_ids[i] == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* The master's pointer ids are evdev tracking ids: they grow with every touch
+ * (295, 296, ...), and a client that keeps 10 slots ignores them. Down takes
+ * the lowest free slot, up and cancel give it back. Returns -1 to drop the event. */
+static int touch_slot_map(hws_server* server, uint32_t phase, int32_t id) {
+    int slot = touch_slot_find(server, id);
+    if (phase == HWS_TOUCH_DOWN && slot < 0) {
+        for (int i = 0; i < TOUCH_SLOTS && slot < 0; i++) {
+            if (!server->touch_used[i]) {
+                slot = i;
+            }
+        }
+        if (slot < 0) {
+            /* Ups lost with a zone that went away: start over rather than drop
+             * every later touch. */
+            ALOGW("wl_touch: no free slot for touch %d, clearing all", id);
+            memset(server->touch_used, 0, sizeof(server->touch_used));
+            slot = 0;
+        }
+        server->touch_ids[slot] = id;
+        server->touch_used[slot] = true;
+    }
+    if (phase == HWS_TOUCH_CANCEL) {
+        memset(server->touch_used, 0, sizeof(server->touch_used));
+    } else if (phase == HWS_TOUCH_UP && slot >= 0) {
+        server->touch_used[slot] = false;
+    }
+    return slot;
+}
+
+void hws_zone_touch(hws_zone* zone, uint32_t phase, int32_t pointer_id, double x, double y,
                     uint32_t time_ms) {
-    if (zone == NULL || zone->surface == NULL || zone->surface->resource == NULL) {
+    if (zone == NULL) {
         return;
     }
     hws_server* server = zone->server;
+    /* Before the surface check: an up for a surface that went away still frees its slot. */
+    int32_t id = touch_slot_map(server, phase, pointer_id);
+    if (id < 0 && phase != HWS_TOUCH_CANCEL) {
+        return;
+    }
+    if (zone->surface == NULL || zone->surface->resource == NULL) {
+        return;
+    }
     struct wl_resource* surface = zone->surface->resource;
     struct wl_client* owner = wl_resource_get_client(surface);
     wl_fixed_t fx = wl_fixed_from_double(x);
