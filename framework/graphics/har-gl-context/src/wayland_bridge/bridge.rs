@@ -56,6 +56,10 @@ pub struct BridgeConfig {
     pub display_ids: Vec<DisplayId>,
     /// Identifies the bridge to the looper; any stable string.
     pub context_id: String,
+    /// Ordinary Wayland apps (xdg-shell, e.g. a browser): app_id -> zone tag.
+    pub xdg_app_zones: Vec<(String, String)>,
+    /// Zone of xdg windows whose app_id is not in `xdg_app_zones`; None: not shown.
+    pub xdg_default_tag: Option<String>,
 }
 
 /// How long one server poll may block. Bounds the latency of looper and release messages,
@@ -159,9 +163,12 @@ fn run(
 ) -> Result<(), String> {
     let server = create_server(&config.socket)?;
 
-    // Formats clients may allocate. Only the implicit layout is advertised: both sides
-    // then let the driver pick, which is what works inside one GPU without a modifier
-    // negotiation. Modifier feedback is a later version.
+    // Formats clients may allocate: linear only. With the implicit layout (MOD_INVALID)
+    // each side let its own driver pick, and two Mesa builds do not agree: the browser's
+    // (Debian, freedreno) allocated a tiled/compressed buffer that this side read as linear,
+    // a screen of blocks. Linear is what every driver can write and import. Modifier
+    // feedback (tiled zero-copy) is a later version.
+    const DRM_FORMAT_MOD_LINEAR: u64 = 0;
     for fourcc in [
         gbm::Format::Argb8888,
         gbm::Format::Xrgb8888,
@@ -169,7 +176,29 @@ fn run(
         gbm::Format::Xbgr8888,
     ] {
         // SAFETY: `server` is a live server returned by create_server.
-        unsafe { hws::hws_add_format(server, fourcc as u32, hws::HWS_MODIFIER_INVALID) };
+        unsafe { hws::hws_add_format(server, fourcc as u32, DRM_FORMAT_MOD_LINEAR) };
+    }
+
+    // Ordinary Wayland apps (xdg_toplevel): which zone their windows go to.
+    for (app_id, tag) in &config.xdg_app_zones {
+        match (CString::new(app_id.as_str()), CString::new(tag.as_str())) {
+            // SAFETY: `server` is live; both strings are NUL-terminated for the call.
+            (Ok(a), Ok(t)) => match unsafe { hws::hws_map_app_id(server, a.as_ptr(), t.as_ptr()) } {
+                0 => info!("wayland bridge: xdg app_id {app_id} -> {tag}"),
+                rc => warn!("wayland bridge: cannot map app_id {app_id} ({rc})"),
+            },
+            _ => warn!("wayland bridge: app_id or tag with a NUL byte: {app_id:?} {tag:?}"),
+        }
+    }
+    if let Some(tag) = &config.xdg_default_tag {
+        match CString::new(tag.as_str()) {
+            Ok(t) => {
+                // SAFETY: `server` is live; `t` is NUL-terminated for the call.
+                unsafe { hws::hws_set_default_xdg_tag(server, t.as_ptr()) };
+                info!("wayland bridge: other xdg windows -> {tag}");
+            }
+            Err(_) => warn!("wayland bridge: default xdg tag with a NUL byte: {tag:?}"),
+        }
     }
 
     let (sync_tx, sync_rx) = channel::<ExternalRendererMessage>();
