@@ -153,6 +153,29 @@ int hwc_dispatch_timeout(hwc_connection* conn, int timeout_ms);
 /* Flushes requests and waits until the server has processed them. */
 int hwc_roundtrip(hwc_connection* conn);
 
+/* Touch input from the master's wl_seat. */
+#define HWC_TOUCH_DOWN 0u
+#define HWC_TOUCH_MOTION 1u
+#define HWC_TOUCH_UP 2u
+#define HWC_TOUCH_CANCEL 3u
+/* Fingers tracked at once; higher wl_touch ids are dropped. */
+#define HWC_MAX_TOUCH_POINTS 10
+
+/*
+ * One touch point in the zone's own pixels (0,0 = top left of the zone). Called
+ * on the input thread, never on the renderer's; up and cancel repeat the last
+ * position of the finger. Cancel is sent for every id.
+ */
+typedef void (*hwc_touch_cb)(void* user, uint32_t phase, int32_t id, double x, double y);
+
+/*
+ * Starts the input thread: it reads the connection for wl_seat/wl_touch events
+ * (a queue of their own) and calls `cb` for each touch point. The thread ends in
+ * hwc_disconnect. Returns 0, -ENOTSUP when the master offers no wl_seat,
+ * -EALREADY when started before, or a negative errno.
+ */
+int hwc_input_start(hwc_connection* conn, hwc_touch_cb cb, void* user);
+
 #ifdef __cplusplus
 }
 #endif

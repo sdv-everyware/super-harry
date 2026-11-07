@@ -25,6 +25,8 @@
 #include <limits.h>
 #include <log/log.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -38,6 +40,7 @@
 /* Protocol versions this shim understands. Bound as min(ours, server's). */
 #define COMPOSITOR_VERSION 4u /* wl_surface.damage_buffer */
 #define DMABUF_VERSION 3u     /* modifier events, create_immed */
+#define SEAT_VERSION 5u       /* wl_touch.release; shape/orientation (v6) not needed */
 #define SYNC_VERSION 2u
 #define HAR_ZONE_VERSION 1u
 
@@ -61,6 +64,20 @@ struct hwc_connection {
     uint32_t* shm_formats; /* as DRM fourcc */
     uint32_t n_shm_formats;
     uint32_t cap_shm_formats;
+    /* Input: wl_seat and wl_touch live on their own queue, read by input_thread, so
+     * a touch arrives while the renderer is idle (the default queue is only read
+     * in swap and configure waits). */
+    struct wl_event_queue* input_queue;
+    struct wl_seat* seat;
+    struct wl_touch* touch;
+    pthread_t input_thread;
+    int input_started;
+    atomic_int input_stop;
+    hwc_touch_cb touch_cb;
+    void* touch_user;
+    /* Last position per finger: wl_touch.up carries none. */
+    double touch_x[HWC_MAX_TOUCH_POINTS];
+    double touch_y[HWC_MAX_TOUCH_POINTS];
 };
 
 struct hwc_zone {
@@ -174,10 +191,181 @@ static uint32_t min_u32(uint32_t a, uint32_t b) {
     return a < b ? a : b;
 }
 
+/* ---- touch input (runs on input_thread) --------------------------------- */
+
+static void touch_emit(hwc_connection* conn, uint32_t phase, int32_t id) {
+    if (conn->touch_cb == NULL || id < 0 || id >= HWC_MAX_TOUCH_POINTS) {
+        return;
+    }
+    conn->touch_cb(conn->touch_user, phase, id, conn->touch_x[id], conn->touch_y[id]);
+}
+
+static void touch_down(void* data, struct wl_touch* touch, uint32_t serial, uint32_t time,
+                       struct wl_surface* surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    (void)touch;
+    (void)serial;
+    (void)time;
+    (void)surface; /* one zone surface per connection */
+    hwc_connection* conn = data;
+    if (id < 0 || id >= HWC_MAX_TOUCH_POINTS) {
+        return;
+    }
+    conn->touch_x[id] = wl_fixed_to_double(x);
+    conn->touch_y[id] = wl_fixed_to_double(y);
+    touch_emit(conn, HWC_TOUCH_DOWN, id);
+}
+
+static void touch_up(void* data, struct wl_touch* touch, uint32_t serial, uint32_t time,
+                     int32_t id) {
+    (void)touch;
+    (void)serial;
+    (void)time;
+    touch_emit(data, HWC_TOUCH_UP, id);
+}
+
+static void touch_motion(void* data, struct wl_touch* touch, uint32_t time, int32_t id,
+                         wl_fixed_t x, wl_fixed_t y) {
+    (void)touch;
+    (void)time;
+    hwc_connection* conn = data;
+    if (id < 0 || id >= HWC_MAX_TOUCH_POINTS) {
+        return;
+    }
+    conn->touch_x[id] = wl_fixed_to_double(x);
+    conn->touch_y[id] = wl_fixed_to_double(y);
+    touch_emit(conn, HWC_TOUCH_MOTION, id);
+}
+
+static void touch_frame(void* data, struct wl_touch* touch) {
+    (void)data;
+    (void)touch;
+}
+
+static void touch_cancel(void* data, struct wl_touch* touch) {
+    (void)touch;
+    hwc_connection* conn = data;
+    for (int32_t id = 0; id < HWC_MAX_TOUCH_POINTS; id++) {
+        touch_emit(conn, HWC_TOUCH_CANCEL, id);
+    }
+}
+
+static void touch_shape(void* data, struct wl_touch* touch, int32_t id, wl_fixed_t major,
+                        wl_fixed_t minor) {
+    (void)data;
+    (void)touch;
+    (void)id;
+    (void)major;
+    (void)minor;
+}
+
+static void touch_orientation(void* data, struct wl_touch* touch, int32_t id,
+                              wl_fixed_t orientation) {
+    (void)data;
+    (void)touch;
+    (void)id;
+    (void)orientation;
+}
+
+static const struct wl_touch_listener touch_listener = {
+    .down = touch_down,
+    .up = touch_up,
+    .motion = touch_motion,
+    .frame = touch_frame,
+    .cancel = touch_cancel,
+    .shape = touch_shape,
+    .orientation = touch_orientation,
+};
+
+static void seat_capabilities(void* data, struct wl_seat* seat, uint32_t caps) {
+    hwc_connection* conn = data;
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && conn->touch == NULL) {
+        /* Created from the seat: on the input queue as well. */
+        conn->touch = wl_seat_get_touch(seat);
+        wl_touch_add_listener(conn->touch, &touch_listener, conn);
+    }
+}
+
+static void seat_name(void* data, struct wl_seat* seat, const char* name) {
+    (void)data;
+    (void)seat;
+    (void)name;
+}
+
+static const struct wl_seat_listener seat_listener = {
+    .capabilities = seat_capabilities,
+    .name = seat_name,
+};
+
+/* Reads the socket for the input queue only; libwayland's prepare_read/read_events
+ * protocol lets it run next to the renderer thread's reads of the default queue. */
+static void* input_thread_main(void* arg) {
+    hwc_connection* conn = arg;
+    struct wl_display* d = conn->display;
+    struct pollfd pfd = {.fd = wl_display_get_fd(d), .events = POLLIN};
+    while (!atomic_load(&conn->input_stop)) {
+        while (wl_display_prepare_read_queue(d, conn->input_queue) != 0) {
+            if (wl_display_dispatch_queue_pending(d, conn->input_queue) < 0) {
+                ALOGE("input: dispatch failed: %s", strerror(errno));
+                return NULL;
+            }
+        }
+        wl_display_flush(d);
+        /* Short timeout: the stop flag is checked between polls. */
+        int rc = poll(&pfd, 1, 100);
+        if (rc > 0 && (pfd.revents & POLLIN)) {
+            if (wl_display_read_events(d) < 0) {
+                ALOGE("input: read failed: %s", strerror(errno));
+                return NULL;
+            }
+        } else {
+            wl_display_cancel_read(d);
+            if (rc < 0 && errno != EINTR) {
+                ALOGE("input: poll failed: %s", strerror(errno));
+                return NULL;
+            }
+        }
+        if (wl_display_dispatch_queue_pending(d, conn->input_queue) < 0) {
+            ALOGE("input: dispatch failed: %s", strerror(errno));
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+int hwc_input_start(hwc_connection* conn, hwc_touch_cb cb, void* user) {
+    if (conn == NULL || cb == NULL) {
+        return -EINVAL;
+    }
+    if (conn->seat == NULL) {
+        return -ENOTSUP;
+    }
+    if (conn->input_started) {
+        return -EALREADY;
+    }
+    conn->touch_cb = cb;
+    conn->touch_user = user;
+    atomic_store(&conn->input_stop, 0);
+    int err = pthread_create(&conn->input_thread, NULL, input_thread_main, conn);
+    if (err != 0) {
+        ALOGE("input: pthread_create failed: %s", strerror(err));
+        return -err;
+    }
+    conn->input_started = 1;
+    ALOGI("input: touch from the master's wl_seat");
+    return 0;
+}
+
 static void registry_global(void* data, struct wl_registry* registry, uint32_t name,
                             const char* interface, uint32_t version) {
     hwc_connection* conn = data;
-    if (strcmp(interface, wl_compositor_interface.name) == 0) {
+    if (strcmp(interface, wl_seat_interface.name) == 0 && conn->seat == NULL) {
+        conn->seat = wl_registry_bind(registry, name, &wl_seat_interface,
+                                      min_u32(version, SEAT_VERSION));
+        /* Before any dispatch: the seat's events (and its wl_touch's) go to the
+         * input queue, never to the renderer's. */
+        wl_proxy_set_queue((struct wl_proxy*)conn->seat, conn->input_queue);
+        wl_seat_add_listener(conn->seat, &seat_listener, conn);
+    } else if (strcmp(interface, wl_compositor_interface.name) == 0) {
         conn->compositor_version = min_u32(version, COMPOSITOR_VERSION);
         conn->compositor =
             wl_registry_bind(registry, name, &wl_compositor_interface, conn->compositor_version);
@@ -222,6 +410,13 @@ hwc_connection* hwc_connect(const char* name) {
         free(conn);
         return NULL;
     }
+    conn->input_queue = wl_display_create_queue(conn->display);
+    if (!conn->input_queue) {
+        ALOGE("wl_display_create_queue failed");
+        wl_display_disconnect(conn->display);
+        free(conn);
+        return NULL;
+    }
     conn->registry = wl_display_get_registry(conn->display);
     wl_registry_add_listener(conn->registry, &registry_listener, conn);
     /* First roundtrip: globals. Second: the format list the dmabuf bind triggered. */
@@ -245,6 +440,17 @@ void hwc_disconnect(hwc_connection* conn) {
     if (!conn) {
         return;
     }
+    if (conn->input_started) {
+        atomic_store(&conn->input_stop, 1);
+        pthread_join(conn->input_thread, NULL);
+        conn->input_started = 0;
+    }
+    if (conn->touch) {
+        wl_touch_destroy(conn->touch);
+    }
+    if (conn->seat) {
+        wl_seat_destroy(conn->seat);
+    }
     if (conn->zone_manager) {
         har_zone_manager_destroy(conn->zone_manager);
     }
@@ -263,6 +469,9 @@ void hwc_disconnect(hwc_connection* conn) {
     }
     if (conn->registry) {
         wl_registry_destroy(conn->registry);
+    }
+    if (conn->input_queue) {
+        wl_event_queue_destroy(conn->input_queue);
     }
     if (conn->display) {
         wl_display_flush(conn->display);
