@@ -183,6 +183,22 @@ void hws_zone_set_visible(hws_zone* zone, uint32_t state);
  */
 void hws_zone_frame_done(hws_zone* zone, uint32_t time_ms);
 
+/* Touch phases for hws_zone_touch. */
+#define HWS_TOUCH_DOWN 0u
+#define HWS_TOUCH_MOTION 1u
+#define HWS_TOUCH_UP 2u
+#define HWS_TOUCH_CANCEL 3u
+
+/*
+ * Sends one touch point to the zone's client over wl_seat/wl_touch (down,
+ * motion, up or cancel, each followed by frame). x and y are in the zone's
+ * own pixels (0,0 = top left of the node), id names the finger across a
+ * down..up sequence. No-op when the zone has no surface or its client did not
+ * ask for wl_touch. Flushes the clients right away.
+ */
+void hws_zone_touch(hws_zone* zone, uint32_t phase, int32_t id, double x, double y,
+                    uint32_t time_ms);
+
 /* 1 while the zone has frame callbacks waiting for hws_zone_frame_done. */
 int hws_zone_frame_pending(const hws_zone* zone);
 
