@@ -1,0 +1,49 @@
+// wl_drm: Mesa's own Wayland protocol, here only for device discovery. A Mesa EGL client
+// (WPE/Cog in the glibc layer) learns from its `device` event which render node to open;
+// without it and without zwp_linux_dmabuf v4 feedback (the tree's linux-dmabuf is v3) Mesa
+// falls back to software rendering. Buffers still come through zwp_linux_dmabuf_v1.
+// wayland-drm.xml is external/mesa3d/src/egl/wayland/wayland-drm/wayland-drm.xml, unchanged
+// (HPND-style licence in its header).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+genrule {
+    name: "wl_drm_protocol_sources",
+    cmd: "$(location wayland_scanner) private-code < $(in) > $(out)",
+    srcs: ["wayland-drm.xml"],
+    out: ["wayland-drm-protocol.c"],
+    tools: ["wayland_scanner"],
+}
+
+genrule {
+    name: "wl_drm_server_protocol_headers",
+    cmd: "$(location wayland_scanner) server-header < $(in) > $(out)",
+    srcs: ["wayland-drm.xml"],
+    out: ["wayland-drm-server-protocol.h"],
+    tools: ["wayland_scanner"],
+}
+
+cc_library_static {
+    name: "libwl_drm_server_protocol",
+    vendor_available: true,
+    product_available: true,
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+    generated_sources: ["wl_drm_protocol_sources"],
+    generated_headers: ["wl_drm_server_protocol_headers"],
+    export_generated_headers: ["wl_drm_server_protocol_headers"],
+    static_libs: ["libwayland_server"],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    min_sdk_version: "29",
+    visibility: ["//packages/services/display_safety:__subpackages__"],
+}
