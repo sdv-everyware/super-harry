@@ -141,6 +141,9 @@ pub(crate) enum Backing {
 /// DRM fourcc of the only byte order glTexImage2D(GL_RGBA) takes as is.
 const DRM_FOURCC_ABGR8888: u32 = 0x3432_4241;
 const DRM_FOURCC_XBGR8888: u32 = 0x3432_4258;
+/// B,G,R,A / B,G,R,X in memory: wl_shm's own two formats.
+const DRM_FOURCC_ARGB8888: u32 = 0x3432_5241;
+const DRM_FOURCC_XRGB8888: u32 = 0x3432_5258;
 
 /// One presented client frame, handed to the looper as an external image.
 pub struct ZoneImage {
@@ -257,6 +260,11 @@ impl ExternalImage for ZoneImage {
         &self.tag
     }
 
+    /// A Wayland buffer: row 0 is the top (wl_shm and dmabuf alike, from any client).
+    fn top_down(&self) -> bool {
+        true
+    }
+
     unsafe fn bind_texture_backing(&self) -> Result<(), ImageError> {
         match &self.backing {
             Backing::Image(image) => {
@@ -267,11 +275,38 @@ impl ExternalImage for ZoneImage {
                 }
             }
             Backing::Pixels { data, stride, fourcc } => {
-                if !matches!(*fourcc, DRM_FOURCC_ABGR8888 | DRM_FOURCC_XBGR8888) {
-                    // Uploaded as RGBA anyway: red and blue swap. Foreign clients that send
-                    // ARGB8888 need a swizzle or a BGRA upload path; logged, not fatal.
-                    warn!("zone {}: shm fourcc 0x{fourcc:08x} uploaded as RGBA", self.tag);
-                }
+                // glTexImage2D(GL_RGBA) reads bytes R,G,B,A: that is DRM ABGR8888 as is.
+                // ARGB/XRGB8888 (what ordinary Wayland clients send, B,G,R,A in memory)
+                // get red and blue swapped, and the X formats an opaque alpha: their fourth
+                // byte is undefined and showed the zone transparent.
+                let (swap, opaque) = match *fourcc {
+                    DRM_FOURCC_ABGR8888 => (false, false),
+                    DRM_FOURCC_XBGR8888 => (false, true),
+                    DRM_FOURCC_ARGB8888 => (true, false),
+                    DRM_FOURCC_XRGB8888 => (true, true),
+                    other => {
+                        warn!("zone {}: shm fourcc 0x{other:08x} uploaded as RGBA", self.tag);
+                        (false, false)
+                    }
+                };
+                // Row order stays: row 0 is the top, as in every Wayland buffer, and the
+                // renderer draws zone images unflipped (ExternalImage::top_down).
+                let converted;
+                let data: &[u8] = if swap || opaque {
+                    let mut px = data.to_vec();
+                    for p in px.chunks_exact_mut(4) {
+                        if swap {
+                            p.swap(0, 2);
+                        }
+                        if opaque {
+                            p[3] = 0xff;
+                        }
+                    }
+                    converted = px;
+                    &converted
+                } else {
+                    data
+                };
                 // The entry points of the upload, in case no context of this crate loaded
                 // them in this process yet (a no-op after the first load).
                 crate::load_gl_entry_points()
