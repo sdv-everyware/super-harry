@@ -21,7 +21,7 @@ use crate::state::{FigmaDocumentLoader, StateAction};
 use customizations::render_customizations::RenderCustomizations;
 use customizations::{AnimationSpec, UpdatePolicy};
 use har_platform_api::commlib::api::{DocumentSwitch, DocumentUpdate, GenericResponse};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use har_platform_api::error::Error;
 use har_platform_api::looper::{DisplayId, ImageKeyMap, LayoutHelperManager, ViewDescriptor};
@@ -66,40 +66,54 @@ pub fn reducer<StateType, CustomType: Eq + Hash, ActionType: StateAction<StateTy
 /// the looper dropped, or a platform that reports but missed one).
 const FRAME_PRESENTED_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// Paces the frames by the display, as Flutter schedules one frame per vsync: after a frame
-/// was sent, the next one waits until the looper reports that frame drawn
-/// (`UiEventListener::frame_presented`, `Actions::FramePresented`); the actions in between
-/// change the state, and the next frame shows them all. Until the first report the platform
-/// may not send any (the reference loopers), then every batch is drawn as before.
+/// Frames sent and not yet reported drawn, at most: the pipeline depth. Two, as Flutter's UI
+/// and raster threads: the reducer builds frame N+1 while the looper draws N and waits for
+/// the display, so the two costs overlap instead of adding up (one in flight made a frame
+/// take two display periods as soon as reducer plus looper passed one). Not more: the
+/// queue would only add latency to the input.
+const FRAMES_IN_FLIGHT: usize = 2;
+
+/// Paces the frames by the display, as Flutter schedules one frame per vsync: with
+/// `FRAMES_IN_FLIGHT` frames sent and not reported drawn, the next one waits until the looper
+/// reports a frame drawn (`UiEventListener::frame_presented`, `Actions::FramePresented`); the
+/// actions in between change the state, and the next frame shows them all. Until the first
+/// report the platform may not send any (the reference loopers), then every batch is drawn
+/// as before.
 #[derive(Debug, Default)]
 pub(crate) struct FramePacing {
     /// The looper reports frames: pace by them.
     paced: bool,
-    /// When the last frame was sent, until the looper reports it drawn.
-    in_flight: Option<Instant>,
+    /// When each frame in flight was sent, oldest first, until the looper reports it drawn.
+    in_flight: VecDeque<Instant>,
     /// Changes since the last frame that are not drawn yet.
     pending: bool,
 }
 
 impl FramePacing {
-    /// The looper drew the last frame.
+    /// The looper drew the oldest frame in flight.
     pub(crate) fn presented(&mut self) {
         self.paced = true;
-        self.in_flight = None;
+        self.in_flight.pop_front();
     }
 
-    /// Whether a frame may be sent now.
+    /// Whether a frame may be sent now: fewer than `FRAMES_IN_FLIGHT` are in flight, a frame
+    /// older than the timeout not counted.
     pub(crate) fn may_render(&self, now: Instant) -> bool {
         !self.paced
             || self
                 .in_flight
-                .is_none_or(|since| now.duration_since(since) >= FRAME_PRESENTED_TIMEOUT)
+                .iter()
+                .filter(|since| now.duration_since(**since) < FRAME_PRESENTED_TIMEOUT)
+                .count()
+                < FRAMES_IN_FLIGHT
     }
 
-    /// A frame was sent.
+    /// A frame was sent. A frame in flight past the timeout is forgotten here (its report, if
+    /// it still comes, releases the next one early, which is harmless).
     pub(crate) fn rendered(&mut self, now: Instant) {
         if self.paced {
-            self.in_flight = Some(now);
+            self.in_flight.retain(|since| now.duration_since(*since) < FRAME_PRESENTED_TIMEOUT);
+            self.in_flight.push_back(now);
         }
         self.pending = false;
     }
@@ -1226,20 +1240,26 @@ mod frame_pacing_tests {
     }
 
     #[test]
-    fn with_reports_one_frame_per_frame_drawn() {
+    fn with_reports_two_frames_in_flight_then_one_per_frame_drawn() {
         let mut pacing = FramePacing::default();
         let now = Instant::now();
         pacing.rendered(now);
         pacing.presented();
         assert!(pacing.may_render(now), "the last frame was drawn");
         pacing.rendered(now);
-        assert!(!pacing.may_render(now), "the last frame is being drawn");
+        assert!(pacing.may_render(now), "one in flight: the next one may be built meanwhile");
+        pacing.rendered(now);
+        assert!(!pacing.may_render(now), "two in flight: wait for a report");
         pacing.skipped();
         assert!(pacing.pending());
         pacing.presented();
-        assert!(pacing.may_render(now));
+        assert!(pacing.may_render(now), "one drawn: one may go");
         pacing.rendered(now);
         assert!(!pacing.pending());
+        assert!(!pacing.may_render(now), "two in flight again");
+        pacing.presented();
+        pacing.presented();
+        assert!(pacing.may_render(now));
     }
 
     #[test]
@@ -1248,7 +1268,13 @@ mod frame_pacing_tests {
         let now = Instant::now();
         pacing.presented();
         pacing.rendered(now);
+        pacing.rendered(now);
         assert!(!pacing.may_render(now + Duration::from_millis(50)));
+        assert!(pacing.may_render(now + FRAME_PRESENTED_TIMEOUT), "both timed out");
+        // a frame sent after the timeout forgets the timed out ones: it is the only one in flight
+        pacing.rendered(now + FRAME_PRESENTED_TIMEOUT);
         assert!(pacing.may_render(now + FRAME_PRESENTED_TIMEOUT));
+        pacing.rendered(now + FRAME_PRESENTED_TIMEOUT);
+        assert!(!pacing.may_render(now + FRAME_PRESENTED_TIMEOUT));
     }
 }
