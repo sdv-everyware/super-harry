@@ -1,0 +1,1346 @@
+/*
+ * Copyright (C) 2026 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#define LOG_TAG "har_wayland_server"
+
+#include "har_wayland_server.h"
+
+#include <errno.h>
+#include <log/log.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <wayland-server.h>
+
+#include "har-zone-server-protocol.h"
+#include "linux-dmabuf-unstable-v1-server-protocol.h"
+#include "linux-explicit-synchronization-unstable-v1-server-protocol.h"
+
+#define COMPOSITOR_VERSION 4
+#define DMABUF_VERSION 3
+#define SYNC_VERSION 2
+#define HAR_ZONE_VERSION 1
+
+/* wl_shm names ARGB8888 and XRGB8888 0 and 1; every other format is its DRM fourcc. */
+#define DRM_FOURCC_ARGB8888 0x34325241u
+#define DRM_FOURCC_XRGB8888 0x34325258u
+#define DRM_FOURCC_ABGR8888 0x34324241u
+#define DRM_FOURCC_XBGR8888 0x34324258u
+
+static uint32_t shm_to_fourcc(uint32_t shm) {
+    if (shm == WL_SHM_FORMAT_ARGB8888) return DRM_FOURCC_ARGB8888;
+    if (shm == WL_SHM_FORMAT_XRGB8888) return DRM_FOURCC_XRGB8888;
+    return shm;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Types                                                                      */
+/* ------------------------------------------------------------------------- */
+
+struct hws_format {
+    uint32_t fourcc;
+    uint64_t modifier;
+};
+
+struct event_node {
+    struct wl_list link;
+    hws_event ev;
+};
+
+struct hws_surface;
+
+struct hws_server {
+    struct wl_display* display;
+    struct wl_event_loop* loop;
+    struct wl_global* compositor_global;
+    struct wl_global* dmabuf_global;
+    struct wl_global* sync_global;
+    struct wl_global* zone_manager_global;
+    struct hws_format* formats;
+    size_t num_formats;
+    size_t cap_formats;
+    struct wl_list events;   /* event_node.link */
+    struct wl_list surfaces; /* hws_surface.link */
+    struct wl_list zones;    /* hws_zone.link */
+    struct wl_list buffers;  /* hws_buffer.link */
+};
+
+struct hws_buffer {
+    struct wl_list link;
+    hws_server* server;
+    struct wl_resource* resource; /* wl_buffer; NULL once the client destroyed it */
+    struct wl_listener shm_destroy; /* wl_shm buffers: libwayland owns the resource */
+    hws_buffer_info info;
+    struct wl_resource* release; /* zwp_linux_buffer_release_v1 for the current commit */
+    int released;                /* release already sent for the current commit */
+    int announced;               /* appeared in a COMMIT event: DESTROYED must follow */
+    int destroy_queued;
+    int destroy_drained;
+    void* user_data;
+};
+
+struct hws_zone {
+    struct wl_list link;
+    hws_server* server;
+    struct wl_resource* resource;  /* har_zone; NULL once destroyed */
+    struct hws_surface* surface;   /* NULL once the surface is gone */
+    char tag[HWS_MAX_TAG];
+    struct wl_list frame_callbacks; /* wl_callback resources, via wl_resource_get_link */
+    int unbound_queued;
+    int unbound_drained;
+    void* user_data;
+};
+
+struct hws_surface {
+    struct wl_list link;
+    hws_server* server;
+    struct wl_resource* resource; /* wl_surface */
+    struct hws_zone* zone;
+    struct wl_resource* sync; /* zwp_linux_surface_synchronization_v1 or NULL */
+    /* Pending state, applied on commit. */
+    int pending_attached;
+    struct hws_buffer* pending_buffer;
+    int pending_acquire_fd;
+    struct wl_resource* pending_release;
+    struct wl_list pending_callbacks; /* wl_callback resources */
+    /* Current state. */
+    struct hws_buffer* current_buffer;
+};
+
+struct hws_params {
+    hws_server* server;
+    struct wl_resource* resource;
+    hws_plane planes[HWS_MAX_PLANES];
+    int plane_set[HWS_MAX_PLANES];
+    uint64_t modifier;
+    int modifier_set;
+    int used;
+};
+
+/* ------------------------------------------------------------------------- */
+/* Helpers                                                                    */
+/* ------------------------------------------------------------------------- */
+
+static void close_fd(int* fd) {
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+static int push_event(hws_server* server, const hws_event* ev) {
+    struct event_node* node = calloc(1, sizeof(*node));
+    if (node == NULL) {
+        ALOGE("out of memory queueing event %u", ev->type);
+        return -ENOMEM;
+    }
+    node->ev = *ev;
+    wl_list_insert(server->events.prev, &node->link);
+    return 0;
+}
+
+static void event_init(hws_event* ev, uint32_t type) {
+    memset(ev, 0, sizeof(*ev));
+    ev->type = type;
+    ev->acquire_fence_fd = -1;
+}
+
+static int format_supported(const hws_server* server, uint32_t fourcc) {
+    if (server->num_formats == 0) {
+        return 1; /* nothing advertised: accept everything, EGL decides later */
+    }
+    for (size_t i = 0; i < server->num_formats; i++) {
+        if (server->formats[i].fourcc == fourcc) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Zones                                                                      */
+/* ------------------------------------------------------------------------- */
+
+static void zone_try_free(struct hws_zone* zone) {
+    if (zone->resource != NULL || !zone->unbound_drained) {
+        return;
+    }
+    wl_list_remove(&zone->link);
+    free(zone);
+}
+
+static void zone_drop_callbacks(struct hws_zone* zone) {
+    struct wl_resource* cb;
+    struct wl_resource* tmp;
+    wl_resource_for_each_safe(cb, tmp, &zone->frame_callbacks) {
+        wl_resource_destroy(cb); /* destroy handler unlinks it */
+    }
+}
+
+static void zone_unbind(struct hws_zone* zone) {
+    if (zone->unbound_queued) {
+        return;
+    }
+    zone->unbound_queued = 1;
+    if (zone->surface != NULL) {
+        zone->surface->zone = NULL;
+        zone->surface = NULL;
+    }
+    zone_drop_callbacks(zone);
+    hws_event ev;
+    event_init(&ev, HWS_EVENT_ZONE_UNBOUND);
+    ev.zone = zone;
+    if (push_event(zone->server, &ev) != 0) {
+        /* Without the event the caller never learns; mark drained so the
+         * zone is still freed when the resource goes. */
+        zone->unbound_drained = 1;
+    }
+}
+
+static void har_zone_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct har_zone_interface har_zone_implementation = {
+    .destroy = har_zone_destroy_request,
+};
+
+static void har_zone_resource_destroy(struct wl_resource* resource) {
+    struct hws_zone* zone = wl_resource_get_user_data(resource);
+    if (zone == NULL) {
+        return;
+    }
+    zone->resource = NULL;
+    zone_unbind(zone);
+    zone_try_free(zone);
+}
+
+static void zone_manager_bind_request(struct wl_client* client, struct wl_resource* resource,
+                                      uint32_t id, struct wl_resource* surface_resource,
+                                      const char* tag) {
+    hws_server* server = wl_resource_get_user_data(resource);
+    struct hws_surface* surface = wl_resource_get_user_data(surface_resource);
+    if (surface == NULL) {
+        wl_resource_post_error(resource, HAR_ZONE_MANAGER_ERROR_ALREADY_BOUND,
+                               "surface is not a har surface");
+        return;
+    }
+    if (surface->zone != NULL) {
+        wl_resource_post_error(resource, HAR_ZONE_MANAGER_ERROR_ALREADY_BOUND,
+                               "surface already has a har_zone");
+        return;
+    }
+    if (tag == NULL || tag[0] == '\0' || strlen(tag) >= HWS_MAX_TAG) {
+        wl_resource_post_error(resource, HAR_ZONE_MANAGER_ERROR_BAD_TAG, "bad zone tag");
+        return;
+    }
+    struct hws_zone* zone = calloc(1, sizeof(*zone));
+    if (zone == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    zone->resource = wl_resource_create(client, &har_zone_interface,
+                                        wl_resource_get_version(resource), id);
+    if (zone->resource == NULL) {
+        free(zone);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    zone->server = server;
+    zone->surface = surface;
+    strncpy(zone->tag, tag, HWS_MAX_TAG - 1);
+    wl_list_init(&zone->frame_callbacks);
+    wl_list_insert(&server->zones, &zone->link);
+    surface->zone = zone;
+    wl_resource_set_implementation(zone->resource, &har_zone_implementation, zone,
+                                   har_zone_resource_destroy);
+
+    hws_event ev;
+    event_init(&ev, HWS_EVENT_ZONE_BOUND);
+    ev.zone = zone;
+    strncpy(ev.tag, zone->tag, HWS_MAX_TAG - 1);
+    if (push_event(server, &ev) != 0) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    ALOGI("zone bound: tag=%s surface=%p", zone->tag, (void*)surface);
+}
+
+static void zone_manager_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct har_zone_manager_interface zone_manager_implementation = {
+    .bind = zone_manager_bind_request,
+    .destroy = zone_manager_destroy_request,
+};
+
+static void bind_zone_manager(struct wl_client* client, void* data, uint32_t version, uint32_t id) {
+    hws_server* server = data;
+    struct wl_resource* resource =
+            wl_resource_create(client, &har_zone_manager_interface, (int)version, id);
+    if (resource == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &zone_manager_implementation, server, NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Buffers (zwp_linux_dmabuf_v1)                                              */
+/* ------------------------------------------------------------------------- */
+
+static void buffer_close_fds(struct hws_buffer* buffer) {
+    for (uint32_t i = 0; i < buffer->info.num_planes; i++) {
+        close_fd(&buffer->info.planes[i].fd);
+    }
+}
+
+static void buffer_try_free(struct hws_buffer* buffer) {
+    if (buffer->resource != NULL) {
+        return;
+    }
+    if (buffer->announced && !buffer->destroy_drained) {
+        return;
+    }
+    buffer_close_fds(buffer);
+    wl_list_remove(&buffer->link);
+    free(buffer);
+}
+
+static void buffer_send_release(struct hws_buffer* buffer, int release_fence_fd) {
+    if (buffer->release != NULL) {
+        if (release_fence_fd >= 0) {
+            zwp_linux_buffer_release_v1_send_fenced_release(buffer->release, release_fence_fd);
+        } else {
+            zwp_linux_buffer_release_v1_send_immediate_release(buffer->release);
+        }
+        wl_resource_destroy(buffer->release);
+        buffer->release = NULL;
+    } else if (buffer->resource != NULL) {
+        wl_buffer_send_release(buffer->resource);
+    }
+    close_fd(&release_fence_fd);
+    buffer->released = 1;
+}
+
+static void wl_buffer_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct wl_buffer_interface wl_buffer_implementation = {
+    .destroy = wl_buffer_destroy_request,
+};
+
+static void buffer_resource_gone(struct hws_buffer* buffer) {
+    hws_server* server = buffer->server;
+    buffer->resource = NULL;
+    /* Nobody may keep pointing at it from a surface. */
+    struct hws_surface* s;
+    wl_list_for_each(s, &server->surfaces, link) {
+        if (s->pending_buffer == buffer) {
+            s->pending_buffer = NULL;
+        }
+        if (s->current_buffer == buffer) {
+            s->current_buffer = NULL;
+        }
+    }
+    if (buffer->release != NULL) {
+        /* The release object has no destroy request; finish it so it does
+         * not leak until disconnect. */
+        zwp_linux_buffer_release_v1_send_immediate_release(buffer->release);
+        wl_resource_destroy(buffer->release);
+        buffer->release = NULL;
+    }
+    if (buffer->announced && !buffer->destroy_queued) {
+        buffer->destroy_queued = 1;
+        hws_event ev;
+        event_init(&ev, HWS_EVENT_BUFFER_DESTROYED);
+        ev.buffer = buffer;
+        if (push_event(server, &ev) != 0) {
+            buffer->destroy_drained = 1;
+        }
+    }
+    buffer_try_free(buffer);
+}
+
+static void wl_buffer_resource_destroy(struct wl_resource* resource) {
+    struct hws_buffer* buffer = wl_resource_get_user_data(resource);
+    if (buffer != NULL) {
+        buffer_resource_gone(buffer);
+    }
+}
+
+static void shm_buffer_destroy_notify(struct wl_listener* listener, void* data) {
+    (void)data;
+    struct hws_buffer* buffer = wl_container_of(listener, buffer, shm_destroy);
+    wl_list_remove(&buffer->shm_destroy.link);
+    wl_list_init(&buffer->shm_destroy.link);
+    buffer_resource_gone(buffer);
+}
+
+/* Finds or wraps the hws_buffer behind a wl_shm wl_buffer resource. */
+static struct hws_buffer* shm_buffer_for_resource(hws_server* server,
+                                                  struct wl_resource* resource,
+                                                  struct wl_shm_buffer* shm) {
+    struct hws_buffer* b;
+    wl_list_for_each(b, &server->buffers, link) {
+        if (b->resource == resource) {
+            return b;
+        }
+    }
+    b = calloc(1, sizeof(*b));
+    if (b == NULL) {
+        return NULL;
+    }
+    b->server = server;
+    b->resource = resource;
+    b->info.kind = HWS_BUFFER_SHM;
+    b->info.width = (uint32_t)wl_shm_buffer_get_width(shm);
+    b->info.height = (uint32_t)wl_shm_buffer_get_height(shm);
+    b->info.fourcc = shm_to_fourcc(wl_shm_buffer_get_format(shm));
+    b->info.modifier = HWS_MODIFIER_LINEAR;
+    b->info.num_planes = 0;
+    b->info.planes[0].stride = (uint32_t)wl_shm_buffer_get_stride(shm);
+    for (uint32_t i = 0; i < HWS_MAX_PLANES; i++) {
+        b->info.planes[i].fd = -1;
+    }
+    b->shm_destroy.notify = shm_buffer_destroy_notify;
+    wl_resource_add_destroy_listener(resource, &b->shm_destroy);
+    wl_list_insert(&server->buffers, &b->link);
+    return b;
+}
+
+static void params_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void params_add_request(struct wl_client* client, struct wl_resource* resource, int32_t fd,
+                               uint32_t plane_idx, uint32_t offset, uint32_t stride,
+                               uint32_t modifier_hi, uint32_t modifier_lo) {
+    (void)client;
+    struct hws_params* params = wl_resource_get_user_data(resource);
+    uint64_t modifier = ((uint64_t)modifier_hi << 32) | modifier_lo;
+    if (params->used) {
+        close(fd);
+        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                               "params already used to create a buffer");
+        return;
+    }
+    if (plane_idx >= HWS_MAX_PLANES) {
+        close(fd);
+        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX,
+                               "plane index %u out of range", plane_idx);
+        return;
+    }
+    if (params->plane_set[plane_idx]) {
+        close(fd);
+        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET,
+                               "plane %u already set", plane_idx);
+        return;
+    }
+    if (params->modifier_set && params->modifier != modifier) {
+        close(fd);
+        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT,
+                               "planes with different modifiers");
+        return;
+    }
+    params->modifier = modifier;
+    params->modifier_set = 1;
+    params->planes[plane_idx].fd = fd;
+    params->planes[plane_idx].offset = offset;
+    params->planes[plane_idx].stride = stride;
+    params->plane_set[plane_idx] = 1;
+}
+
+/*
+ * Builds the wl_buffer for `params`. `id` 0 means server allocated (the
+ * `create` request, answered with the created event). Returns NULL after
+ * posting a protocol error or the failed event.
+ */
+static struct hws_buffer* params_make_buffer(struct wl_client* client, struct hws_params* params,
+                                             uint32_t id, int32_t width, int32_t height,
+                                             uint32_t format, uint32_t flags) {
+    struct wl_resource* resource = params->resource;
+    if (params->used) {
+        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                               "params already used to create a buffer");
+        return NULL;
+    }
+    params->used = 1;
+    uint32_t num_planes = 0;
+    for (uint32_t i = 0; i < HWS_MAX_PLANES; i++) {
+        if (params->plane_set[i]) {
+            if (i != num_planes) {
+                wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
+                                       "plane %u set but plane %u missing", i, num_planes);
+                return NULL;
+            }
+            num_planes++;
+        }
+    }
+    if (num_planes == 0) {
+        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
+                               "no planes");
+        return NULL;
+    }
+    if (width <= 0 || height <= 0) {
+        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS,
+                               "invalid size %dx%d", width, height);
+        return NULL;
+    }
+    if (!format_supported(params->server, format)) {
+        if (id == 0) {
+            zwp_linux_buffer_params_v1_send_failed(resource);
+        } else {
+            wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT,
+                                   "format 0x%08x not advertised", format);
+        }
+        return NULL;
+    }
+    struct hws_buffer* buffer = calloc(1, sizeof(*buffer));
+    if (buffer == NULL) {
+        wl_client_post_no_memory(client);
+        return NULL;
+    }
+    buffer->resource = wl_resource_create(client, &wl_buffer_interface, 1, id);
+    if (buffer->resource == NULL) {
+        free(buffer);
+        wl_client_post_no_memory(client);
+        return NULL;
+    }
+    buffer->server = params->server;
+    wl_list_init(&buffer->shm_destroy.link);
+    buffer->info.kind = HWS_BUFFER_DMABUF;
+    buffer->info.width = (uint32_t)width;
+    buffer->info.height = (uint32_t)height;
+    buffer->info.fourcc = format;
+    buffer->info.modifier = params->modifier;
+    buffer->info.flags = flags;
+    buffer->info.num_planes = num_planes;
+    for (uint32_t i = 0; i < num_planes; i++) {
+        buffer->info.planes[i] = params->planes[i];
+        params->planes[i].fd = -1; /* ownership moved */
+    }
+    for (uint32_t i = num_planes; i < HWS_MAX_PLANES; i++) {
+        buffer->info.planes[i].fd = -1;
+    }
+    wl_list_insert(&buffer->server->buffers, &buffer->link);
+    wl_resource_set_implementation(buffer->resource, &wl_buffer_implementation, buffer,
+                                   wl_buffer_resource_destroy);
+    return buffer;
+}
+
+static void params_create_request(struct wl_client* client, struct wl_resource* resource,
+                                  int32_t width, int32_t height, uint32_t format,
+                                  uint32_t flags) {
+    struct hws_params* params = wl_resource_get_user_data(resource);
+    struct hws_buffer* buffer = params_make_buffer(client, params, 0, width, height, format, flags);
+    if (buffer != NULL) {
+        zwp_linux_buffer_params_v1_send_created(resource, buffer->resource);
+    }
+}
+
+static void params_create_immed_request(struct wl_client* client, struct wl_resource* resource,
+                                        uint32_t id, int32_t width, int32_t height,
+                                        uint32_t format, uint32_t flags) {
+    struct hws_params* params = wl_resource_get_user_data(resource);
+    (void)params_make_buffer(client, params, id, width, height, format, flags);
+}
+
+static const struct zwp_linux_buffer_params_v1_interface params_implementation = {
+    .destroy = params_destroy_request,
+    .add = params_add_request,
+    .create = params_create_request,
+    .create_immed = params_create_immed_request,
+};
+
+static void params_resource_destroy(struct wl_resource* resource) {
+    struct hws_params* params = wl_resource_get_user_data(resource);
+    if (params == NULL) {
+        return;
+    }
+    for (uint32_t i = 0; i < HWS_MAX_PLANES; i++) {
+        close_fd(&params->planes[i].fd);
+    }
+    free(params);
+}
+
+static void dmabuf_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void dmabuf_create_params_request(struct wl_client* client, struct wl_resource* resource,
+                                         uint32_t id) {
+    hws_server* server = wl_resource_get_user_data(resource);
+    struct hws_params* params = calloc(1, sizeof(*params));
+    if (params == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    for (uint32_t i = 0; i < HWS_MAX_PLANES; i++) {
+        params->planes[i].fd = -1;
+    }
+    params->server = server;
+    params->resource = wl_resource_create(client, &zwp_linux_buffer_params_v1_interface,
+                                          wl_resource_get_version(resource), id);
+    if (params->resource == NULL) {
+        free(params);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(params->resource, &params_implementation, params,
+                                   params_resource_destroy);
+}
+
+static const struct zwp_linux_dmabuf_v1_interface dmabuf_implementation = {
+    .destroy = dmabuf_destroy_request,
+    .create_params = dmabuf_create_params_request,
+    /* get_default_feedback / get_surface_feedback are v4; we serve v3. */
+};
+
+static void bind_dmabuf(struct wl_client* client, void* data, uint32_t version, uint32_t id) {
+    hws_server* server = data;
+    struct wl_resource* resource =
+            wl_resource_create(client, &zwp_linux_dmabuf_v1_interface, (int)version, id);
+    if (resource == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &dmabuf_implementation, server, NULL);
+    /* Advertise formats. `format` for every unique fourcc (v1+), `modifier`
+     * for every pair (v3+). */
+    for (size_t i = 0; i < server->num_formats; i++) {
+        int seen = 0;
+        for (size_t j = 0; j < i; j++) {
+            if (server->formats[j].fourcc == server->formats[i].fourcc) {
+                seen = 1;
+                break;
+            }
+        }
+        if (!seen) {
+            zwp_linux_dmabuf_v1_send_format(resource, server->formats[i].fourcc);
+        }
+        if (version >= 3) {
+            zwp_linux_dmabuf_v1_send_modifier(resource, server->formats[i].fourcc,
+                                              (uint32_t)(server->formats[i].modifier >> 32),
+                                              (uint32_t)(server->formats[i].modifier & 0xffffffffu));
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Explicit synchronization                                                   */
+/* ------------------------------------------------------------------------- */
+
+static void surface_sync_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void surface_sync_set_acquire_fence_request(struct wl_client* client,
+                                                   struct wl_resource* resource, int32_t fd) {
+    (void)client;
+    struct hws_surface* surface = wl_resource_get_user_data(resource);
+    if (surface == NULL) {
+        close(fd);
+        wl_resource_post_error(resource, ZWP_LINUX_SURFACE_SYNCHRONIZATION_V1_ERROR_NO_SURFACE,
+                               "surface is gone");
+        return;
+    }
+    if (surface->pending_acquire_fd >= 0) {
+        close(fd);
+        wl_resource_post_error(resource, ZWP_LINUX_SURFACE_SYNCHRONIZATION_V1_ERROR_DUPLICATE_FENCE,
+                               "acquire fence already set for this commit");
+        return;
+    }
+    surface->pending_acquire_fd = fd;
+}
+
+static void buffer_release_resource_destroy(struct wl_resource* resource) {
+    /* Reached from buffer_send_release (we destroy it) or from client
+     * disconnect. Forget it wherever it is referenced. */
+    hws_server* server = wl_resource_get_user_data(resource);
+    if (server == NULL) {
+        return;
+    }
+    struct hws_surface* s;
+    wl_list_for_each(s, &server->surfaces, link) {
+        if (s->pending_release == resource) {
+            s->pending_release = NULL;
+        }
+    }
+    struct hws_buffer* b;
+    wl_list_for_each(b, &server->buffers, link) {
+        if (b->release == resource) {
+            b->release = NULL;
+        }
+    }
+}
+
+static void surface_sync_get_release_request(struct wl_client* client, struct wl_resource* resource,
+                                             uint32_t id) {
+    struct hws_surface* surface = wl_resource_get_user_data(resource);
+    if (surface == NULL) {
+        wl_resource_post_error(resource, ZWP_LINUX_SURFACE_SYNCHRONIZATION_V1_ERROR_NO_SURFACE,
+                               "surface is gone");
+        return;
+    }
+    if (surface->pending_release != NULL) {
+        wl_resource_post_error(resource,
+                               ZWP_LINUX_SURFACE_SYNCHRONIZATION_V1_ERROR_DUPLICATE_RELEASE,
+                               "release object already requested for this commit");
+        return;
+    }
+    struct wl_resource* release = wl_resource_create(client, &zwp_linux_buffer_release_v1_interface,
+                                                     wl_resource_get_version(resource), id);
+    if (release == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(release, NULL, surface->server, buffer_release_resource_destroy);
+    surface->pending_release = release;
+}
+
+static const struct zwp_linux_surface_synchronization_v1_interface surface_sync_implementation = {
+    .destroy = surface_sync_destroy_request,
+    .set_acquire_fence = surface_sync_set_acquire_fence_request,
+    .get_release = surface_sync_get_release_request,
+};
+
+static void surface_sync_resource_destroy(struct wl_resource* resource) {
+    struct hws_surface* surface = wl_resource_get_user_data(resource);
+    if (surface != NULL && surface->sync == resource) {
+        surface->sync = NULL;
+    }
+}
+
+static void sync_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void sync_get_synchronization_request(struct wl_client* client, struct wl_resource* resource,
+                                             uint32_t id, struct wl_resource* surface_resource) {
+    struct hws_surface* surface = wl_resource_get_user_data(surface_resource);
+    if (surface == NULL || surface->sync != NULL) {
+        wl_resource_post_error(resource,
+                               ZWP_LINUX_EXPLICIT_SYNCHRONIZATION_V1_ERROR_SYNCHRONIZATION_EXISTS,
+                               "surface already has a synchronization object");
+        return;
+    }
+    struct wl_resource* sync =
+            wl_resource_create(client, &zwp_linux_surface_synchronization_v1_interface,
+                               wl_resource_get_version(resource), id);
+    if (sync == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(sync, &surface_sync_implementation, surface,
+                                   surface_sync_resource_destroy);
+    surface->sync = sync;
+}
+
+static const struct zwp_linux_explicit_synchronization_v1_interface sync_implementation = {
+    .destroy = sync_destroy_request,
+    .get_synchronization = sync_get_synchronization_request,
+};
+
+static void bind_sync(struct wl_client* client, void* data, uint32_t version, uint32_t id) {
+    hws_server* server = data;
+    struct wl_resource* resource = wl_resource_create(
+            client, &zwp_linux_explicit_synchronization_v1_interface, (int)version, id);
+    if (resource == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &sync_implementation, server, NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Surfaces (wl_compositor, wl_surface, wl_region, wl_callback)               */
+/* ------------------------------------------------------------------------- */
+
+static void frame_callback_resource_destroy(struct wl_resource* resource) {
+    wl_list_remove(wl_resource_get_link(resource));
+}
+
+static void surface_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void surface_attach_request(struct wl_client* client, struct wl_resource* resource,
+                                   struct wl_resource* buffer_resource, int32_t x, int32_t y) {
+    (void)x;
+    (void)y;
+    struct hws_surface* surface = wl_resource_get_user_data(resource);
+    struct hws_buffer* buffer = NULL;
+    if (buffer_resource != NULL) {
+        struct wl_shm_buffer* shm = wl_shm_buffer_get(buffer_resource);
+        if (shm != NULL) {
+            buffer = shm_buffer_for_resource(surface->server, buffer_resource, shm);
+            if (buffer == NULL) {
+                wl_client_post_no_memory(client);
+                return;
+            }
+        } else if (wl_resource_instance_of(buffer_resource, &wl_buffer_interface,
+                                           &wl_buffer_implementation)) {
+            buffer = wl_resource_get_user_data(buffer_resource);
+        }
+        if (buffer == NULL) {
+            wl_resource_post_error(resource, WL_SURFACE_ERROR_INVALID_SIZE,
+                                   "only dmabuf and wl_shm buffers are accepted");
+            return;
+        }
+    }
+    surface->pending_attached = 1;
+    surface->pending_buffer = buffer;
+}
+
+static void surface_damage_request(struct wl_client* client, struct wl_resource* resource,
+                                   int32_t x, int32_t y, int32_t width, int32_t height) {
+    (void)client;
+    (void)resource;
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+    /* Whole buffers are always resampled; damage is accepted and ignored. */
+}
+
+static void surface_frame_request(struct wl_client* client, struct wl_resource* resource,
+                                  uint32_t callback) {
+    struct hws_surface* surface = wl_resource_get_user_data(resource);
+    struct wl_resource* cb = wl_resource_create(client, &wl_callback_interface, 1, callback);
+    if (cb == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(cb, NULL, NULL, frame_callback_resource_destroy);
+    wl_list_insert(surface->pending_callbacks.prev, wl_resource_get_link(cb));
+}
+
+static void surface_set_region_request(struct wl_client* client, struct wl_resource* resource,
+                                       struct wl_resource* region) {
+    (void)client;
+    (void)resource;
+    (void)region;
+}
+
+static void surface_commit_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    struct hws_surface* surface = wl_resource_get_user_data(resource);
+    hws_server* server = surface->server;
+
+    if (surface->pending_acquire_fd >= 0 && surface->sync != NULL &&
+        (!surface->pending_attached || surface->pending_buffer == NULL)) {
+        close_fd(&surface->pending_acquire_fd);
+        wl_resource_post_error(surface->sync, ZWP_LINUX_SURFACE_SYNCHRONIZATION_V1_ERROR_NO_BUFFER,
+                               "acquire fence set without a buffer");
+        return;
+    }
+
+    struct hws_zone* zone = surface->zone;
+    int frame_requested = !wl_list_empty(&surface->pending_callbacks);
+
+    if (zone == NULL) {
+        /* Nothing to show this on. Drop the pending state so the client is not
+         * blocked forever: answer frame callbacks right away. */
+        struct wl_resource* cb;
+        struct wl_resource* tmp;
+        wl_resource_for_each_safe(cb, tmp, &surface->pending_callbacks) {
+            wl_callback_send_done(cb, 0);
+            wl_resource_destroy(cb);
+        }
+        close_fd(&surface->pending_acquire_fd);
+        if (surface->pending_release != NULL) {
+            zwp_linux_buffer_release_v1_send_immediate_release(surface->pending_release);
+            wl_resource_destroy(surface->pending_release);
+            surface->pending_release = NULL;
+        }
+        if (surface->pending_attached && surface->pending_buffer != NULL) {
+            wl_buffer_send_release(surface->pending_buffer->resource);
+        }
+        surface->pending_attached = 0;
+        surface->pending_buffer = NULL;
+        return;
+    }
+
+    /* Move frame callbacks to the zone; the master completes them. */
+    wl_list_insert_list(zone->frame_callbacks.prev, &surface->pending_callbacks);
+    wl_list_init(&surface->pending_callbacks);
+
+    if (!surface->pending_attached) {
+        /* Commit without attach: same buffer, maybe new damage or only a
+         * frame request. Report it so the master answers the callback. */
+        close_fd(&surface->pending_acquire_fd);
+        if (surface->pending_release != NULL) {
+            zwp_linux_buffer_release_v1_send_immediate_release(surface->pending_release);
+            wl_resource_destroy(surface->pending_release);
+            surface->pending_release = NULL;
+        }
+        if (frame_requested) {
+            hws_event ev;
+            event_init(&ev, HWS_EVENT_ZONE_COMMIT);
+            ev.zone = zone;
+            ev.buffer = surface->current_buffer;
+            ev.frame_requested = 1;
+            if (surface->current_buffer != NULL) {
+                surface->current_buffer->announced = 1;
+            }
+            push_event(server, &ev);
+        }
+        return;
+    }
+
+    struct hws_buffer* buffer = surface->pending_buffer;
+    surface->pending_attached = 0;
+    surface->pending_buffer = NULL;
+    surface->current_buffer = buffer;
+
+    if (buffer != NULL) {
+        if (buffer->release != NULL) {
+            /* Re-committed before the previous release was sent: the client
+             * gave up on waiting; finish the old release object. */
+            zwp_linux_buffer_release_v1_send_immediate_release(buffer->release);
+            wl_resource_destroy(buffer->release);
+            buffer->release = NULL;
+        }
+        buffer->release = surface->pending_release;
+        buffer->released = 0;
+        buffer->announced = 1;
+    } else if (surface->pending_release != NULL) {
+        zwp_linux_buffer_release_v1_send_immediate_release(surface->pending_release);
+        wl_resource_destroy(surface->pending_release);
+    }
+    surface->pending_release = NULL;
+
+    hws_event ev;
+    event_init(&ev, HWS_EVENT_ZONE_COMMIT);
+    ev.zone = zone;
+    ev.buffer = buffer;
+    ev.acquire_fence_fd = surface->pending_acquire_fd; /* ownership to the caller */
+    surface->pending_acquire_fd = -1;
+    ev.frame_requested = (uint32_t)frame_requested;
+    if (push_event(server, &ev) != 0) {
+        close_fd(&ev.acquire_fence_fd);
+    }
+}
+
+static void surface_set_buffer_transform_request(struct wl_client* client,
+                                                 struct wl_resource* resource, int32_t transform) {
+    (void)client;
+    (void)resource;
+    (void)transform;
+}
+
+static void surface_set_buffer_scale_request(struct wl_client* client, struct wl_resource* resource,
+                                             int32_t scale) {
+    (void)client;
+    (void)resource;
+    (void)scale;
+}
+
+static void surface_damage_buffer_request(struct wl_client* client, struct wl_resource* resource,
+                                          int32_t x, int32_t y, int32_t width, int32_t height) {
+    (void)client;
+    (void)resource;
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+}
+
+static const struct wl_surface_interface surface_implementation = {
+    .destroy = surface_destroy_request,
+    .attach = surface_attach_request,
+    .damage = surface_damage_request,
+    .frame = surface_frame_request,
+    .set_opaque_region = surface_set_region_request,
+    .set_input_region = surface_set_region_request,
+    .commit = surface_commit_request,
+    .set_buffer_transform = surface_set_buffer_transform_request,
+    .set_buffer_scale = surface_set_buffer_scale_request,
+    .damage_buffer = surface_damage_buffer_request,
+    /* offset (v5) is not reachable: wl_compositor is served at v4. */
+};
+
+static void surface_resource_destroy(struct wl_resource* resource) {
+    struct hws_surface* surface = wl_resource_get_user_data(resource);
+    if (surface == NULL) {
+        return;
+    }
+    if (surface->zone != NULL) {
+        zone_unbind(surface->zone); /* clears surface->zone */
+    }
+    if (surface->sync != NULL) {
+        wl_resource_set_user_data(surface->sync, NULL);
+        surface->sync = NULL;
+    }
+    struct wl_resource* cb;
+    struct wl_resource* tmp;
+    wl_resource_for_each_safe(cb, tmp, &surface->pending_callbacks) {
+        wl_resource_destroy(cb);
+    }
+    close_fd(&surface->pending_acquire_fd);
+    if (surface->pending_release != NULL) {
+        zwp_linux_buffer_release_v1_send_immediate_release(surface->pending_release);
+        wl_resource_destroy(surface->pending_release);
+        surface->pending_release = NULL;
+    }
+    wl_list_remove(&surface->link);
+    free(surface);
+}
+
+static void region_destroy_request(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void region_add_request(struct wl_client* client, struct wl_resource* resource, int32_t x,
+                               int32_t y, int32_t width, int32_t height) {
+    (void)client;
+    (void)resource;
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+}
+
+static const struct wl_region_interface region_implementation = {
+    .destroy = region_destroy_request,
+    .add = region_add_request,
+    .subtract = region_add_request,
+};
+
+static void compositor_create_surface_request(struct wl_client* client,
+                                              struct wl_resource* resource, uint32_t id) {
+    hws_server* server = wl_resource_get_user_data(resource);
+    struct hws_surface* surface = calloc(1, sizeof(*surface));
+    if (surface == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    surface->resource =
+            wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(resource), id);
+    if (surface->resource == NULL) {
+        free(surface);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    surface->server = server;
+    surface->pending_acquire_fd = -1;
+    wl_list_init(&surface->pending_callbacks);
+    wl_list_insert(&server->surfaces, &surface->link);
+    wl_resource_set_implementation(surface->resource, &surface_implementation, surface,
+                                   surface_resource_destroy);
+}
+
+static void compositor_create_region_request(struct wl_client* client, struct wl_resource* resource,
+                                             uint32_t id) {
+    struct wl_resource* region =
+            wl_resource_create(client, &wl_region_interface, wl_resource_get_version(resource), id);
+    if (region == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(region, &region_implementation, NULL, NULL);
+}
+
+static const struct wl_compositor_interface compositor_implementation = {
+    .create_surface = compositor_create_surface_request,
+    .create_region = compositor_create_region_request,
+};
+
+static void bind_compositor(struct wl_client* client, void* data, uint32_t version, uint32_t id) {
+    hws_server* server = data;
+    struct wl_resource* resource =
+            wl_resource_create(client, &wl_compositor_interface, (int)version, id);
+    if (resource == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &compositor_implementation, server, NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Server lifecycle                                                           */
+/* ------------------------------------------------------------------------- */
+
+static hws_server* server_alloc(void) {
+    hws_server* server = calloc(1, sizeof(*server));
+    if (server == NULL) {
+        return NULL;
+    }
+    wl_list_init(&server->events);
+    wl_list_init(&server->surfaces);
+    wl_list_init(&server->zones);
+    wl_list_init(&server->buffers);
+    server->display = wl_display_create();
+    if (server->display == NULL) {
+        ALOGE("wl_display_create failed");
+        free(server);
+        return NULL;
+    }
+    server->loop = wl_display_get_event_loop(server->display);
+    return server;
+}
+
+static int server_add_globals(hws_server* server) {
+    if (wl_display_init_shm(server->display) != 0) {
+        ALOGE("wl_display_init_shm failed");
+        return -ENOMEM;
+    }
+    /* ARGB/XRGB8888 are implied; RGBA byte order is what glReadPixels produces. */
+    wl_display_add_shm_format(server->display, DRM_FOURCC_ABGR8888);
+    wl_display_add_shm_format(server->display, DRM_FOURCC_XBGR8888);
+    server->compositor_global = wl_global_create(server->display, &wl_compositor_interface,
+                                                 COMPOSITOR_VERSION, server, bind_compositor);
+    server->dmabuf_global = wl_global_create(server->display, &zwp_linux_dmabuf_v1_interface,
+                                             DMABUF_VERSION, server, bind_dmabuf);
+    server->sync_global =
+            wl_global_create(server->display, &zwp_linux_explicit_synchronization_v1_interface,
+                             SYNC_VERSION, server, bind_sync);
+    server->zone_manager_global = wl_global_create(server->display, &har_zone_manager_interface,
+                                                   HAR_ZONE_VERSION, server, bind_zone_manager);
+    if (server->compositor_global == NULL || server->dmabuf_global == NULL ||
+        server->sync_global == NULL || server->zone_manager_global == NULL) {
+        ALOGE("wl_global_create failed");
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+hws_server* hws_create(const char* name) {
+    hws_server* server = server_alloc();
+    if (server == NULL) {
+        return NULL;
+    }
+    const char* socket_name = name != NULL ? name : "wayland-0";
+    if (wl_display_add_socket(server->display, socket_name) != 0) {
+        ALOGE("wl_display_add_socket(%s) failed: %s (is XDG_RUNTIME_DIR set?)", socket_name,
+              strerror(errno));
+        hws_destroy(server);
+        return NULL;
+    }
+    if (server_add_globals(server) != 0) {
+        hws_destroy(server);
+        return NULL;
+    }
+    ALOGI("serving on socket %s", socket_name);
+    return server;
+}
+
+hws_server* hws_create_fd(int listen_fd) {
+    hws_server* server = server_alloc();
+    if (server == NULL) {
+        close(listen_fd);
+        return NULL;
+    }
+    if (wl_display_add_socket_fd(server->display, listen_fd) != 0) {
+        ALOGE("wl_display_add_socket_fd(%d) failed: %s", listen_fd, strerror(errno));
+        close(listen_fd);
+        hws_destroy(server);
+        return NULL;
+    }
+    if (server_add_globals(server) != 0) {
+        hws_destroy(server);
+        return NULL;
+    }
+    ALOGI("serving on fd %d", listen_fd);
+    return server;
+}
+
+void hws_destroy(hws_server* server) {
+    if (server == NULL) {
+        return;
+    }
+    /* Disconnecting clients runs every resource destructor, which queues
+     * events; drop the queue afterwards, with any fence fds in it. */
+    wl_display_destroy_clients(server->display);
+    hws_event ev;
+    while (hws_next_event(server, &ev)) {
+        close_fd(&ev.acquire_fence_fd);
+    }
+    /* Zones and buffers whose events were just drained are freed by
+     * hws_next_event; anything left has no resource and no event. */
+    struct hws_zone* z;
+    struct hws_zone* ztmp;
+    wl_list_for_each_safe(z, ztmp, &server->zones, link) {
+        wl_list_remove(&z->link);
+        free(z);
+    }
+    struct hws_buffer* b;
+    struct hws_buffer* btmp;
+    wl_list_for_each_safe(b, btmp, &server->buffers, link) {
+        buffer_close_fds(b);
+        wl_list_remove(&b->link);
+        free(b);
+    }
+    if (server->display != NULL) {
+        wl_display_destroy(server->display); /* destroys the globals too */
+    }
+    free(server->formats);
+    free(server);
+}
+
+int hws_add_format(hws_server* server, uint32_t fourcc, uint64_t modifier) {
+    for (size_t i = 0; i < server->num_formats; i++) {
+        if (server->formats[i].fourcc == fourcc && server->formats[i].modifier == modifier) {
+            return 0;
+        }
+    }
+    if (server->num_formats == server->cap_formats) {
+        size_t cap = server->cap_formats == 0 ? 16 : server->cap_formats * 2;
+        struct hws_format* grown = realloc(server->formats, cap * sizeof(*grown));
+        if (grown == NULL) {
+            return -ENOMEM;
+        }
+        server->formats = grown;
+        server->cap_formats = cap;
+    }
+    server->formats[server->num_formats].fourcc = fourcc;
+    server->formats[server->num_formats].modifier = modifier;
+    server->num_formats++;
+    return 0;
+}
+
+int hws_get_fd(const hws_server* server) {
+    return wl_event_loop_get_fd(server->loop);
+}
+
+int hws_dispatch(hws_server* server, int timeout_ms) {
+    if (wl_event_loop_dispatch(server->loop, timeout_ms) != 0) {
+        int err = errno != 0 ? errno : EIO;
+        ALOGE("wl_event_loop_dispatch failed: %s", strerror(err));
+        return -err;
+    }
+    wl_display_flush_clients(server->display);
+    return 0;
+}
+
+void hws_flush(hws_server* server) {
+    wl_display_flush_clients(server->display);
+}
+
+int hws_next_event(hws_server* server, hws_event* out) {
+    if (wl_list_empty(&server->events)) {
+        return 0;
+    }
+    struct event_node* node = wl_container_of(server->events.next, node, link);
+    wl_list_remove(&node->link);
+    *out = node->ev;
+    free(node);
+    /* The caller holds the last reference to an unbound zone or a destroyed
+     * buffer only until it has seen this event. */
+    if (out->type == HWS_EVENT_ZONE_UNBOUND && out->zone != NULL) {
+        out->zone->unbound_drained = 1;
+        zone_try_free(out->zone);
+    } else if (out->type == HWS_EVENT_BUFFER_DESTROYED && out->buffer != NULL) {
+        out->buffer->destroy_drained = 1;
+        buffer_try_free(out->buffer);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Zone and buffer operations                                                 */
+/* ------------------------------------------------------------------------- */
+
+void hws_zone_set_user_data(hws_zone* zone, void* data) {
+    zone->user_data = data;
+}
+
+void* hws_zone_get_user_data(const hws_zone* zone) {
+    return zone->user_data;
+}
+
+void hws_buffer_set_user_data(hws_buffer* buffer, void* data) {
+    buffer->user_data = data;
+}
+
+void* hws_buffer_get_user_data(const hws_buffer* buffer) {
+    return buffer->user_data;
+}
+
+const char* hws_zone_tag(const hws_zone* zone) {
+    return zone->tag;
+}
+
+void hws_zone_configure(hws_zone* zone, int32_t width, int32_t height) {
+    if (zone->resource != NULL) {
+        har_zone_send_configure(zone->resource, width, height);
+    }
+}
+
+void hws_zone_set_visible(hws_zone* zone, uint32_t state) {
+    if (zone->resource != NULL) {
+        har_zone_send_visible(zone->resource, state ? 1u : 0u);
+    }
+}
+
+void hws_zone_frame_done(hws_zone* zone, uint32_t time_ms) {
+    struct wl_resource* cb;
+    struct wl_resource* tmp;
+    wl_resource_for_each_safe(cb, tmp, &zone->frame_callbacks) {
+        wl_callback_send_done(cb, time_ms);
+        wl_resource_destroy(cb);
+    }
+}
+
+int hws_zone_frame_pending(const hws_zone* zone) {
+    return wl_list_empty(&zone->frame_callbacks) ? 0 : 1;
+}
+
+hws_buffer* hws_zone_current_buffer(const hws_zone* zone) {
+    return zone->surface != NULL ? zone->surface->current_buffer : NULL;
+}
+
+void hws_buffer_get_info(const hws_buffer* buffer, hws_buffer_info* out) {
+    *out = buffer->info;
+}
+
+int32_t hws_buffer_shm_read(hws_buffer* buffer, void* dst, uint32_t dst_len) {
+    if (buffer->info.kind != HWS_BUFFER_SHM || buffer->resource == NULL) {
+        return -1;
+    }
+    struct wl_shm_buffer* shm = wl_shm_buffer_get(buffer->resource);
+    if (shm == NULL) {
+        return -1;
+    }
+    uint32_t size = buffer->info.planes[0].stride * buffer->info.height;
+    if (size > dst_len) {
+        size = dst_len;
+    }
+    wl_shm_buffer_begin_access(shm);
+    memcpy(dst, wl_shm_buffer_get_data(shm), size);
+    wl_shm_buffer_end_access(shm);
+    return (int32_t)size;
+}
+
+void hws_buffer_release(hws_buffer* buffer, int release_fence_fd) {
+    if (buffer->released || buffer->resource == NULL) {
+        close_fd(&release_fence_fd);
+        return;
+    }
+    buffer_send_release(buffer, release_fence_fd);
+}

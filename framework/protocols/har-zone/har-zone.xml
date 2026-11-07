@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="har_zone">
+  <copyright>
+    Copyright (C) 2026 The Android Open Source Project
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+         http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+  </copyright>
+
+  <description summary="bind a client surface to a node of the HAR master document">
+    The shell of a HAR master is its own document. A client does not place its
+    surface on screen; it names the document node that should show it. Position,
+    size, z order, clipping and visibility of the zone come from the master's
+    layout, like for every other node. The master reports the resulting size and
+    visibility back so the client can size its buffers and stop rendering while
+    hidden.
+  </description>
+
+  <interface name="har_zone_manager" version="1">
+    <description summary="factory for zone bindings">
+      Global object advertised by a HAR master. One binding per wl_surface.
+    </description>
+
+    <enum name="error">
+      <entry name="already_bound" value="0" summary="the surface already has a har_zone"/>
+      <entry name="bad_tag" value="1" summary="the tag is empty or not a node tag"/>
+    </enum>
+
+    <request name="bind">
+      <description summary="show a surface inside a document node">
+        Binds the surface to the node identified by tag, for example
+        "#zone/camera". The node must exist in the master's document; if it
+        does not, the zone stays invisible and the master reports visible(0).
+      </description>
+      <arg name="id" type="new_id" interface="har_zone"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="tag" type="string" summary="document node tag"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager object">
+        Existing har_zone objects stay valid.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="har_zone" version="1">
+    <description summary="a surface shown inside one document node">
+      Created by har_zone_manager.bind. The master sends configure with the size
+      of the node in pixels, and again whenever the layout changes that size.
+      The client should allocate buffers of that size; buffers of another size
+      are scaled into the node.
+    </description>
+
+    <event name="configure">
+      <description summary="size of the node in pixels"/>
+      <arg name="width" type="int" summary="node width in pixels"/>
+      <arg name="height" type="int" summary="node height in pixels"/>
+    </event>
+
+    <event name="visible">
+      <description summary="visibility of the node">
+        Sent when the node is shown or hidden by the master's document. A
+        hidden client may stop committing frames; its last frame is kept.
+      </description>
+      <arg name="state" type="uint" summary="1 when shown, 0 when hidden"/>
+    </event>
+
+    <request name="destroy" type="destructor">
+      <description summary="unbind the surface from the node">
+        The node shows its document fallback afterwards.
+      </description>
+    </request>
+  </interface>
+</protocol>
