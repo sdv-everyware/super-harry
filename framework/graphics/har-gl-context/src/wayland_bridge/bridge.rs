@@ -60,6 +60,9 @@ pub struct BridgeConfig {
     pub xdg_app_zones: Vec<(String, String)>,
     /// Zone of xdg windows whose app_id is not in `xdg_app_zones`; None: not shown.
     pub xdg_default_tag: Option<String>,
+    /// Most frame callbacks a second a zone's client gets (the client renders at that rate,
+    /// and the master redraws once per client frame). None: a callback after every redraw.
+    pub zone_max_fps: Option<u32>,
 }
 
 /// How long one server poll may block. Bounds the latency of looper and release messages,
@@ -74,6 +77,10 @@ struct Zone {
     tag: String,
     /// Set when the client asked for a frame callback with its last commit.
     frame_pending: Option<Instant>,
+    /// The master has shown the zone since the callback was asked for.
+    shown: bool,
+    /// When the last frame callback went out.
+    last_done: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +96,8 @@ struct Bridge {
     looper_tx: Sender<LooperMessage>,
     context_id: String,
     started: Instant,
+    /// Shortest time between two frame callbacks of a zone; None: no limit.
+    min_frame_interval: Option<Duration>,
     /// Shim zone address -> zone. The address is the key the shim hands back in events.
     zones: HashMap<usize, Zone>,
     /// Shim buffer address -> imported image, dropped on HWS_EVENT_BUFFER_DESTROYED.
@@ -217,6 +226,10 @@ fn run(
         looper_tx,
         context_id: config.context_id,
         started: Instant::now(),
+        min_frame_interval: config
+            .zone_max_fps
+            .filter(|fps| *fps > 0)
+            .map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps))),
         zones: HashMap::new(),
         images: HashMap::new(),
         scenes: HashMap::new(),
@@ -300,7 +313,7 @@ impl Bridge {
         if let Some(state) = self.scenes.get(&tag).copied() {
             apply_scene_state(zone, state);
         }
-        self.zones.insert(zone as usize, Zone { ptr: zone, tag, frame_pending: None });
+        self.zones.insert(zone as usize, Zone { ptr: zone, tag, frame_pending: None, shown: false, last_done: None });
     }
 
     fn on_zone_unbound(&mut self, zone: *mut hws::hws_zone) {
@@ -423,12 +436,9 @@ impl Bridge {
                     }
                 }
                 Ok(ExternalRendererMessage::SwapComplete) => {
-                    let now = self.now_ms();
-                    for z in self.zones.values_mut() {
-                        if z.frame_pending.take().is_some() {
-                            // SAFETY: zone pointers in `self.zones` are live until unbound.
-                            unsafe { hws::hws_zone_frame_done(z.ptr, now) };
-                        }
+                    // The callback itself goes out in answer_stale_frames, which paces it.
+                    for z in self.zones.values_mut().filter(|z| z.frame_pending.is_some()) {
+                        z.shown = true;
                     }
                 }
                 Ok(ExternalRendererMessage::RenderStart) => {}
@@ -466,14 +476,21 @@ impl Bridge {
         }
     }
 
-    /// Hidden or idle zones still get their frame callbacks, late rather than never.
+    /// Frame callbacks. A shown zone is answered at once, or, with a frame rate cap, once the
+    /// frame interval since its last callback has passed (the client then renders no faster).
+    /// Hidden zones and zones the master did not redraw get theirs after FRAME_FALLBACK, late
+    /// rather than never.
     fn answer_stale_frames(&mut self) {
         let now = self.now_ms();
+        let interval = self.min_frame_interval;
         for z in self.zones.values_mut() {
             let Some(since) = z.frame_pending else { continue };
             let hidden = self.scenes.get(&z.tag).is_none_or(|s| !s.visible);
-            if hidden || since.elapsed() >= FRAME_FALLBACK {
+            let paced = interval.is_none_or(|i| z.last_done.is_none_or(|t| t.elapsed() >= i));
+            if (z.shown && paced) || hidden || since.elapsed() >= FRAME_FALLBACK {
                 z.frame_pending = None;
+                z.shown = false;
+                z.last_done = Some(Instant::now());
                 // SAFETY: zone pointers in `self.zones` are live until unbound.
                 unsafe { hws::hws_zone_frame_done(z.ptr, now) };
             }
