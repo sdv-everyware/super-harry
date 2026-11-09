@@ -1,0 +1,63 @@
+{
+    "name": "common",
+    "nodes": [
+      {
+        "name": "chimes",
+        "files": [
+          "assets/common/chimes/alert.mono.48000.wav",
+          "assets/common/chimes/welcome_to_harry.mono.48000.wav"
+        ]
+      },
+      {
+            "name": "config",
+            "files": [
+              "assets/common/config/harry-config.json"
+            ]
+      },
+      {
+        "name": "figma",
+        "files": [
+          "assets/common/figma/SB6ME0eT2ku8rFT7Y3eBX8"
+        ]
+      },
+      {
+        "name": "localization",
+        "nodes": [
+          {
+            "name": "fonts",
+            "files": [
+              "assets/common/localization/fonts/NotoSans-ExtraBold.ttf",
+              "assets/common/localization/fonts/NotoSans-Light.ttf",
+              "assets/common/localization/fonts/NotoSans-Medium.ttf",
+              "assets/common/localization/fonts/NotoSans-Black.ttf",
+              "assets/common/localization/fonts/NotoSans-Bold.ttf",
+              "assets/common/localization/fonts/NotoSans-Thin.ttf",
+              "assets/common/localization/fonts/NotoSans-Regular.ttf",
+              "assets/common/localization/fonts/NotoSans-SemiBold.ttf",
+              "assets/common/localization/fonts/NotoSans-ExtraLight.ttf",
+              "assets/common/localization/fonts/PTSansNarrow-Regular.ttf",
+              "assets/common/localization/fonts/PTSansNarrow-Bold.ttf",
+              "assets/common/localization/fonts/inter_black.otf",
+              "assets/common/localization/fonts/inter_bold.otf",
+              "assets/common/localization/fonts/inter_regular.otf",
+              "assets/common/localization/fonts/Roboto-Thin.ttf",
+              "assets/common/localization/fonts/Roboto-Light.ttf",
+              "assets/common/localization/fonts/Roboto-Regular.ttf",
+              "assets/common/localization/fonts/Roboto-Medium.ttf",
+              "assets/common/localization/fonts/Roboto-Bold.ttf",
+              "assets/common/localization/fonts/Roboto-Black.ttf"
+            ]
+          },
+          {
+            "name": "locales",
+            "files":[
+              "assets/common/localization/locales/default.protobuf",
+              "assets/common/localization/locales/fr-CA.protobuf",
+              "assets/common/localization/locales/fr.protobuf"
+            ]
+          }
+        ]
+      }
+
+    ]
+  }

@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<!--
+  Copyright (C) 2025 The Android Open Source Project
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    coreApp="true"
+    android:process="com.android.car.driverui.process"
+    android:sharedUserId="android.uid.cluster"
+    package="com.android.car.driverui">
+
+  <!-- EV readouts -->
+  <uses-feature
+      android:name="android.hardware.type.automotive"
+      android:required="true" />
+
+  <uses-permission android:name="android.car.permission.ACCESS_PRIVATE_DISPLAY_ID" />
+  <uses-permission android:name="android.car.permission.CAR_INSTRUMENT_CLUSTER_CONTROL"/>
+  <uses-permission android:name="android.car.permission.CAR_MONITOR_CLUSTER_NAVIGATION_STATE" />
+  <uses-permission android:name="android.car.permission.CAR_MONITOR_INPUT"/>
+  <uses-permission android:name="android.car.permission.CAR_INFO" />
+  <uses-permission android:name="android.permission.ACTIVITY_EMBEDDING" tools:ignore="ProtectedPermissions" />
+  <uses-permission android:name="android.permission.CONTROL_INCALL_EXPERIENCE" tools:ignore="ProtectedPermissions" />
+  <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS" tools:ignore="ProtectedPermissions" />
+  <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS_FULL" tools:ignore="ProtectedPermissions" />
+  <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+  <uses-permission android:name="android.permission.MEDIA_CONTENT_CONTROL" tools:ignore="ProtectedPermissions" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
+  <uses-permission android:name="android.permission.READ_CALL_LOG" />
+  <uses-permission android:name="android.permission.READ_CONTACTS" />
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+  <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+  <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+  <uses-permission android:name="android.permission.READ_PRIVILEGED_PHONE_STATE" tools:ignore="ProtectedPermissions" />
+  <!-- Allow the host to connect to app card content providers -->
+  <uses-permission android:name="android.car.permission.BIND_APP_CARD_PROVIDER" tools:ignore="ProtectedPermissions" />
+
+  <!-- Needed for apps that show DRM protected content -->
+  <uses-permission android:name="android.permission.CAPTURE_VIDEO_OUTPUT"
+      tools:ignore="ProtectedPermissions" />
+  <uses-permission android:name="android.permission.CAPTURE_SECURE_VIDEO_OUTPUT"
+      tools:ignore="ProtectedPermissions" />
+
+  <!--   For accessing CarTaskViewController-->
+  <uses-permission android:name="android.car.permission.MANAGE_CAR_SYSTEM_UI"
+      tools:ignore="ProtectedPermissions" />
+  <uses-permission android:name="android.car.permission.CONTROL_CAR_APP_LAUNCH"
+      tools:ignore="ProtectedPermissions" />
+  <!-- for SDV Gateway -->
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <uses-permission android:name="android.permission.MANAGE_ETHERNET_NETWORKS" tools:ignore="ProtectedPermissions" />
+  <uses-permission android:name="android.permission.WRITE_SETTINGS" tools:ignore="ProtectedPermissions" />
+
+  <protected-broadcast android:name="android.car.cluster.NAVIGATION_STATE_UPDATE" />
+
+  <queries>
+    <intent>
+      <action android:name="android.media.browse.MediaBrowserService" />
+    </intent>
+  </queries>
+
+  <application
+      android:allowBackup="true"
+      android:directBootAware="true"
+      android:icon="@mipmap/ic_launcher"
+      android:label="@string/app_name"
+      android:persistent="false"
+      android:roundIcon="@mipmap/ic_launcher_round"
+      android:supportsRtl="true"
+      android:taskAffinity="${applicationId}"
+      android:theme="@style/DriverUITheme">
+
+    <service android:name=".UserProxyService"
+        android:exported="false"/>
+
+    <service android:name="com.android.car.driverui.telephony.InCallServiceImpl"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:singleUser="true"
+            android:permission="android.permission.BIND_INCALL_SERVICE"
+            android:exported="true">
+      <!-- The home app does not display the in-call UI. This is handled by the
+      Dialer application.-->
+      <meta-data android:name="android.telecom.IN_CALL_SERVICE_UI" android:value="false"/>
+      <meta-data android:name="android.telecom.IN_CALL_SERVICE_CAR_MODE_UI"
+              android:value="false"/>
+      <meta-data android:name="android.telecom.INCLUDE_SELF_MANAGED_CALLS"
+              android:value="true"/>
+      <intent-filter>
+        <action android:name="android.telecom.InCallService"/>
+      </intent-filter>
+    </service>
+
+    <activity
+        android:name=".MainActivity"
+        android:configChanges="uiMode|mcc|mnc|locale|layoutDirection"
+        android:excludeFromRecents="true"
+        android:exported="true"
+        android:label="@string/app_name"
+        android:launchMode="singleTask"
+        android:screenOrientation="nosensor"
+        android:showForAllUsers="true"
+        android:theme="@style/DriverUITheme">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+      <meta-data
+          android:name="distractionOptimized"
+          android:value="true" />
+    </activity>
+  </application>
+
+</manifest>

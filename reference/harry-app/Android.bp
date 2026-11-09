@@ -1,0 +1,155 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_binary {
+    name: "harry_app",
+    srcs: [
+        "src/main.rs",
+    ],
+    stem: "harry",
+    rustlibs: [
+        "libhar_audio",
+        "libhar_monitoring",
+        "libhar_platform_api",
+        "libharry",
+        "libharry_app_core",
+        "libharry_app_platform_specific",
+        "liblog_rust",
+        "libhar_log",
+        "libhar_types",
+        "libharry_animation",
+        "libharry_control_api",
+        "libimpeller_renderer",
+        "libcustomizations",
+        "libtask_scheduler",
+        "libharry_app_i18n",
+        "libclap",
+        "libharry_app_utils",
+        "libtokio",
+        "libtinyalsa_audio",
+        "libhar_grpc_services",
+        "libgrpcio",
+        "libfutures",
+        "libtracing",
+        "librustutils",
+        "libharry_grpcio_server",
+        "libhar_user_input_evdev",
+        "libserde_json",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    features: ["user-input-evdev"],
+    vendor_available: true,
+    min_sdk_version: "29",
+    prefer_rlib: true,
+    ld_flags: ["-Wl,--no-as-needed"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+
+    shared_libs: [
+        "libGLESv2",
+        "libgbm",
+        "liblog",
+        "libEGL",
+        "libimpeller",
+        "libhar_grpc",
+        "libgrpc_wrap",
+        "libtinyalsav2",
+        "libdrm",
+        "libsdv_status",
+    ],
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+cc_library_shared {
+    name: "libhar_grpc",
+    stem: "libgrpc++",
+    shared_libs: ["libgrpc++"],
+    vendor: true,
+    min_sdk_version: "29",
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+rust_binary {
+    name: "har_design_compiler",
+    crate_name: "har_design_compiler",
+    srcs: ["src/compiler-main.rs"],
+    rustlibs: [
+        "libharry_app_core",
+        "libharry_app_utils",
+        "libclap",
+        "libcustomizations",
+        "libimpeller_renderer",
+        "libharry_app_platform_specific_headless",
+        "libdc_bundle",
+        "libhar_platform_api",
+        "libharry",
+        "libimage",
+        "liblog_rust",
+        "libhar_log",
+        "libsquoosh",
+        "libserde",
+        "libhar_monitoring",
+        "libserde_json",
+    ],
+    shared_libs: ["libimpeller"],
+    proc_macros: ["libhar_ui_model_derive"],
+    features: [
+        "headless",
+        "force-include-dl-names",
+    ],
+    flags: ["--cfg 'headless'"],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+
+    vendor_available: true,
+    min_sdk_version: "29",
+    prefer_rlib: true,
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}

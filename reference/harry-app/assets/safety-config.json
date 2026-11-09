@@ -1,0 +1,31 @@
+{
+  "document_id": "CuF1b1eAIukB6YszX6B5OZ",
+  "documents" : [
+    {
+      "root_node_id" : "#Stage",
+      "display_id" : 1,
+      "states" : {
+        "abs": "#telltale/abs",
+        "airbag": "#telltale/airbag",
+        "low_tire_pressure": "#telltale/low-tire-pressure",
+        "brake": "#telltale/brake",
+        "traction": "#telltale/traction",
+        "lowbeam": "#telltale/low-beam",
+        "hibeam": "#telltale/hi-beam",
+        "park_lights": "#telltale/park-lights",
+        "fog_lights": "#telltale/fog-lights",
+        "seatbelts" : "#telltale/no-seatbelt"
+      }
+    }
+  ]
+  ,
+  "displays": [
+    {
+      "document_id": "CuF1b1eAIukB6YszX6B5OZ",
+      "id": 1,
+      "width": 1920,
+      "height": 720
+    }
+  ],
+  "driverui_health_node_id" : "#android/encoded-data"
+}

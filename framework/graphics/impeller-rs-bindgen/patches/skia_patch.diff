@@ -1,0 +1,32 @@
+diff --git a/src/opts/SkSwizzler_opts.inc b/src/opts/SkSwizzler_opts.inc
+index ff80497..76ebd69 100644
+--- a/src/opts/SkSwizzler_opts.inc
++++ b/src/opts/SkSwizzler_opts.inc
+@@ -117,12 +117,11 @@
+ //   2) round to even for sure - ARMv8
+ //   3) round to even maybe - intel. The rounding on intel depends on MXCSR which
+ //                            defaults to round to even.
+-//
+-// Note: that vrndns_f32 is the single float version of vcvtnq_u32_f32.
+
+ SI uint32_t pixel_round_as_RP(float n) {
+ #if defined(SK_ARM_HAS_NEON) && defined(SK_CPU_ARM64)
+-    return vrndns_f32(n);
++    float32x4_t vN{n};
++    return vrndnq_f32(vN)[0];
+ #elif defined(SK_ARM_HAS_NEON) && !defined(SK_CPU_ARM64)
+     float32x4_t vN{n + 0.5f};
+     return vcvtq_u32_f32(vN)[0];
+diff --git a/src/ports/SkMemory_malloc.cpp b/src/ports/SkMemory_malloc.cpp
+index d784af5..9a5c1d3 100644
+--- a/src/ports/SkMemory_malloc.cpp
++++ b/src/ports/SkMemory_malloc.cpp
+@@ -126,7 +126,7 @@
+     #elif defined(SK_BUILD_FOR_ANDROID) && __ANDROID_API__ >= 17
+         completeSize = malloc_usable_size(addr);
+         SkASSERT(completeSize >= size);
+-    #elif defined(SK_BUILD_FOR_UNIX)
++    #elif defined(SK_BUILD_FOR_UNIX) && !defined(__QNX__)
+         completeSize = malloc_usable_size(addr);
+         SkASSERT(completeSize >= size);
+     #elif defined(SK_BUILD_FOR_WIN)

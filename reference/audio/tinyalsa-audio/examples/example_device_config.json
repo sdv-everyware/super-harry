@@ -1,0 +1,47 @@
+{
+    "audio_devices": [
+        {
+            "id": "default_device",
+            "platform_audio_device": {
+                "card_number": 0,
+                "device_number": 0,
+                "pcm_config": {
+                    "channels": 2,
+                    "rate": 48000,
+                    "period_size": 3072,
+                    "period_count": 2,
+                    "format": "PCM_FORMAT_S16_LE"
+                },
+                "volume_control": {
+                    "control_id": 9,
+                    "control_numbers": [1, 2],
+                    "millibel_control_index": [
+                        {
+                            "volume_millibel": 0,
+                            "volume_control": 0
+                        },
+                        {
+                            "volume_millibel": 3000,
+                            "volume_control": 31
+                        },
+                        {
+                            "volume_millibel": 6000,
+                            "volume_control": 63
+                        },
+                        {
+                            "volume_millibel": 9000,
+                            "volume_control": 127
+                        },
+                        {
+                            "volume_millibel": 13000,
+                            "volume_control": 255
+                        }
+                    ]
+                },
+                "spatialization_control": {
+                    "control_id": 0
+                }
+            }
+        }
+    ]
+}

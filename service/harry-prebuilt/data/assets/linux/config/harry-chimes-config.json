@@ -1,0 +1,22 @@
+{
+  "chimes": [
+    {
+      "id": "alert_mono",
+      "path": "service/harry-prebuilt/data/assets/common/chimes/alert.mono.48000.wav",
+      "lazy_load": false,
+      "overrun_behavior": "ABORT"
+    },
+    {
+      "id": "welcome_to_harry_mono",
+      "path": "service/harry-prebuilt/data/assets/common/chimes/welcome_to_harry.mono.48000.wav",
+      "lazy_load": true,
+      "overrun_behavior": "RESUME_WHEN_AVAILABLE"
+    },
+    {
+      "id": "seatbelt_alert",
+      "path": "service/harry-prebuilt/data/assets/common/chimes/alert-seatbelt.wav",
+      "lazy_load": true,
+      "overrun_behavior": "RESUME_WHEN_AVAILABLE"
+    }
+  ]
+}

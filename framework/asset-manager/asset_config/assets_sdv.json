@@ -1,0 +1,13 @@
+{
+    "name": "sdv",
+    "nodes": [
+      {
+            "name": "config",
+            "files": [
+                "assets/sdv/config/harry-audio-device-config.json",
+                "assets/sdv/config/harry-chimes-config.json",
+                "assets/sdv/config/harry-camera-config-android.json"
+            ]
+      }
+    ]
+  }

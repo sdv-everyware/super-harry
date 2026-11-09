@@ -1,0 +1,43 @@
+# Copyright 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "harry-app-platform-specific"
+version = "0.1.0"
+edition = "2021"
+
+# The following features are mostly mutually exclusive.
+# They implement platform specializations for one given platform.
+[features]
+windowed = ["har-platform-linux/windowed"]
+headless = ["dep:har-looper-headless"]
+sdv = ["har-platform-android/sdv-sys"]
+# TODO: Remove tracing feature flags, tracing is part of har-log.
+tracing = []
+tracing-android = []
+sharedlib-looper = []
+
+# For Android builds (Soong or Cargo)
+[target.'cfg(target_os = "android")'.dependencies]
+har-platform-android = { workspace = true, features = ["sdv-sys"] }
+
+# For non-Android builds (Soong or Cargo)
+[target.'cfg(target_os = "linux")'.dependencies]
+har-platform-linux = { workspace = true }
+
+[dependencies]
+har-platform-api = { workspace = true }
+log = { workspace = true}
+tracing = { workspace = true }
+har-looper-headless = { workspace = true, optional = true }

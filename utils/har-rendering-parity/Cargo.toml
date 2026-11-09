@@ -1,0 +1,72 @@
+# Copyright 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "har-rendering-parity"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "rendering-parity-debugger"
+path = "src/debugger/rendering-parity-debugger.rs"
+
+[[test]]
+name = "rendering-parity-tests"
+path = "tests/run_all_tests.rs"
+required-features = ["headless"]
+
+[features]
+default = []
+
+# We have to explicitly specify headless feature when running.
+headless = ["dep:har-looper-headless", "har-looper-headless/headless", "impeller-renderer/flip-canvas"]
+
+[dependencies]
+clap = { workspace = true, features = ["derive", "env"]}
+chrono = { workspace = true }
+customizations = { workspace = true }
+display_list = { workspace = true }
+figma_import = { workspace = true }
+glutin = { workspace = true, default-features = false, features = ["x11", "wayland", "egl"] }
+glutin-winit = { workspace = true, features = ["x11", "wayland", "egl"], default-features = false }
+har-platform-api = { workspace = true }
+har-platform-linux = { workspace = true }
+harry = { workspace = true }
+harry-animation = { workspace = true }
+har-ui-model-derive = { workspace = true }
+image = { workspace = true , default-features = false, features = ["png"] }
+impeller-renderer = { workspace = true }
+log = { workspace = true }
+raw-window-handle = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+simple_logger = { workspace = true }
+squoosh = { workspace = true }
+ureq = { workspace = true }
+winit = { workspace = true, default-features = false, features = ["x11", "wayland", "mint"] }
+harry-app-platform-specific = { workspace = true, optional = true }
+har-looper-headless = { workspace = true, optional = true }
+
+# html report generation
+tera = { workspace = true }
+
+[build-dependencies]
+serde_json = { workspace = true }
+url = { workspace = true }
+# Note: figma_import is required to make sure content is checked out before build script runs.
+figma_import = { workspace = true }
+
+[dev-dependencies]
+once_cell = { workspace = true }

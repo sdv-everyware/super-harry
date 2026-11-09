@@ -1,0 +1,297 @@
+/*
+ * Copyright (C) 2025 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use crate::text_helper::TextHelper;
+use dc_bundle::geometry::Size;
+use har_layout::{ComputedLayout as Layout, LayoutManager};
+use squoosh::conversion::get_customized_children;
+use squoosh::drawable::bounds::Rect;
+use squoosh::drawable::drawable::Drawable;
+use squoosh::drawable::style::Style;
+use squoosh::view::SquooshView;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+/// A struct which helps to compute layouts using Design Compose layout management.
+pub struct DynamicLayout {
+    // A design compose layout manager.
+    layout_manager: LayoutManager,
+    /// A mapping from design compose View `unique_id` members to layout IDs in the manager.
+    view_to_layout: HashMap<u32, i32>,
+}
+
+/// A struct to hold data needed to measure a view.
+pub struct MeasurableView {
+    /// The name of the view.
+    name: String,
+    /// The drawable content of the view.
+    drawable: Drawable,
+    /// The style applied to the view.
+    style: Style,
+}
+
+const ROOT_LAYOUT_ID: i32 = 0;
+
+/// A helper to compute dynamic layouts using Design Compose LayoutManager (v0.25.0+)
+impl DynamicLayout {
+    /// Instantiate a new dynamic layout based on the current document Root node.
+    /// This does a full re-computation of the entire layout tree without caching.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - The root `SquooshView` of the tree to layout.
+    /// * `text_helper` - Helper for measuring text nodes during layout computation.
+    ///
+    /// # Returns
+    ///
+    /// A new `DynamicLayout` instance containing the computed layout information for the tree.
+    #[tracing::instrument(skip_all)]
+    pub fn compute(root: &SquooshView, text_helper: &TextHelper) -> Self {
+        // Map from View.unique_id to layout ID, primarily used for looking up
+        // layout parameters for rendering.
+        let mut view_to_layout = HashMap::new();
+
+        // Map from layout ID to MeasurableView, used only during initial calculation of
+        // layouts.  This map is needed to help service the measurement callback below.
+        // We wrap it in an Arc/Mutex to be able to access it both here and in
+        // the LayoutManager (which may run in a different thread).
+        let mut layout_to_view = Arc::new(Mutex::new(HashMap::<i32, MeasurableView>::new()));
+        let text_helper = text_helper.clone();
+        // Create a closure to pass to the LayoutManager to assist with measuring views.
+        let measure_func = Self::create_measure_func(&text_helper, &mut layout_to_view);
+
+        // Create the LayoutManager using the measurement closure above.
+        let mut layout_manager = LayoutManager::new(measure_func);
+
+        // Helper to add layouts to the manager.
+        #[allow(clippy::too_many_arguments)]
+        fn visit_layout(
+            view: &SquooshView,
+            manager: &mut LayoutManager,
+            id: &mut i32,
+            parent_layout_id: i32,
+            child_index: i32,
+            view_to_layout: &mut HashMap<u32, i32>,
+            layout_to_view: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
+            text_helper: &TextHelper,
+        ) {
+            let my_id: i32 = *id;
+            *id += 1;
+
+            // Adds the given layout ID and the relevant data from the given View
+            // to the layout_to_view map.
+            fn add_to_map(
+                my_id: i32,
+                view: &SquooshView,
+                map: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
+            ) {
+                let map = &mut map.lock().expect("Failed to get access to layout map");
+                let name = view.node_name().to_string();
+                let drawable = view.drawable().clone();
+                let style = view.style().clone();
+                log::trace!(
+                    "Assign my_id: {my_id} - unique_id: {} to name: {name}",
+                    view.unique_id()
+                );
+                map.insert(my_id, MeasurableView { name, drawable, style });
+            }
+
+            // Store a mapping from View unique_id to layout id so we can look it up later
+            // Please ensure that we're inserting the customization where necessary.
+            log::trace!(
+                "Adding view with name {}, ID {}, as layout ID {} to layout",
+                view.node_name(),
+                view.unique_id(),
+                my_id
+            );
+            view_to_layout.insert(view.unique_id(), my_id);
+
+            match view.drawable() {
+                Drawable::Text { .. } | Drawable::StyledText { .. } => {
+                    // Store a representation of the Text view in the layout
+                    // map so it can be referenced in a measurement callback.
+                    add_to_map(my_id, view, layout_to_view);
+
+                    let native_layout = view.style().layout.clone();
+
+                    // Errors are logged, but add_style always returns Ok(())
+                    let _ = manager.add_style(
+                        my_id,
+                        parent_layout_id,
+                        child_index,
+                        native_layout,
+                        view.node_name().to_string(),
+                        true,
+                        None,
+                        None,
+                    );
+                }
+                _ => {
+                    // Add this View to the LayoutManager, but don't use the measurement
+                    // function on it, as its size doesn't depend on its own content
+                    // (though it may vary with the content of its children).
+                    let native_layout = view.style().layout.clone();
+
+                    let _ = manager.add_style(
+                        my_id,
+                        parent_layout_id,
+                        child_index,
+                        native_layout,
+                        view.node_name().to_string(),
+                        false,
+                        None,
+                        None,
+                    );
+
+                    let base_customizations = text_helper.base_customizations();
+                    let view_customization = base_customizations.get(view.node_name());
+
+                    // Visit the layouts of each of this container's children.
+                    for (new_child_index, (child, child_customization)) in
+                        get_customized_children(view, view_customization).enumerate()
+                    {
+                        // TODO(b/460154248): Optimization: Avoid recursive cloning of TextHelper.
+                        // We clone here to avoid holding a mutable borrow on text_helper while
+                        // iterating over children derived from it.
+                        let mut child_text_helper = text_helper.clone();
+
+                        // When a list item provides customization, override the global
+                        // customization set.
+                        if let Some(customizations) = child_customization {
+                            child_text_helper.enter_customized_subtree(customizations);
+                        }
+
+                        visit_layout(
+                            child,
+                            manager,
+                            id,
+                            my_id,
+                            new_child_index.try_into().unwrap(),
+                            view_to_layout,
+                            layout_to_view,
+                            &child_text_helper,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Start by visiting the root View.
+        const INVALID_LAYOUT_ID: i32 = -1;
+        visit_layout(
+            root,
+            &mut layout_manager,
+            &mut ROOT_LAYOUT_ID.clone(),
+            INVALID_LAYOUT_ID,
+            INVALID_LAYOUT_ID,
+            &mut view_to_layout,
+            &mut layout_to_view,
+            &text_helper,
+        );
+
+        // Extract root dimensions to pass to layout manager.
+        // We default to 500.0 to match legacy hardcoded behavior if size is missing,
+        // but ideally this should be the window size.
+        let root_size = root.style().node_size;
+        let (root_width, root_height) = if root_size.width > 0.0 && root_size.height > 0.0 {
+            (root_size.width, root_size.height)
+        } else {
+            (500.0, 500.0)
+        };
+
+        // Now that everything has been added to the layout, we can compute it from the root down.
+        layout_manager.compute_node_layout(ROOT_LAYOUT_ID, root_width, root_height);
+
+        DynamicLayout { layout_manager, view_to_layout }
+    }
+
+    fn create_measure_func(
+        text_helper: &TextHelper,
+        layout_to_view: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
+    ) -> impl Fn(i32, f32, f32, f32, f32) -> (f32, f32) {
+        let text_helper = text_helper.clone();
+        let measure_layout_to_view = layout_to_view.clone();
+        let measure_func = move |layout_id: i32,
+                                 width: f32,
+                                 height: f32,
+                                 available_width: f32,
+                                 available_height: f32|
+              -> (f32, f32) {
+            let Ok(layout_to_view) = measure_layout_to_view.lock() else {
+                log::error!("Unable to access layout map while trying to measure");
+                return (width, height);
+            };
+            let Some(view) = layout_to_view.get(&layout_id) else {
+                log::error!("Unable to find view with layout id {}", layout_id);
+                return (width, height);
+            };
+            log::trace!(
+                "Calling measure_view_size for view {:?} with width: {width}, height: {height}, \
+                available_width: {available_width}, available_height: {available_height}",
+                view.name
+            );
+
+            if let Some(size) = text_helper.measure_view_size(
+                &view.name,
+                &view.drawable,
+                &view.style,
+                available_width,
+                available_height,
+            ) {
+                log::trace!("Measured: {:?} ({}, {})", view.name, size.width, size.height);
+                (size.width, size.height)
+            } else {
+                log::trace!("Unable to measure size of view {}", view.name);
+                (width, height)
+            }
+        };
+        measure_func
+    }
+
+    /// Given a View's `unique_id`, fetch the pre-computed layout
+    pub fn get_layout(&self, unique_id: u32) -> Option<Layout> {
+        if let Some(layout_id) = self.view_to_layout.get(&unique_id) {
+            self.layout_manager.get_node_layout(*layout_id)
+        } else {
+            log::warn!("Layout for node with ID {} not found", unique_id);
+            None
+        }
+    }
+
+    /// Set the bound size of a node and re-compute affected layouts.
+    pub fn set_node_size(&mut self, unique_id: u32, size: Size) {
+        if let Some(layout_id) = self.view_to_layout.get(&unique_id) {
+            self.layout_manager.set_node_size(
+                *layout_id,
+                ROOT_LAYOUT_ID,
+                size.width as u32,
+                size.height as u32,
+            );
+        }
+    }
+
+    /// Apply the computed layout to the SquooshView tree.
+    pub fn apply_to_view(&self, view: &mut SquooshView) {
+        if let Some(layout) = self.get_layout(view.unique_id()) {
+            let bounds = Rect::new(layout.left, layout.top, layout.width, layout.height);
+            view.set_layout_bounds(bounds);
+        }
+        for child in view.children_mut() {
+            self.apply_to_view(child);
+        }
+    }
+}

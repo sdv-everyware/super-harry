@@ -1,0 +1,40 @@
+[package]
+name = "adas-viz-web"
+version = "0.1.0"
+authors = ["Ralph Thomas <ralph@vehicle.software>"]
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+viz-variant-base.workspace = true
+adas-renderer.workspace = true
+har-adas-viz = { path = "../../reference/har-adas-viz", default-features = false }
+glam.workspace = true
+
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "WebGl2RenderingContext",
+    "Response",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "console",
+] }
+console_error_panic_hook.workspace = true
+wasm-bindgen-futures.workspace = true
+oem-signals-reference.workspace = true
+viz-framework.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

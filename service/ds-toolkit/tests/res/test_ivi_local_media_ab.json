@@ -1,0 +1,17 @@
+{
+  "common": {
+    "host_package": "out/host/linux-x86"
+  },
+  "instances": [
+    {
+      "disk": {
+        "default_build": "@ab/P654321/sdv_media_har_cf-trunk_staging-userdebug"
+      }
+    },
+    {
+      "disk": {
+        "default_build": "out/target/product/sdv_ivi_cf"
+      }
+    }
+  ]
+}

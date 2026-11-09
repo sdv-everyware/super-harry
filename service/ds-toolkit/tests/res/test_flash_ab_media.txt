@@ -1,0 +1,7 @@
+Fetching build id: 67890 for SDV_MEDIA to flash on 1.2.3.4
+Fetching AB build 67890 artifacts for target sdv_media_har_qc8255-trunk_staging-userdebug...
+Executing: /google/data/ro/projects/android/fetch_artifact --bid 67890 --target sdv_media_har_qc8255-trunk_staging-userdebug *-img-*.zip
+Executing: /google/data/ro/projects/android/fetch_artifact --bid 67890 --target sdv_media_har_qc8255-trunk_staging-userdebug sdv-qnx-vm-flasher/sdv_qnx_vm_flasher_bundle.zip
+  Extracting kernel from: /tmp/ds_toolkit_mock/some-img.zip
+  Unzipping flasher bundle: /tmp/ds_toolkit_mock/sdv_qnx_vm_flasher_bundle.zip
+Executing: /tmp/ds_toolkit_mock/qnx-tooling/flash/sdv-qnx-vm-flasher -c sdv_8255/sdv-media-har-dual.json -u /tmp/aaos-build --purge-var-log --no-backup --ramdisk --ip 1.2.3.4 --zip some-img.zip --kernel kernel (in /tmp/ds_toolkit_mock)

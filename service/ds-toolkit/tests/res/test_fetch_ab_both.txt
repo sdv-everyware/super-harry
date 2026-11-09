@@ -1,0 +1,8 @@
+Fetching AB build 12345 artifacts for target cluster_sdv_ivi_qc8255_ds-trunk_staging-userdebug...
+Executing: /google/data/ro/projects/android/fetch_artifact --bid 12345 --target cluster_sdv_ivi_qc8255_ds-trunk_staging-userdebug *-img-*.zip
+Executing: /google/data/ro/projects/android/fetch_artifact --bid 12345 --target cluster_sdv_ivi_qc8255_ds-trunk_staging-userdebug sdv-qnx-vm-flasher/sdv_qnx_vm_flasher_bundle.zip
+  Extracting kernel from: /tmp/fetch/some-img.zip
+Fetching AB build 67890 artifacts for target sdv_media_har_qc8255-trunk_staging-userdebug...
+Executing: /google/data/ro/projects/android/fetch_artifact --bid 67890 --target sdv_media_har_qc8255-trunk_staging-userdebug *-img-*.zip
+Executing: /google/data/ro/projects/android/fetch_artifact --bid 67890 --target sdv_media_har_qc8255-trunk_staging-userdebug sdv-qnx-vm-flasher/sdv_qnx_vm_flasher_bundle.zip
+  Extracting kernel from: /tmp/fetch/some-img.zip

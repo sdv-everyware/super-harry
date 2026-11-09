@@ -1,0 +1,271 @@
+/*
+ * Copyright (C) 2025 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::time::Duration;
+
+use customizations::render_customizations::RenderCustomization;
+use customizations::Customizer;
+use customizations::CustomizerOutput;
+
+use crate::ui::model::{GearVariant, TextContentInt};
+
+use crate::state::app_state::{DistanceUnit, TemperatureUnit};
+#[cfg(feature = "ego-car")]
+use customizations::ExternalImageContent;
+use harry_animation::animated_value::AnimatedF32;
+use harry_animation::api::{Animator, UpdateRequest};
+use log::trace;
+#[cfg(feature = "ego-car")]
+use std::marker::PhantomData;
+// From<CustomType> for CustomizerOutput is generally recommended to use for custom types on the model.
+// Customizer implementations can be used if the customizer needs to have an internal state
+// that can be modified while the Customizer::format(&mut self, ..) function is running or from the
+// reducer to update settings for a converter (mph/kph), but the same can be implemented with a
+// custom type that includes the units and can be updated from the reducer.
+
+/// A customizer for speed.
+#[derive(Clone, Debug)]
+pub struct SpeedCustomizer {
+    unit: DistanceUnit,
+}
+
+impl SpeedCustomizer {
+    /// Sets the unit for the speed.
+    pub fn set_unit(&mut self, unit: DistanceUnit) {
+        self.unit = unit;
+    }
+}
+
+impl Default for SpeedCustomizer {
+    fn default() -> Self {
+        SpeedCustomizer { unit: DistanceUnit::Imperial }
+    }
+}
+
+impl Customizer<f32> for SpeedCustomizer {
+    // This example assumes we have everything in mph.
+    fn format(&mut self, value: f32) -> CustomizerOutput {
+        let speed_converted = match self.unit {
+            DistanceUnit::Metric => value * 1.609344,
+            DistanceUnit::Imperial => value,
+            DistanceUnit::SomethingElse => value / 2f32,
+        };
+        // We don't need any update, unless we want speed display smoothing.
+        // So we return the
+        CustomizerOutput::new_finished(RenderCustomization::TextContent(format!(
+            "{:.0}",
+            speed_converted
+        )))
+    }
+}
+
+/// A customizer for the speed meter.
+#[derive(Clone, Debug)]
+pub struct SpeedMeterCustomizer {
+    unit: DistanceUnit,
+}
+
+impl SpeedMeterCustomizer {
+    /// Sets the unit for the speed meter.
+    pub fn set_unit(&mut self, unit: DistanceUnit) {
+        self.unit = unit;
+    }
+}
+
+impl Default for SpeedMeterCustomizer {
+    fn default() -> Self {
+        SpeedMeterCustomizer { unit: DistanceUnit::Imperial }
+    }
+}
+
+impl Customizer<f32> for SpeedMeterCustomizer {
+    fn format(&mut self, value: f32) -> CustomizerOutput {
+        // Based on Current Gauge UI with maxima of 160 mph.
+        // Assume the meter displays up to 160 mph (257 kph), convert the
+        // value to a percent for the meter to display.
+        let meter_value = match self.unit {
+            DistanceUnit::Metric => value / 257.0 * 100.0,
+            DistanceUnit::Imperial => value / 160.0 * 100.0,
+            DistanceUnit::SomethingElse => value / 70.0 * 100.0,
+        };
+        CustomizerOutput::new_finished(RenderCustomization::MeterValue(
+            meter_value.clamp(0.0, 100.0),
+        ))
+    }
+}
+
+/// A customizer for distance.
+#[derive(Clone, Debug)]
+pub struct DistanceCustomizer {
+    unit: DistanceUnit,
+}
+
+impl DistanceCustomizer {
+    /// Sets the unit for the distance.
+    #[allow(dead_code)]
+    pub fn set_unit(&mut self, unit: DistanceUnit) {
+        self.unit = unit;
+    }
+}
+
+impl Default for DistanceCustomizer {
+    fn default() -> Self {
+        DistanceCustomizer { unit: DistanceUnit::Imperial }
+    }
+}
+
+impl Customizer<f32> for DistanceCustomizer {
+    // This example assumes we have everything in mph.
+    fn format(&mut self, value: f32) -> CustomizerOutput {
+        let distance_converted = match self.unit {
+            DistanceUnit::Metric => value * 1.609344,
+            DistanceUnit::Imperial => value,
+            DistanceUnit::SomethingElse => value / 2.0,
+        };
+
+        CustomizerOutput::new_finished(RenderCustomization::TextContent(format!(
+            "{:.0}",
+            distance_converted
+        )))
+    }
+}
+
+/// A customizer for temperature.
+#[derive(Clone, Debug)]
+pub struct TemperatureCustomizer {
+    unit: TemperatureUnit,
+}
+
+impl TemperatureCustomizer {
+    /// Sets the unit for the temperature.
+    #[allow(dead_code)]
+    pub fn set_unit(&mut self, unit: TemperatureUnit) {
+        self.unit = unit;
+    }
+}
+
+impl Default for TemperatureCustomizer {
+    fn default() -> Self {
+        TemperatureCustomizer { unit: TemperatureUnit::F }
+    }
+}
+
+impl Customizer<f32> for TemperatureCustomizer {
+    // This example assumes we have everything in Fahrenheit.
+    fn format(&mut self, value: f32) -> CustomizerOutput {
+        let temp_converted = match self.unit {
+            TemperatureUnit::F => value,
+            TemperatureUnit::C => (value - 32.0) * 5.0 / 9.0,
+        };
+
+        let temp_unit = match self.unit {
+            TemperatureUnit::F => "F",
+            TemperatureUnit::C => "C",
+        };
+
+        let temp_with_unit = format!("{}°{}", temp_converted.abs(), temp_unit);
+        CustomizerOutput::new_finished(RenderCustomization::TextContent(temp_with_unit))
+    }
+}
+
+impl From<GearVariant> for String {
+    fn from(value: GearVariant) -> Self {
+        match &value {
+            GearVariant::P => "P",
+            GearVariant::R => "R",
+            GearVariant::N => "N",
+            GearVariant::D => "D",
+        }
+        .to_string()
+    }
+}
+
+// Example for new type idiom style conversion
+impl From<TextContentInt> for CustomizerOutput {
+    fn from(value: TextContentInt) -> Self {
+        CustomizerOutput::new_finished(RenderCustomization::TextContent(format!("{}", value.0)))
+    }
+}
+
+#[cfg(feature = "ego-car")]
+#[derive(Clone, Debug)]
+pub struct EgoCarCustomizer {}
+
+#[cfg(feature = "ego-car")]
+impl Default for EgoCarCustomizer {
+    fn default() -> Self {
+        EgoCarCustomizer {}
+    }
+}
+
+#[cfg(feature = "ego-car")]
+impl Customizer<bool> for EgoCarCustomizer {
+    fn format(&mut self, _value: bool) -> CustomizerOutput {
+        CustomizerOutput::new_update_in(
+            RenderCustomization::ExternalImage(ExternalImageContent::new("#cluster/ego-car")),
+            Duration::from_millis(33),
+        )
+    }
+}
+
+/// Customizer to convert an AnimatedValue to opacity/visibility customizations.
+///
+/// This implementation changes both visibility and opacity depending on the
+/// animated value.
+/// When the animation is not running, a 0.0 value will make the element invisible.
+/// In any other case, an opacity customization will be applied.
+#[derive(Debug, Default, Copy, Clone)]
+pub struct AnimatedValueToOpacity {}
+
+impl Customizer<AnimatedF32> for AnimatedValueToOpacity {
+    fn format(&mut self, animator: AnimatedF32) -> CustomizerOutput {
+        let current_state = animator.get_value();
+        let is_animating = animator.is_animating();
+        if is_animating {
+            let customization = RenderCustomization::Opacity(current_state);
+            match animator.get_update_request() {
+                UpdateRequest::None => {
+                    trace!(
+                        "Animation running. current state: {}. Not requesting an update.",
+                        current_state
+                    );
+                    CustomizerOutput::new_finished(customization)
+                }
+                UpdateRequest::UpdateNextFrame => {
+                    trace!(
+                        "Animation running. current state: {}. Will update next frame",
+                        current_state
+                    );
+                    // Requesting an update immediately causes too many updates. Wait a frame.
+                    CustomizerOutput::new_update_in(customization, Duration::from_millis(16))
+                }
+                UpdateRequest::UpdateAfter(duration) => {
+                    trace!(
+                        "Animation running. current state: {}. Will update after: {:?}",
+                        current_state,
+                        &duration
+                    );
+                    CustomizerOutput::new_update_in(customization, duration)
+                }
+            }
+        } else if current_state == 0.0 {
+            trace!("Finished animating with visibility off");
+            CustomizerOutput::new_finished(RenderCustomization::Visibility(false))
+        } else {
+            CustomizerOutput::new_finished(RenderCustomization::Opacity(current_state))
+        }
+    }
+}

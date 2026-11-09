@@ -1,0 +1,25 @@
+# Copyright 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# TODO(370995822): Implement fine-grained policies for service bundles.
+# Allow services to create and bind to sockets. Used in HAR.
+allow untrusted_service_bundle node:tcp_socket node_bind;
+allow untrusted_service_bundle port:tcp_socket name_bind;
+allow untrusted_service_bundle proc_net:file { getattr open read };
+allow untrusted_service_bundle self:tcp_socket { accept bind getattr getopt listen read setopt write };
+allow untrusted_service_bundle port:tcp_socket name_connect;
+allow untrusted_service_bundle self:tcp_socket { connect create };
+
+# Allow service bundles to read harplatform properties.
+get_prop(untrusted_service_bundle, product_harplatform_props)

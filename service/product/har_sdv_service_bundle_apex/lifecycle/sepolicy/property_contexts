@@ -1,0 +1,5 @@
+# Property trigger to tell the safetymonitor process is ready to accept connections.
+persist.product.harplatform.safetymonitor u:object_r:product_harplatform_props:s0 exact string
+
+# Property to control which messages to use for vehicle data
+com.sdv.google.display_safety.use_ext_variants u:object_r:product_harplatform_props:s0 exact string

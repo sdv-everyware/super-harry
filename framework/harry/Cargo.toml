@@ -1,0 +1,61 @@
+# Copyright 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "harry"
+version = "0.1.0"
+edition = "2021"
+#build = "build.rs"
+
+[lib]
+name = "harry"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Experimental: Decodes images in the serialized document on multiple threads.
+parallel-image-decode = ["dep:scoped_threadpool", "dep:num_cpus", "dep:serde_bytes"]
+force-include-dl-names = []
+
+[dependencies]
+protobuf = { workspace = true }
+chrono = { workspace = true }
+customizations = { workspace = true }
+dc_bundle = { workspace = true }
+display_list = { workspace = true }
+har-layout = { workspace = true}
+har-platform-api = { workspace = true }
+har-types = { workspace = true}
+harry-animation = { workspace = true }
+impeller-renderer = { workspace = true }
+log = { workspace = true }
+har_monitoring = { workspace = true }
+squoosh = { workspace = true }
+task_scheduler = { workspace = true }
+timer = { workspace = true }
+
+# Tracing dependencies
+tracing = { workspace = true }
+
+# Optional dependencies
+serde_bytes = { workspace = true, optional = true }
+scoped_threadpool = { workspace = true, optional = true }
+num_cpus = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = {workspace = true}
+assert_matches = { workspace = true }
+har-ui-model-derive = { workspace = true }
+har-platform-android = { workspace = true }
+har-platform-linux = { workspace = true }

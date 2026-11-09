@@ -1,0 +1,49 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+package har.vehicledata;
+
+service VehicleDataService {
+  // Starts receiving vehicle data from the caller. Must get and return a stream.
+  // TODO: try removing the stream response, for now it is enough to only have one.
+  rpc ReceiveVehicleData(stream VehicleData) returns (stream VehicleDataStreamResponse) {}
+}
+
+message VehicleData {
+  string name = 1;
+  oneof data {
+    VehicleDataBool dataBool = 2;
+    VehicleDataI32 dataI32 = 3;
+    VehicleDataU32 dataU32 = 4;
+    VehicleDataF32 dataF32 = 5;
+    VehicleDataF64 dataF64 = 6;
+    VehicleDataU8 dataU8 = 7;
+    VehicleDataString dataString = 8;
+    VehicleDataBinary dataBinary = 9;
+  }
+}
+
+message VehicleDataBool { bool dataBool = 1; }
+message VehicleDataI32 { int32 dataI32 = 1; }
+message VehicleDataU32 { uint32 dataU32 = 1; }
+message VehicleDataF32 { float dataF32 = 1; }
+message VehicleDataF64 { double dataF64 = 1; }
+message VehicleDataU8 { uint32 dataU8 = 1; }
+message VehicleDataString { string dataString = 1; }
+message VehicleDataBinary { bytes dataBinary = 1; }
+
+message VehicleDataStreamResponse {
+  string message = 1;
+}

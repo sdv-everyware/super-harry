@@ -1,0 +1,62 @@
+<!--
+  Copyright (C) 2025 The Android Open Source Project
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+
+  <remote
+    name="github"
+    fetch="https://github.com" />
+
+  <remote
+    name="android"
+    fetch="https://android.googlesource.com" />
+
+  <remote
+    name="aae-design-compose-partners"
+    fetch="https://aae-design-compose-partners.googlesource.com" />
+
+  <project
+    name="display-safety"
+    path="packages/services/display_safety/service/pdk/display-safety"
+    remote="aae-design-compose-partners"
+    revision="a9970de9a5dcd8f53cc565e27531770180498daa" />
+
+  <project
+    name="platform/external/tinyalsa_new"
+    path="packages/services/display_safety/service/pdk/display-safety/crates/reference/audio/tinyalsa-rs/tinyalsa"
+    remote="android"
+    revision="6e3decb8ff7ad1ec42ef797af9a362b538f35186" />
+
+  <project
+    name="mity/acutest.git"
+    path="packages/services/display_safety/service/pdk/display-safety/submodules/third-party/acutest"
+    remote="github"
+    revision="cce300734bfe5c3879b0449ac283a872633e615c" />
+
+  <project
+    name="meekrosoft/fff.git"
+    path="packages/services/display_safety/service/pdk/display-safety/submodules/third-party/fff"
+    remote="github"
+    revision="5111c61e1ef7848e3afd3550044a8cf4405f4199" />
+
+  <project
+    name="grpc/grpc.git"
+    path="packages/services/display_safety/service/pdk/display-safety/submodules/third-party/grpc"
+    remote="github"
+    revision="d02c17e2465ced3d95b600255db2c31706ce20be" />
+
+</manifest>

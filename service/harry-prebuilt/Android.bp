@@ -1,0 +1,373 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+soong_config_module_type {
+    name: "harry_config_etc_defaults",
+    module_type: "prebuilt_etc",
+    config_namespace: "HARRY",
+    value_variables: ["HARRY_CONFIG_FILES"],
+    properties: ["srcs"],
+}
+
+soong_config_module_type {
+    name: "harry_config_filegroup_defaults",
+    module_type: "filegroup",
+    config_namespace: "HARRY",
+    value_variables: ["HARRY_CONFIG_FILES"],
+    properties: ["srcs"],
+}
+
+soong_config_module_type {
+    name: "harry_config_apex_defaults",
+    module_type: "apex",
+    config_namespace: "HARRY",
+    bool_variables: [
+        "USE_PREBUILT_HARRY_APP",
+        "USE_PREBUILT_FFMPEG",
+    ],
+    properties: ["binaries"],
+}
+
+soong_config_module_type {
+    name: "harry_prebuilt_config_apex_defaults",
+    module_type: "apex",
+    config_namespace: "HARRY_PREBUILT",
+    bool_variables: [
+        "USE_PREBUILT_HARRY_APP",
+        "USE_PREBUILT_FFMPEG",
+    ],
+    properties: ["binaries"],
+}
+
+// Generates a non-functional placeholder prebuilt to not break builds for unsupported targets.
+genrule {
+    name: "harry_binary_placeholder",
+    cmd: "touch $(out) && chmod a+x $(out)",
+    out: ["harry_binary_placeholder.unused"],
+}
+
+// The prebuilt binary package using DRM for rendering.
+cc_prebuilt_binary {
+    // TODO: Rename this to harry-sdv or similar to allow a different
+    // variant with different dependencies for non-SDV systems.
+    name: "harry_app_prebuilt",
+    installable: false,
+    prefer: true,
+    stem: "harry",
+    arch: {
+        arm: {
+            srcs: [":harry_binary_placeholder"],
+            check_elf_files: false,
+        },
+        arm64: {
+            srcs: ["arm64/harry"],
+            check_elf_files: false,
+        },
+        x86: {
+            srcs: [":harry_binary_placeholder"],
+            check_elf_files: false,
+        },
+        x86_64: {
+            srcs: ["x86_64/harry"],
+            check_elf_files: false,
+        },
+        riscv64: {
+            enabled: false,
+        },
+    },
+    shared_libs: [
+        "libGLESv2",
+        "libgbm",
+        "liblog",
+        "libEGL",
+        "libimpeller",
+    ],
+    vendor: true,
+}
+
+// The prebuilt binary package using libhar_graphics for rendering.
+cc_prebuilt_binary {
+    // TODO: Rename this to harry-sdv or similar to allow a different
+    // variant with different dependencies for non-SDV systems.
+    name: "harry_har_graphics",
+
+    arch: {
+        arm: {
+            enabled: false,
+        },
+        arm64: {
+            srcs: ["arm64/harry_har_graphics"],
+            check_elf_files: false,
+        },
+        x86: {
+            enabled: false,
+        },
+        x86_64: {
+            srcs: ["x86_64/harry_har_graphics"],
+            check_elf_files: false,
+        },
+        riscv64: {
+            enabled: false,
+        },
+    },
+    shared_libs: [
+        "libhar_graphics",
+    ],
+}
+
+// The ffmpeg prebuilt binary.
+cc_prebuilt_binary {
+    name: "ffmpeg_prebuilt",
+    installable: false,
+    prefer: true,
+    stem: "ffmpeg",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    arch: {
+        arm: {
+            srcs: [":harry_binary_placeholder"],
+        },
+        arm64: {
+            srcs: ["arm64/bin/ffmpeg"],
+        },
+        x86: {
+            srcs: [":harry_binary_placeholder"],
+        },
+        x86_64: {
+            srcs: ["x86_64/bin/ffmpeg"],
+        },
+    },
+    vendor: true,
+}
+
+// Defaults for resource file modules
+prebuilt_defaults {
+    name: "harry_asset_defaults",
+    relative_install_path: "harry/assets",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "harry_asset_audio",
+    srcs: [
+        "data/assets/common/chimes/welcome_to_harry.mono.48000.wav",
+        "data/assets/common/chimes/alert.mono.48000.wav",
+        "data/assets/common/chimes/alert-seatbelt.wav",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/chimes",
+}
+
+prebuilt_etc {
+    name: "harry_asset_camera",
+    srcs: [
+        "data/assets/common/camera/camera_emulation.mp4",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/camera",
+}
+
+prebuilt_etc {
+    name: "harry_asset_common_configs",
+    srcs: [
+        "data/assets/common/config/harry-camera-config-emulated.json",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/config",
+}
+
+srcs_default_harry_asset_sdv_configs = [
+    "data/assets/sdv/config/harry-camera-config-android.json",
+    "data/assets/sdv/config/harry-audio-device-config.json",
+    "data/assets/sdv/config/harry-chimes-config.json",
+    "data/assets/sdv/config/cluster_display/harry-config.json",
+]
+
+prebuilt_etc {
+    name: "harry_asset_sdv_configs",
+    srcs: select(soong_config_variable("HARRY", "HARRY_CONFIG_FILES"), {
+        any @ srcs: srcs,
+        default: srcs_default_harry_asset_sdv_configs,
+    }),
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/sdv/config",
+    dist: {
+        targets: ["dist_files"],
+        dir: "har_info",
+    },
+}
+
+filegroup {
+    name: "harry_sdv_config_files",
+    srcs: select(soong_config_variable("HARRY", "HARRY_CONFIG_FILES"), {
+        any @ srcs: srcs,
+        default: srcs_default_harry_asset_sdv_configs,
+    }),
+    visibility: [
+        "//packages/apps/Car/DriverUI",
+        "//packages/services/display_safety/service/product/harry_apex",
+    ],
+}
+
+filegroup {
+    name: "harry_asset_documents_files",
+    srcs: [
+        // Legacy design
+        "data/assets/common/figma/SB6ME0eT2ku8rFT7Y3eBX8",
+        // Splash
+        "data/assets/common/figma/gPaCyNTQX2UmZnRA1gahDk",
+        // Next gen design
+        "data/assets/common/figma/CuF1b1eAIukB6YszX6B5OZ",
+        "data/assets/common/figma/JNyza4TK8ng7y1OZo1ao39",
+        "data/assets/common/figma/GLJJrR1JI4HVEjL1qB40zq",
+    ],
+    visibility: [
+        "//packages/apps/Car/DriverUI",
+        "//packages/services/display_safety/service/product/harry_apex",
+    ],
+}
+
+prebuilt_etc {
+    name: "harry_asset_documents",
+    srcs: [":harry_asset_documents_files"],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/figma",
+    visibility: [
+        "//packages/apps/Car/DriverUI",
+        "//packages/services/display_safety/service/product/harry_apex",
+    ],
+}
+
+// Fonts
+prebuilt_etc {
+    name: "harry_asset_fonts",
+    srcs: [
+        "data/assets/common/localization/fonts/inter_black.otf",
+        "data/assets/common/localization/fonts/inter_bold.otf",
+        "data/assets/common/localization/fonts/inter_regular.otf",
+        "data/assets/common/localization/fonts/NotoSans-Black.ttf",
+        "data/assets/common/localization/fonts/NotoSans-Bold.ttf",
+        "data/assets/common/localization/fonts/NotoSans-ExtraBold.ttf",
+        "data/assets/common/localization/fonts/NotoSans-ExtraLight.ttf",
+        "data/assets/common/localization/fonts/NotoSans-Light.ttf",
+        "data/assets/common/localization/fonts/NotoSans-Medium.ttf",
+        "data/assets/common/localization/fonts/NotoSans-Regular.ttf",
+        "data/assets/common/localization/fonts/NotoSans-SemiBold.ttf",
+        "data/assets/common/localization/fonts/NotoSans-Thin.ttf",
+        "data/assets/common/localization/fonts/PTSansNarrow-Bold.ttf",
+        "data/assets/common/localization/fonts/PTSansNarrow-Regular.ttf",
+        "data/assets/common/localization/fonts/Roboto-Black.ttf",
+        "data/assets/common/localization/fonts/Roboto-Bold.ttf",
+        "data/assets/common/localization/fonts/Roboto-Light.ttf",
+        "data/assets/common/localization/fonts/Roboto-Medium.ttf",
+        "data/assets/common/localization/fonts/Roboto-Regular.ttf",
+        "data/assets/common/localization/fonts/Roboto-Thin.ttf",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/localization/fonts/",
+}
+
+prebuilt_etc {
+    name: "harry_asset_locales",
+    srcs: [
+        "data/assets/common/localization/locales/default.protobuf",
+        "data/assets/common/localization/locales/fr.protobuf",
+        "data/assets/common/localization/locales/fr-CA.protobuf",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/localization/locales/",
+}
+
+prebuilt_etc {
+    name: "harry_asset_artifacts_config",
+    srcs: [
+        "data/assets/common/artifacts/display-1/data.json",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/artifacts/display-1/",
+}
+
+prebuilt_etc {
+    name: "harry_asset_artifacts_images",
+    srcs: [
+        "data/assets/common/artifacts/display-1/telltale/abs.png",
+        "data/assets/common/artifacts/display-1/telltale/airbag.png",
+        "data/assets/common/artifacts/display-1/telltale/brake.png",
+        "data/assets/common/artifacts/display-1/telltale/fog-lights.png",
+        "data/assets/common/artifacts/display-1/telltale/hi-beam.png",
+        "data/assets/common/artifacts/display-1/telltale/low-beam.png",
+        "data/assets/common/artifacts/display-1/telltale/low-tire-pressure.png",
+        "data/assets/common/artifacts/display-1/telltale/no-seatbelt.png",
+        "data/assets/common/artifacts/display-1/telltale/park-lights.png",
+        "data/assets/common/artifacts/display-1/telltale/traction.png",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/artifacts/display-1/telltale/",
+}
+
+genrule {
+    name: "har_dcf_info_json_gen",
+    srcs: [
+        ":harry_sdv_config_files",
+        ":harry_asset_documents_files",
+    ],
+    tools: [
+        "dc_dcf_info",
+        "//packages/services/display_safety/utils/dcf_info_gen:dcf_info_gen",
+    ],
+    // Pass output file as the first argument
+    cmd: "$(location //packages/services/display_safety/utils/dcf_info_gen:dcf_info_gen) $(location dc_dcf_info) $(out) $(in)",
+    out: ["har_dcf_info.json"],
+}
+
+prebuilt_etc {
+    name: "harry_asset_documents_dcf_info",
+    srcs: [
+        ":har_dcf_info_json_gen",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/figma",
+    dist: {
+        targets: ["dist_files"],
+        dir: "har_info",
+    },
+    visibility: [
+        "//packages/services/display_safety/service/product/harry_apex",
+    ],
+}
+
+prebuilt_etc {
+    name: "harry_asset_artifacts_models",
+    srcs: [
+        "data/assets/common/artifacts/display-1/telltale/abs.tflite",
+        "data/assets/common/artifacts/display-1/telltale/airbag.tflite",
+        "data/assets/common/artifacts/display-1/telltale/brake.tflite",
+        "data/assets/common/artifacts/display-1/telltale/fog-lights.tflite",
+        "data/assets/common/artifacts/display-1/telltale/hi-beam.tflite",
+        "data/assets/common/artifacts/display-1/telltale/low-beam.tflite",
+        "data/assets/common/artifacts/display-1/telltale/low-tire-pressure.tflite",
+        "data/assets/common/artifacts/display-1/telltale/no-seatbelt.tflite",
+        "data/assets/common/artifacts/display-1/telltale/park-lights.tflite",
+        "data/assets/common/artifacts/display-1/telltale/traction.tflite",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/artifacts/display-1/telltale/",
+}

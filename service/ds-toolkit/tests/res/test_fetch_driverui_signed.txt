@@ -1,0 +1,3 @@
+Fetching driver-ui-platform-release.apk for build 54321 from target car_apps_gradle-all...
+Executing: /google/data/ro/projects/android/fetch_artifact --bid 54321 --target car_apps_gradle-all driver-ui-platform-release.apk
+Renaming /tmp/fetch/driver-ui-platform-release.apk to /tmp/fetch/DriverUI.apk

@@ -1,0 +1,100 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_defaults {
+    name: "libimpeller_renderer_defaults",
+    crate_name: "impeller_renderer",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: [
+        "libdc_bundle",
+        "libdisplay_list",
+        "libexternal_image",
+        "libgl",
+        "libhar_platform_api",
+        "libhar_types",
+        "libimage",
+        "libimpeller_har",
+        "libktx_utils",
+        "liblog_rust",
+        "libserde",
+        "libserde_bytes",
+        "libserde_json",
+        "libsquoosh",
+        "libtracing",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    features: ["flip-canvas"],
+    product_available: true,
+    vendor_available: true,
+    min_sdk_version: "29",
+    host_supported: true,
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}
+
+rust_library {
+    name: "libimpeller_renderer",
+    defaults: ["libimpeller_renderer_defaults"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}
+
+rust_test {
+    name: "impeller_renderer_tests",
+    defaults: ["libimpeller_renderer_defaults"],
+    rustlibs: [
+    ],
+    shared_libs: ["libimpeller"],
+    data: [":libimpeller"],
+    ld_flags: ["-Wl,-rpath,$$ORIGIN"],
+    test_suites: [
+        "general-tests",
+        "display-safety-unit-tests",
+    ],
+    auto_gen_config: true,
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}

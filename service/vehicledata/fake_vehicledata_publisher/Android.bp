@@ -1,0 +1,55 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+// Service bundle library for Vehicle Data Publisher.
+rust_ffi_shared {
+    name: "libhar_sdv_fake_vehicle_data_publisher_service_bundle",
+    srcs: ["src/lib.rs"],
+    crate_name: "har_sdv_fake_vehicle_data_publisher_service_bundle",
+    rustlibs: [
+        "libsdv_log_rust",
+        "liblog_rust",
+        "libharry_control_api",
+        "libharry_grpcio_client",
+        "libprotobuf",
+        "libgrpcio",
+        "librand",
+        "librustutils",
+        "libtokio",
+        "libtokio_util",
+        "libfutures",
+        // Contains all SDV libraries accessed from user code.
+        "libsdv_rs",
+    ],
+    // Allows the library to be available inside APEX.
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    visibility: [
+        "//visibility:public",
+    ],
+    // Service bundle package is packed into /product apexes.
+    product_specific: true,
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+}

@@ -1,0 +1,14 @@
+{
+  "instances": [
+    {
+      "disk": {
+        "default_build": "@ab/87654321/sdv_media_har_cf-trunk_staging-userdebug"
+      }
+    },
+    {
+      "disk": {
+        "default_build": "@ab/12345678/cluster_cf_x86_64_auto_ds-trunk_staging-userdebug"
+      }
+    }
+  ]
+}

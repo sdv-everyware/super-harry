@@ -1,0 +1,274 @@
+# proto-file: //system/software_defined_vehicle/middleware/service_authz/proto/sdv/authz/policy/authz_policy.proto
+# proto-message: AuthzPolicy
+# Copyright 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+publisher {
+  message: "com.sdv.google.display_safety.TirePressure"
+  topic: "com-sdv-google-display-safety-tire-pressure-front-left"
+  topic: "com-sdv-google-display-safety-tire-pressure-front-right"
+  topic: "com-sdv-google-display-safety-tire-pressure-rear-left"
+  topic: "com-sdv-google-display-safety-tire-pressure-rear-right"
+  topic: "com-sdv-google-display-safety-tire-pressure-fifth-wheel"
+}
+
+publisher {
+  message: "com.sdv.google.display_safety.VehicleSpeed"
+  topic: "com-sdv-google-display-safety-vehicle-speed-vehicle-speed"
+  topic: "com-sdv-google-display-safety-vehicle-speed-max-speed"
+  topic: "com-sdv-google-display-safety-vehicle-speed-speedlimit"
+  topic: "com-sdv-google-display-safety-vehicle-speed-vehicle-speed-ext"
+}
+
+publisher {
+  message: "com.sdv.google.display_safety.TellTaleStatus"
+  topic: "com-sdv-google-display-safety-tell-tale-status-oil-pressure"
+  topic: "com-sdv-google-display-safety-tell-tale-status-engine-temp"
+  topic: "com-sdv-google-display-safety-tell-tale-status-check-engine"
+  topic: "com-sdv-google-display-safety-tell-tale-status-charging-failure"
+  topic: "com-sdv-google-display-safety-tell-tale-status-seatbelt-driver"
+  topic: "com-sdv-google-display-safety-tell-tale-status-seatbelt-passenger"
+  topic: "com-sdv-google-display-safety-tell-tale-status-low-tire-pressure"
+  topic: "com-sdv-google-display-safety-tell-tale-status-airbag"
+  topic: "com-sdv-google-display-safety-tell-tale-status-abs"
+  topic: "com-sdv-google-display-safety-tell-tale-status-brake"
+  topic: "com-sdv-google-display-safety-tell-tale-status-traction"
+  topic: "com-sdv-google-display-safety-tell-tale-status-fog-lights"
+  topic: "com-sdv-google-display-safety-tell-tale-status-park-lights"
+  topic: "com-sdv-google-display-safety-tell-tale-status-hibeam"
+  topic: "com-sdv-google-display-safety-tell-tale-status-lowbeam"
+  topic: "com-sdv-google-display-safety-tell-tale-status-turn-signal-left"
+  topic: "com-sdv-google-display-safety-tell-tale-status-turn-signal-right"
+  topic: "com-sdv-google-display-safety-tell-tale-status-adas"
+  topic: "com-sdv-google-display-safety-tell-tale-status-max-speed-displayed"
+  topic: "com-sdv-google-display-safety-tell-tale-status-speed-limit-displayed"
+  topic: "com-sdv-google-display-safety-tell-tale-status-emergency-light"
+}
+
+publisher {
+  message: "com.sdv.google.display_safety.CurrentGear"
+  topic: "com-sdv-google-display-safety-current-gear-current-gear-ext"
+  topic: "com-sdv-google-display-safety-current-gear-current-gear"
+}
+
+publisher {
+  message: "com.sdv.google.display_safety.EngineRpm"
+  topic: "com-sdv-google-display-safety-engine-rpm-engine-rpm"
+}
+
+client {
+  service: "com.sdv.google.display_safety.DriverUIService"
+  channel: "com-sdv-google-display-safety-driver-ui-service"
+}
+
+
+# ACL policies for HarSdvVehicleDataPublisher.
+
+# ACLs for publishers.
+acls {
+    name: "VehicleDataPublisher"
+    include: "com.sdv.google.display_safety.*"
+}
+
+acls {
+  name: "SomeIpBrokerPublisher"
+  include: "com.android.sdv.someip.*"
+}
+
+unit_types {
+  name: "VehicleSpeed"
+  acl_names: "VehicleDataPublisher"
+  acl_names: "SomeIpBrokerPublisher"
+}
+
+unit_types {
+  name: "TirePressure"
+  acl_names: "VehicleDataPublisher"
+}
+
+unit_types {
+  name: "TellTaleStatus"
+  acl_names: "VehicleDataPublisher"
+}
+
+unit_types {
+  name: "EngineRpm"
+  acl_names: "VehicleDataPublisher"
+}
+
+# ACLs for clients.
+acls {
+    name: "VehicleDataClients"
+    include: "*"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-current-gear-current-gear"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-current-gear-current-gear-ext"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-oil-pressure"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-engine-temp"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-check-engine"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-charging-failure"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-seatbelt-driver"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-seatbelt-passenger"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-low-tire-pressure"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-airbag"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-abs"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-brake"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-traction"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-fog-lights"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-park-lights"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-hibeam"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-lowbeam"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-turn-signal-left"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-turn-signal-right"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-adas"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-max-speed-displayed"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-speed-limit-displayed"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tell-tale-status-emergency-light"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tire-pressure-front-left"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tire-pressure-front-right"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tire-pressure-rear-left"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tire-pressure-rear-right"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-tire-pressure-fifth-wheel"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-vehicle-speed-vehicle-speed"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-vehicle-speed-max-speed"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-vehicle-speed-speedlimit"
+  acl_names: "VehicleDataClients"
+}
+
+service_units {
+  name: "com-sdv-google-display-safety-engine-rpm-engine-rpm"
+  acl_names: "VehicleDataClients"
+}

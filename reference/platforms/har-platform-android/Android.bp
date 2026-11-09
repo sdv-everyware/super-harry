@@ -1,0 +1,95 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_defaults {
+    name: "har_platform_android_defaults",
+    crate_name: "har_platform_android",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    srcs: ["**/*.json"],
+    edition: "2021",
+    rustlibs: [
+        "libglob",
+        "libhar_platform_api",
+        "libhar_monitoring",
+        "libhar_types",
+        "liblog_rust",
+        "librayon",
+        "libtinyalsa_audio",
+        "libtracing_subscriber",
+        "libtracing",
+        "libv4l2r",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    features: ["sdv-sys"],
+    vendor_available: true,
+    min_sdk_version: "29",
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+rust_library {
+    name: "libhar_platform_android",
+    defaults: ["har_platform_android_defaults"],
+    rustlibs: [
+        "libdisplay_list",
+        "libexternal_image",
+        "libimpeller_renderer",
+        "libhar_gl_context",
+        "libhar_types",
+    ],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+rust_library {
+    name: "libhar_platform_android_headless",
+    defaults: ["har_platform_android_defaults"],
+    features: ["headless"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}

@@ -1,0 +1,367 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use crate::design_tokens_and_variables::local_variable_collection::LocalVariableCollection;
+use crate::design_tokens_and_variables::DesignTokensAndVariables;
+use crate::pre_renderer::layout::DynamicLayout;
+use customizations::render_customizations::RenderCustomizations;
+use customizations::Customized;
+use squoosh::view::SquooshView;
+
+/// A cache that persists state between frames to optimize the rendering pipeline.
+///
+/// # Purpose
+/// The `PreRenderCache` is designed to eliminate redundant work in the "Overrides" and "Resolve
+/// Variables" passes of the rendering pipeline.
+///
+/// # Mechanism
+/// - **Change Detection:** The cache stores hashes/values for `RenderCustomizations`,
+///   `DesignTokensAndVariables`, and `LocalVariableCollection`. Before generating a new display
+///   list, the renderer compares the current frame's inputs against these cached values.
+/// - **Resolved Tree Reuse:** If all inputs match, the `cached_resolved_tree` is reused. This tree
+///   represents the view hierarchy *after* structural overrides and variable resolution, but
+///   *before* layout.  This skips the costly tree traversal, cloning, and variable lookup steps.
+/// - **Animation State:** It also holds `previous_squoosh_view`, which is essential for
+///   calculating animations by diffing the current frame against the previous one.
+#[derive(Clone, Default)]
+pub struct PreRenderCache {
+    /// A hash of the `RenderCustomizations` that affect the structure or layout of the view tree.
+    /// This includes: `Variant`, `ListCustomization`, `TextContent`, `ImageContent`,
+    /// `ExternalImage`, `NodeSizeOverride`, and `NodePositionOverride`.
+    pub last_structural_layout_hash: u64,
+
+    /// A hash of the `RenderCustomizations` that only affect the visual display.
+    /// This includes: `Visibility`, `Opacity`, `MeterValue`, `BackgroundClear`,
+    /// `Interactive`, and `AnimationOverride`.
+    pub last_display_hash: u64,
+
+    /// The design tokens and variables used in the last frame.
+    pub last_tokens: DesignTokensAndVariables,
+
+    /// A hash of the `LocalVariableCollection` used in the last frame.
+    pub last_local_variable_collection_hash: u64,
+
+    /// The output of the "Resolve Variables" Pass from the previous frame.
+    /// This is a `SquooshView` tree that has had structural overrides applied AND variables
+    /// resolved.
+    /// It is ready for the Layout pass.
+    pub cached_resolved_tree: Option<SquooshView>,
+
+    /// The fully resolved `SquooshView` tree from the previous frame's animation pass.
+    /// This is used as the baseline for calculating animations (e.g., transitions) for the current
+    /// frame.
+    pub previous_squoosh_view: Option<SquooshView>,
+
+    /// The computed layout from the previous frame.
+    /// Reused if the resolved tree and root size match the current frame.
+    pub cached_layout: Option<Arc<DynamicLayout>>,
+
+    /// The width of the root node used for the last layout computation.
+    pub last_root_width: f32,
+
+    /// The height of the root node used for the last layout computation.
+    pub last_root_height: f32,
+
+    /// The ID of the root node requested in the last frame.
+    pub last_root_node_id: String,
+}
+
+/// Calculates stable hashes for `RenderCustomizations`.
+///
+/// Returns a tuple containing:
+/// 1. `structural_layout_hash`: Hash of customizations that affect structure or layout.
+/// 2. `display_hash`: Hash of customizations that only affect visual display.
+///
+/// Sorting is performed once to ensure stability and performance.
+pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u64, u64) {
+    let mut structural_hasher = DefaultHasher::new();
+    let mut display_hasher = DefaultHasher::new();
+
+    let mut entries: Vec<_> = customizations.iter().collect();
+    entries.sort_unstable_by_key(|(k, _)| *k);
+
+    for (key, collection) in entries {
+        // --- Structural Layout Hashing ---
+        let mut node_structural_hasher = DefaultHasher::new();
+        let mut has_structural_layout = false;
+
+        if let Some(v) = collection.get_override() {
+            v.hash(&mut node_structural_hasher);
+            has_structural_layout = true;
+        }
+        if let Some(v) = collection.get_list_customization() {
+            // TODO: Implement Hash for ListCustomization properly.
+            // For now, use Debug as a placeholder for stability.
+            format!("{:?}", v).hash(&mut node_structural_hasher);
+            has_structural_layout = true;
+        }
+        if let Some(v) = collection.get_text() {
+            v.hash(&mut node_structural_hasher);
+            has_structural_layout = true;
+        }
+        if let Some(v) = collection.get_image_content() {
+            format!("{:?}", v).hash(&mut node_structural_hasher);
+            has_structural_layout = true;
+        }
+        if let Some(v) = collection.get_external_image_content() {
+            format!("{:?}", v).hash(&mut node_structural_hasher);
+            has_structural_layout = true;
+        }
+        if let Some(v) = collection.get_node_size_override() {
+            format!("{:?}", v).hash(&mut node_structural_hasher);
+            has_structural_layout = true;
+        }
+        if let Some(v) = collection.get_node_position_override() {
+            format!("{:?}", v).hash(&mut node_structural_hasher);
+            has_structural_layout = true;
+        }
+
+        if let Some(v) = collection.get_display() {
+            if v == customizations::render_customizations::DisplayState::Gone {
+                "Gone".hash(&mut node_structural_hasher);
+                has_structural_layout = true;
+            }
+        }
+
+        if has_structural_layout {
+            key.hash(&mut structural_hasher);
+            node_structural_hasher.finish().hash(&mut structural_hasher);
+        }
+
+        // --- Display Hashing ---
+        let mut node_display_hasher = DefaultHasher::new();
+        let mut has_display = false;
+
+        if let Some(v) = collection.get_visibility() {
+            v.hash(&mut node_display_hasher);
+            has_display = true;
+        }
+        if let Some(v) = collection.get_opacity() {
+            v.to_bits().hash(&mut node_display_hasher);
+            has_display = true;
+        }
+        if let Some(v) = collection.get_meter_value() {
+            v.to_bits().hash(&mut node_display_hasher);
+            has_display = true;
+        }
+        if let Some(v) = collection.get_background_clear() {
+            v.hash(&mut node_display_hasher);
+            has_display = true;
+        }
+        if let Some(v) = collection.is_interactive() {
+            v.hash(&mut node_display_hasher);
+            has_display = true;
+        }
+        if let Some(v) = collection.get_animation_customization() {
+            format!("{:?}", v).hash(&mut node_display_hasher);
+            has_display = true;
+        }
+
+        if has_display {
+            key.hash(&mut display_hasher);
+            node_display_hasher.finish().hash(&mut display_hasher);
+        }
+    }
+
+    (structural_hasher.finish(), display_hasher.finish())
+}
+
+/// Calculates a hash for the `LocalVariableCollection`.
+pub fn hash_local_variable_collection(collection: &Option<LocalVariableCollection>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    collection.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use customizations::render_customizations::{
+        DisplayState, ListCustomization, NodePositionOverride, NodeSizeOverride,
+        RenderCustomizations,
+    };
+
+    #[test]
+    fn test_hash_stability() {
+        let mut c1 = RenderCustomizations::new();
+        c1.set_text_content("node1", "text");
+        c1.set_visibility("node2", true);
+
+        let mut c2 = RenderCustomizations::new();
+        // Insert in different order
+        c2.set_visibility("node2", true);
+        c2.set_text_content("node1", "text");
+
+        assert_eq!(
+            compute_customization_hashes(&c1),
+            compute_customization_hashes(&c2),
+            "Hashes should be stable regardless of insertion order"
+        );
+    }
+
+    #[test]
+    fn test_structural_change_affects_structural_hash() {
+        let mut c1 = RenderCustomizations::new();
+        c1.set_text_content("node1", "text1");
+
+        let mut c2 = RenderCustomizations::new();
+        c2.set_text_content("node1", "text2");
+
+        let (struct1, disp1) = compute_customization_hashes(&c1);
+        let (struct2, disp2) = compute_customization_hashes(&c2);
+
+        assert_ne!(struct1, struct2, "Structural hash should change when text changes");
+        assert_eq!(disp1, disp2, "Display hash should remain same for text changes");
+    }
+
+    #[test]
+    fn test_compute_customization_hashes_visibility_opacity_structural() {
+        // Base state: visible
+        let mut cust1 = RenderCustomizations::new();
+        cust1.set_display("Node", DisplayState::Visible);
+        let (structural1, _) = compute_customization_hashes(&cust1);
+
+        // Change to Invisible (not gone)
+        let mut cust2 = RenderCustomizations::new();
+        cust2.set_display("Node", DisplayState::Invisible);
+        let (structural2, _) = compute_customization_hashes(&cust2);
+
+        assert_eq!(
+            structural1, structural2,
+            "Structural hash should NOT change for transition between Visible and Invisible"
+        );
+
+        // Change to "gone" state
+        let mut cust3 = RenderCustomizations::new();
+        cust3.set_display("Node", DisplayState::Gone);
+        let (structural3, _) = compute_customization_hashes(&cust3);
+
+        assert_ne!(
+            structural1, structural3,
+            "Structural hash MUST change when entering 'gone' state"
+        );
+
+        // Change from "gone" to "invisible but not gone"
+        let mut cust4 = RenderCustomizations::new();
+        cust4.set_display("Node", DisplayState::Invisible);
+        let (structural4, _) = compute_customization_hashes(&cust4);
+
+        assert_ne!(
+            structural3, structural4,
+            "Structural hash MUST change when leaving 'gone' state"
+        );
+
+        assert_eq!(
+            structural1, structural4,
+            "Structural hash should match base state when not gone"
+        );
+    }
+
+    #[test]
+    fn test_display_change_affects_display_hash_only() {
+        let mut c1 = RenderCustomizations::new();
+        c1.set_visibility("node1", true);
+
+        let mut c2 = RenderCustomizations::new();
+        c2.set_visibility("node1", false);
+
+        let (struct1, disp1) = compute_customization_hashes(&c1);
+        let (struct2, disp2) = compute_customization_hashes(&c2);
+
+        assert_eq!(struct1, struct2, "Structural hash should NOT change when visibility changes");
+        assert_ne!(disp1, disp2, "Display hash should change when visibility changes");
+    }
+
+    #[test]
+    fn test_mixed_changes() {
+        let mut c1 = RenderCustomizations::new();
+        c1.set_text_content("node1", "text");
+        c1.set_opacity("node1", 0.5);
+
+        let mut c2 = RenderCustomizations::new();
+        c2.set_text_content("node1", "text"); // Same structural
+        c2.set_opacity("node1", 1.0); // Different display
+
+        let (struct1, disp1) = compute_customization_hashes(&c1);
+        let (struct2, disp2) = compute_customization_hashes(&c2);
+
+        assert_eq!(struct1, struct2);
+        assert_ne!(disp1, disp2);
+
+        let mut c3 = RenderCustomizations::new();
+        c3.set_text_content("node1", "new_text"); // Different structural
+        c3.set_opacity("node1", 0.5); // Same display as c1
+
+        let (struct3, disp3) = compute_customization_hashes(&c3);
+        assert_ne!(struct1, struct3);
+        assert_eq!(disp1, disp3);
+    }
+
+    #[test]
+    fn test_all_structural_types() {
+        let c = RenderCustomizations::new();
+        let (base_struct, _) = compute_customization_hashes(&c);
+
+        let mut c_variant = RenderCustomizations::new();
+        c_variant.set_override("n", "v");
+        assert_ne!(compute_customization_hashes(&c_variant).0, base_struct);
+
+        let mut c_list = RenderCustomizations::new();
+        c_list.set_list_override("n", ListCustomization::new(vec![]));
+        assert_ne!(compute_customization_hashes(&c_list).0, base_struct);
+
+        let mut c_img = RenderCustomizations::new();
+        use customizations::ImageContentData;
+        use har_types::resources::ResourceToken;
+        c_img.set_image(
+            "n",
+            ImageContentData { width: 10, height: 10, id: ResourceToken::new(1, 1) },
+        );
+        assert_ne!(compute_customization_hashes(&c_img).0, base_struct);
+
+        let mut c_ext_img = RenderCustomizations::new();
+        use customizations::ExternalImageContent;
+        c_ext_img.set_external_image("n", ExternalImageContent { tag: "t".into() });
+        assert_ne!(compute_customization_hashes(&c_ext_img).0, base_struct);
+
+        let mut c_size = RenderCustomizations::new();
+        c_size.set_node_size_override("n", NodeSizeOverride::new(Some(1.0), Some(1.0)));
+        assert_ne!(compute_customization_hashes(&c_size).0, base_struct);
+
+        let mut c_pos = RenderCustomizations::new();
+        c_pos.set_node_position_override("n", NodePositionOverride::new(Some(1.0), Some(1.0)));
+        assert_ne!(compute_customization_hashes(&c_pos).0, base_struct);
+    }
+
+    #[test]
+    fn test_all_display_types() {
+        let c = RenderCustomizations::new();
+        let (_, base_disp) = compute_customization_hashes(&c);
+
+        let mut c_vis = RenderCustomizations::new();
+        c_vis.set_visibility("n", false);
+        assert_ne!(compute_customization_hashes(&c_vis).1, base_disp);
+
+        let mut c_op = RenderCustomizations::new();
+        c_op.set_opacity("n", 0.5);
+        assert_ne!(compute_customization_hashes(&c_op).1, base_disp);
+
+        let mut c_meter = RenderCustomizations::new();
+        c_meter.set_meter_value("n", 0.5);
+        assert_ne!(compute_customization_hashes(&c_meter).1, base_disp);
+
+        let mut c_bg = RenderCustomizations::new();
+        c_bg.set_background_clear("n", true);
+        assert_ne!(compute_customization_hashes(&c_bg).1, base_disp);
+
+        let mut c_int = RenderCustomizations::new();
+        c_int.set_interactive("n", true);
+        assert_ne!(compute_customization_hashes(&c_int).1, base_disp);
+
+        let mut c_anim = RenderCustomizations::new();
+        use customizations::AnimationOverride;
+        c_anim.set_animation_override("n", AnimationOverride::DisableAnimation);
+        assert_ne!(compute_customization_hashes(&c_anim).1, base_disp);
+    }
+}

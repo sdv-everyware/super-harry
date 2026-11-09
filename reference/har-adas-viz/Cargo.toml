@@ -1,0 +1,20 @@
+[package]
+name = "har-adas-viz"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["native"]
+native = []
+
+[dependencies]
+viz-variant-base.workspace = true
+oem-signals-reference.workspace = true
+viz-framework.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+gl-helpers.workspace = true
+har-gl-context.workspace = true
+adas-renderer.workspace = true

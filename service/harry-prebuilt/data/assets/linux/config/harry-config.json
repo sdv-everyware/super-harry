@@ -1,0 +1,26 @@
+{
+  "splash_document_id": "gPaCyNTQX2UmZnRA1gahDk",
+  "document_id": "CuF1b1eAIukB6YszX6B5OZ",
+  "displays": [
+    {
+      "id": 1,
+      "width": 1920,
+      "height": 720,
+      "dpi": 160,
+      "root_node_id": "#HAR-stage"
+    }
+  ],
+  "external_scenes": [
+    {
+      "id": "#cluster/ego-car",
+      "width": 1000,
+      "height": 720
+    }
+  ],
+  "rpc_server_addresses": ["0.0.0.0:50051", "0.0.0.0:7001"],
+  "camera_config_file_path": "service/harry-prebuilt/data/assets/linux/config/harry-camera-config-linux.json",
+  "chimes_config_file_path": "service/harry-prebuilt/data/assets/linux/config/harry-chimes-config.json",
+  "locales_path": "service/harry-prebuilt/data/assets/common/localization/locales",
+  "resources_path": "",
+  "fonts_path": "service/harry-prebuilt/data/assets/common/localization/fonts"
+}

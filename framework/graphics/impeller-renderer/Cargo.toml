@@ -1,0 +1,40 @@
+# Copyright 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "impeller-renderer"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+flip-canvas = []
+# Force a hot pink background to mark transparent areas.
+debug-background = []
+
+[dependencies]
+dc_bundle = { workspace = true }
+display_list = { workspace = true }
+external-image = { workspace = true }
+gl = { workspace = true }
+har-platform-api = { workspace = true }
+har-types = { workspace = true }
+image = { workspace = true , default-features = false, features = ["png"] }
+impeller = { workspace = true }
+ktx-utils = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_bytes = { workspace = true }
+serde_json = { workspace = true }
+squoosh = { workspace = true }
+tracing = { workspace = true }

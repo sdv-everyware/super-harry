@@ -1,0 +1,92 @@
+{
+  "cameras": [
+    {
+      "id": "emul0",
+      "parameters": {
+        "brightness": {
+          "min": 0,
+          "max": 255,
+          "step": 1,
+          "default": 128
+        },
+        "gamma": {
+          "min": 1,
+          "max": 500,
+          "step": 1,
+          "default": 220
+        }
+      },
+      "metadata": {
+        "location": {
+          "location": "exterior",
+          "area": "rear"
+        },
+        "facing": {
+          "location": "exterior",
+          "scene": "rear"
+        },
+        "apertures": [2.0],
+        "focal_lengths": [10.0],
+        "optical_stabilization": false,
+        "intrinsic": {
+          "fx": 350.0,
+          "fy": 350.0,
+          "cx": 950.0,
+          "cy": 540.0,
+          "s": 0.0
+        },
+        "pose_rotation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0,
+          "w": 0.0
+        },
+        "pose_translation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "distortion": {
+          "model": "fisheye",
+          "coefficients": {
+            "k1": 0.0,
+            "k2": 0.0,
+            "k3": 0.0,
+            "k4": 0.0,
+            "k5": 0.0
+          }
+        },
+        "fov": 179.0,
+        "sensor_physical_size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "sensor_pixel_array_size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "sensor_active_array_size": {
+          "top": 0,
+          "left": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "sensor_precorrection_active_array_size": {
+          "top": 0,
+          "left": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "orientation": 0,
+        "available_streams": [
+          {
+            "width": 1920,
+            "height": 1080,
+            "framerate": 30,
+            "format": "RGBA32"
+          }
+        ]
+      }
+    }
+  ]
+}

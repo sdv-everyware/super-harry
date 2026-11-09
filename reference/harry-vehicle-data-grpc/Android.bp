@@ -1,0 +1,87 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+filegroup {
+    name: "harry_vehicle_data_grpc_protos",
+    srcs: [
+        "proto/vehicledata_grpc_service.proto",
+        ":driverui_proto_only",
+        // TODO(b/449229272): Remove this service.
+        "proto/legacy_vehicledata.proto",
+        "proto/debug.proto",
+    ],
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+rust_protobuf {
+    name: "libharry_vehicle_data_grpc",
+    crate_name: "harry_vehicle_data_grpc",
+    grpc_protos: [
+        ":harry_vehicle_data_grpc_protos",
+    ],
+    protos: [
+        ":vehicledata_catalog_protos_only",
+    ],
+    proto_flags: [
+        "-I packages/services/display_safety/reference/harry-vehicle-data-grpc/proto",
+        "-I packages/services/display_safety/service/vehicledata/sdv_vehicledata_catalog_v1",
+        "-I system/software_defined_vehicle/vsidl/language/src/protos",
+    ],
+    source_stem: "harry_vehicle_data_grpc_source",
+    rustlibs: [
+        "libvsidl_v1_proto_rs",
+    ],
+    host_supported: true,
+    vendor_available: true,
+    product_available: true,
+    min_sdk_version: "29",
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+filegroup {
+    name: "harry_vehicle_data_protos",
+    srcs: [
+        "proto/vehicledata_grpc_service.proto",
+        ":vehicledata_catalog_protos_only",
+        "proto/debug.proto",
+    ],
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+        "//platform_testing:__subpackages__",
+    ],
+}

@@ -1,0 +1,60 @@
+# Copyright 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# proto-file: //system/software_defined_vehicle/core_services/service_bundles_registry/proto/sdv_service_bundles_manifest.proto
+# proto-message: SdvServiceBundleManifestEntry
+
+# SDV service bundle publishing vehicle data
+sdv_service_bundle_metadata {
+  # Service bundle name.
+  name: "HarSdvVehicleDataPublisher"
+  # Service bundle integer version.
+  version_number: 1
+  # Service bundle version as a string.
+  version_name: "1.alpha"
+  # Service bundle library path.
+  native_library_path: "lib64/libhar_sdv_vehicle_data_publisher_service_bundle.so"
+
+  orchestration_config_path: "etc/orch/VehicleDataServiceBundleOrchestration.textproto"
+  authorization_policy_path: "etc/acls/har_sdv_vehicle_data_publisher_acl.textproto"
+}
+
+# SDV service bundle producing fake data for HarSdvVehicleDataPublisher
+sdv_service_bundle_metadata {
+  # Service bundle name.
+  name: "HarSdvFakeVehicleDataPublisherServiceBundle"
+  # Service bundle integer version.
+  version_number: 1
+  # Service bundle version as a string.
+  version_name: "1.alpha"
+  # Service bundle library path.
+  native_library_path: "lib64/libhar_sdv_fake_vehicle_data_publisher_service_bundle.so"
+
+  orchestration_config_path: "etc/orch/FakeVehicleDataServiceBundleOrchestration.textproto"
+}
+
+# SDV service bundle hosting HAR-SDV integrations
+sdv_service_bundle_metadata {
+  # Service bundle name.
+  name: "HarSdvServiceBundle"
+  # Service bundle integer version.
+  version_number: 1
+  # Service bundle version as a string.
+  version_name: "1.alpha"
+  # Service bundle library path.
+  native_library_path: "lib64/libhar_sdv_service_bundle.so"
+
+  orchestration_config_path: "etc/orch/HarSdvServiceBundleOrchestration.textproto"
+  authorization_policy_path: "etc/acls/har_sdv_service_acl.textproto"
+}

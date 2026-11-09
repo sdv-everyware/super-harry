@@ -1,0 +1,13 @@
+{
+    "name": "linux",
+    "nodes": [
+      {
+            "name": "config",
+            "files": [
+                "assets/linux/config/harry-chimes-config.json",
+                "crates/reference/camera/emulated-camera/data/camera-config-linux.json"
+            ]
+      }
+
+    ]
+  }

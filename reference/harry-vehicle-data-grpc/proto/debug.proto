@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package har.debug;
+
+message MoveBuggyRequest {
+    float x = 1;
+    float y = 2;
+}
+
+message TelltaleDebugStatus {
+    string node_id = 1;
+    enum Status {
+        NORMAL = 0;          // No outline
+        MATCH = 1;           // Green: Telltale is correctly visible
+        FALSE_POSITIVE = 2;   // Yellow: Telltale is visible but should be off
+        MISSING = 3;          // Red: Telltale should be on but is not visible
+    }
+    Status status = 2;
+}
+
+message SetDebugOutlinesRequest {
+    repeated TelltaleDebugStatus statuses = 1;
+}
+
+// Contains the response code for a PublishRequest.
+enum DebugResponseStatus {
+    STATUS_UNKNOWN = 0;
+    STATUS_OK = 1;
+    STATUS_SDV_ERROR = 2;
+    STATUS_NOT_DELIVERED = 3;
+    STATUS_PROTOCOL_ERROR = 4;
+}
+
+message DebugResponse {
+  DebugResponseStatus status = 1;
+}
+
+service DebugService {
+  rpc MoveBuggy(MoveBuggyRequest) returns (DebugResponse);
+  rpc SetDebugOutlines(SetDebugOutlinesRequest) returns (DebugResponse);
+}

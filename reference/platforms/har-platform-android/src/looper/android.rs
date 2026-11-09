@@ -1,0 +1,694 @@
+/*
+ * Copyright (C) 2025 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use display_list::DisplayList;
+use display_list::DisplayListAppearance;
+use external_image::ExternalImage;
+use har_gl_context::DefaultHarGlContextFactory;
+use har_gl_context::HarGlContextId;
+use har_gl_context::HarGlContextManager;
+use har_monitoring::fps_monitor::FpsMonitor;
+use har_platform_api::error::Error;
+use har_platform_api::graphics::GlContextFactory;
+use har_platform_api::graphics::HarDirectRenderingContextId;
+use har_platform_api::looper::observer::SimpleRenderObserver;
+use har_platform_api::looper::ExternalScene;
+use har_platform_api::looper::HarGlDisplay;
+use har_platform_api::looper::TickOutput;
+use har_platform_api::looper::ViewDescriptor;
+use har_platform_api::looper::{filter_messages, ExternalRenderer, RedrawTarget};
+use har_platform_api::looper::{load_resources_from_doc, UiEventListener};
+use har_platform_api::looper::{DisplayId, Looper, LooperMessage, LooperOptions, RendererHelper};
+use har_platform_api::looper::{ExternalRendererMessage, UserInputDispatcher};
+use har_platform_api::user_input::interactions::InteractionHelper;
+use har_platform_api::user_input::UserInputEvent;
+use har_platform_api::utils::channel_ext::IterAvailable;
+use har_types::color_format::ColorFormat;
+
+use har_platform_api::graphics::DisplayRotation;
+use har_platform_api::graphics::GLContext;
+use har_platform_api::graphics::GLContextError;
+use har_platform_api::graphics::Renderer;
+use impeller_renderer::ImpellerRenderer;
+use std::cell::RefCell;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::str::FromStr;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+
+/// A looper implementation for Android.
+pub struct LooperImpl<FactoryType: RendererHelper> {
+    display_contexts: HashMap<DisplayId, DisplayContext>,
+    renderer_factory: FactoryType,
+    gl_context_factory: Arc<DefaultHarGlContextFactory>,
+    gl_context_manager: Rc<RefCell<HarGlContextManager>>,
+    event_handler: Option<Box<dyn UiEventListener>>,
+    /// A render observer that can be used to inject logic before and after rendering.
+    pub observer: Option<SimpleRenderObserver>,
+    external_context_to_display_ids: HashMap<String, Vec<DisplayId>>,
+    fps_monitor: FpsMonitor,
+    last_display_lists: HashMap<DisplayId, DisplayList>,
+}
+
+struct DisplayContext {
+    display_id: DisplayId,
+    context_id: HarGlContextId,
+    renderer: Box<ImpellerRenderer>,
+    external_renderers: HashMap<String, ExternalRenderer>,
+    external_scenes: Vec<ExternalScene>,
+    interaction_helper: InteractionHelper,
+}
+
+impl DisplayContext {
+    fn update_ext_scene_visibility(&mut self, view: &ViewDescriptor) {
+        // Reduce the display list to a list of external image tags.
+        let external_images: HashMap<String, _> = (view.display_list.iter())
+            .filter_map(|e| match &e.appearance {
+                DisplayListAppearance::ExternalImage { tag, rect, .. } => Some((tag.clone(), rect)),
+                _ => None,
+            })
+            .collect();
+
+        // For each registered external renderer update their scene visibility based on
+        // whether their tag appears in the display list.
+        for scene in &mut self.external_scenes {
+            let Some(renderer) = self.external_renderers.get(&scene.context_id) else {
+                log::warn!(
+                    "Failed to find external renderer {} for external scene {}",
+                    scene.context_id,
+                    scene.tag
+                );
+                continue;
+            };
+            if let Some(rect) = external_images.get(&scene.tag) {
+                let width = rect.width.round() as u32;
+                let height = rect.height.round() as u32;
+                if !scene.scene_visible || scene.width != width || scene.height != height {
+                    scene.scene_visible = true;
+                    scene.width = width;
+                    scene.height = height;
+                    renderer
+                        .message_port
+                        .send(ExternalRendererMessage::SceneVisible(
+                            scene.tag.clone(),
+                            self.display_id,
+                            true,
+                            width,
+                            height,
+                        ))
+                        .expect("Failed to send message to external renderer");
+                }
+            } else if scene.scene_visible {
+                scene.scene_visible = false;
+                renderer
+                    .message_port
+                    .send(ExternalRendererMessage::SceneVisible(
+                        scene.tag.clone(),
+                        self.display_id,
+                        false,
+                        0,
+                        0,
+                    ))
+                    .expect("Failed to send message to external renderer");
+            }
+        }
+    }
+}
+
+/// A looper implementation for Android.
+///
+#[allow(clippy::arc_with_non_send_sync)]
+/// # Safety: See get_egl_display() for implementation safety notes.
+unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<FactoryType> {
+    /// Starts the looper that will never return normally.
+    /// * `options`: The main looper args
+    /// * `renderer_factory`: To create a renderer the looper can use
+    /// * `looper_rx`: The receive channel to control the looper
+    fn new(options: LooperOptions, renderer_factory: FactoryType) -> Result<Self, Error> {
+        let factory = Arc::new(DefaultHarGlContextFactory::new());
+        let manager = HarGlContextManager::new(factory.clone());
+        let mut looper = LooperImpl {
+            display_contexts: HashMap::new(),
+            renderer_factory,
+            event_handler: None,
+            observer: None,
+            gl_context_factory: factory,
+            gl_context_manager: Rc::new(RefCell::new(manager)),
+            external_context_to_display_ids: HashMap::new(),
+            fps_monitor: FpsMonitor::new("render"),
+            last_display_lists: HashMap::new(),
+        };
+        looper.add_display(options)?;
+        Ok(looper)
+    }
+
+    // Run the looper synchronously for a single loop.
+    fn tick(&mut self, message: LooperMessage) -> Result<TickOutput, Error> {
+        if let LooperMessage::Render(context_id, external_image, force_redraw) = message {
+            let Some(display_ids) = self.external_context_to_display_ids.get(&context_id) else {
+                log::error!(
+                    "Failed to render external image '{}', external context '{}' not registered",
+                    external_image.tag(),
+                    context_id
+                );
+                return Ok(TickOutput::default());
+            };
+            let external_image: Arc<dyn ExternalImage> = external_image.into();
+            for id in display_ids {
+                let Some(display_context) = self.display_contexts.get_mut(id) else {
+                    log::error!(
+                        "Failed to render external image '{}', display context {} not found",
+                        external_image.tag(),
+                        id
+                    );
+                    continue;
+                };
+                if let Err(e) =
+                    &display_context.renderer.load_external_image(external_image.clone())
+                {
+                    log::error!(
+                        "Failed to render external image '{}': via error: {:?}",
+                        external_image.tag(),
+                        e
+                    );
+                }
+            }
+
+            if force_redraw {
+                self.force_redraw(RedrawTarget::AllDisplays);
+            }
+        } else if let LooperMessage::RequestRedraw(target) = message {
+            self.force_redraw(target);
+        } else if let LooperMessage::RegisterExternalRenderer(displays, context_id, sender) =
+            message
+        {
+            for display_id in &displays {
+                let Some(display_context) = self.display_contexts.get_mut(display_id) else {
+                    log::error!(
+                        "Failed to register external renderer '{}' on display {:?}, \
+                        display context not found",
+                        context_id,
+                        display_id
+                    );
+                    continue;
+                };
+                log::info!(
+                    "Registering external renderer '{}' on display {:?}",
+                    context_id,
+                    display_id
+                );
+                let renderer = ExternalRenderer {
+                    displays: displays.clone(),
+                    context_id: context_id.clone(),
+                    message_port: sender.clone(),
+                };
+                display_context.external_renderers.insert(context_id.clone(), renderer);
+            }
+            self.external_context_to_display_ids.insert(context_id, displays.clone());
+        } else if let LooperMessage::RegisterExternalScene(context_id, tag) = message {
+            let Some(display_ids) = self.external_context_to_display_ids.get(&context_id) else {
+                log::error!(
+                    "Failed to register external scene '{}', external context '{}' not registered",
+                    tag,
+                    context_id
+                );
+                return Ok(TickOutput::default());
+            };
+            for id in display_ids {
+                let Some(display_context) = self.display_contexts.get_mut(id) else {
+                    log::error!(
+                        "Failed to register external scene '{}' on display {:?}, \
+                        display context not found",
+                        context_id,
+                        id
+                    );
+                    continue;
+                };
+                log::info!("Registering external scene '{}' on display '{:?}", tag, id);
+                let scene = ExternalScene {
+                    context_id: context_id.clone(),
+                    scene_visible: false,
+                    tag: tag.clone(),
+                    width: 0,
+                    height: 0,
+                };
+                display_context.external_scenes.push(scene);
+            }
+        } else if let LooperMessage::ResourceManagerMessage(message) = message {
+            log::trace!("Received ResourceManagerMessage {:?}", message);
+            for window_context in self.display_contexts.values_mut() {
+                window_context.renderer.handle_resource_manager_message(message.clone());
+            }
+        } else {
+            let mut token = self.fps_monitor.frame_start();
+            let new_image_available = matches!(message, LooperMessage::DisplayListAndCamera { .. });
+            let (view_descriptor, new_doc) = message.extract_view_descriptor();
+            for mut view_descriptor in view_descriptor {
+                let current_display_id = view_descriptor.display_id;
+                let display_context = self.display_contexts.get_mut(&current_display_id);
+                if let Some(display_context) = display_context {
+                    // Set a GL context associate with current target display as current.
+                    // # Safety: No other thread has access to any renderer context.
+                    unsafe {
+                        display_context.renderer.make_current().unwrap_or_else(|e| {
+                            panic!(
+                                "Failed to set a current context for a display {}: {:?}",
+                                current_display_id.get_raw_id(),
+                                e
+                            )
+                        });
+                    }
+
+                    if let Some(new_doc) = &new_doc {
+                        load_resources_from_doc(&mut *display_context.renderer, new_doc)
+                            .expect("Error extract display list from looper message");
+                    }
+                    if new_image_available {
+                        // # Safety: The renderer's context was made current above, so it's safe
+                        // to load new images.
+                        unsafe {
+                            display_context
+                                .renderer
+                                .load_additional_images(&view_descriptor.display_list)?;
+                        }
+                    }
+
+                    // Update visibility of external renderers based on the contents of the
+                    // display list.
+                    display_context.update_ext_scene_visibility(&view_descriptor);
+
+                    // Let external renderers know that a new frame is starting to render.
+                    for renderer in display_context.external_renderers.values() {
+                        let _ = renderer.message_port.send(ExternalRendererMessage::RenderStart);
+                    }
+
+                    token.render_started();
+                    // # Safety: The renderer's context was made current above, so it's safe
+                    // to render.
+                    unsafe {
+                        // Render the display list
+                        display_context.renderer.render(&view_descriptor.display_list);
+                    }
+                    token.render_finished();
+                    display_context.interaction_helper =
+                        InteractionHelper::from_display_list(&view_descriptor.display_list);
+
+                    // Let external renderers know that a new frame is now visible.
+                    for renderer in display_context.external_renderers.values() {
+                        let _ = renderer.message_port.send(ExternalRendererMessage::SwapComplete);
+                    }
+                }
+                if let Some(token) = view_descriptor.latency_token.take() {
+                    token.resolve();
+                }
+
+                self.last_display_lists.insert(current_display_id, view_descriptor.display_list);
+            }
+            self.fps_monitor.complete_frame(token);
+        }
+        Ok(TickOutput::default())
+    }
+
+    fn start(mut self, looper_rx: Receiver<LooperMessage>) -> Result<(), Error> {
+        // Take all available messages (or block for the next message).
+        for looper_messages in IterAvailable::from(looper_rx) {
+            let size = looper_messages.len();
+            let filtered_messages = filter_messages(looper_messages);
+            let reduced = size - filtered_messages.len();
+            if reduced > 0 {
+                log::trace!(
+                    "Reduced message count by {} messages. New size {}",
+                    reduced,
+                    filtered_messages.len()
+                );
+            }
+            for looper_message in filtered_messages {
+                if let LooperMessage::Exit = looper_message {
+                    log::trace!("Exit request received. Stopping the looper.");
+                    return Ok(());
+                }
+                if let LooperMessage::DispatchUserInputEvent(event) = looper_message {
+                    log::info!("Handling event: {event:?}");
+                    if let Some(event_listener) = &mut self.event_handler {
+                        if let UserInputEvent::RawUserInputEvent(user_input) = event {
+                            // Resolve and send the node id if any.
+                            if let Some(context) = self.display_contexts.get(&user_input.display_id)
+                            {
+                                let node_ids = context
+                                    .interaction_helper
+                                    .find_nodes_for_event(user_input.x as _, user_input.y as _);
+                                UserInputDispatcher::dispatch_raw_user_input(
+                                    node_ids,
+                                    user_input,
+                                    event_listener,
+                                );
+                            } else {
+                                log::warn!("Context is none for {:?}", &user_input.display_id);
+                                // Event was not handled, because display was not found.
+                                // Deliver this without processing.
+                                event_listener
+                                    .handle_event(UserInputEvent::RawUserInputEvent(user_input));
+                            }
+                        } else {
+                            log::debug!("Delivering event without processing {event:?}");
+                            event_listener.handle_event(event);
+                        }
+                    } else {
+                        log::warn!("Not dispatching input event {event:?}, no listener was set.");
+                    }
+                    // No need to update the display for an input event.
+                    continue;
+                }
+                self.tick(looper_message)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn update_size(
+        &mut self,
+        display_id: DisplayId,
+        dpi: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), Error> {
+        if let Some(display_context) = self.display_contexts.get_mut(&display_id) {
+            // # Safety: This context is private and only used by the looper thread,
+            // so it's safe to make its GL context current. We need to make it current
+            // in order to update the size of the rendering surface.
+            unsafe {
+                if let Err(err) = display_context.renderer.make_current() {
+                    log::warn!("Failed to call make_current in `update_size`: {:?}", err);
+                }
+                display_context.renderer.set_size(width, height, dpi);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_display(&mut self, options: LooperOptions) -> Result<(), Error> {
+        let display_id = options.display_id.expect("Display id is not specified");
+
+        let display_path = options
+            .display_params
+            .get("path")
+            .cloned()
+            .unwrap_or("/dev/dri/card0".to_string())
+            .clone();
+
+        let display_interface_val = options.display_params.get("interface_type");
+        let display_interface = if let Some(value) = display_interface_val {
+            let interface_type = str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
+            Some(interface_type)
+        } else {
+            None
+        };
+
+        let display_interface_id_val = options.display_params.get("interface_id");
+        let display_interface_id: Option<u32> = if let Some(value) = display_interface_id_val {
+            let interface_id = str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
+            Some(interface_id)
+        } else {
+            None
+        };
+
+        let edid_hash_val = options.display_params.get("edid_hash");
+        let edid_hash: Option<u64> = if let Some(value) = edid_hash_val {
+            let hash = str::parse::<u64>(value).map_err(|e| Error::Msg(e.to_string()))?;
+            Some(hash)
+        } else {
+            None
+        };
+
+        let z_order_val = options.display_params.get("z_order");
+        let z_order: Option<u32> = if let Some(value) = z_order_val {
+            let z_order = str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
+            Some(z_order)
+        } else {
+            None
+        };
+
+        let use_preferred_mode = options.display_params.get("use_preferred_mode");
+        let use_preferred_mode = if let Some(value) = use_preferred_mode {
+            str::parse::<bool>(value).map_err(|e| Error::Msg(e.to_string()))?
+        } else {
+            true
+        };
+
+        let use_exact_size = options.display_params.get("use_exact_size");
+        let use_exact_size = if let Some(value) = use_exact_size {
+            str::parse::<bool>(value).map_err(|e| Error::Msg(e.to_string()))?
+        } else {
+            true
+        };
+
+        let color_format = if let Some(format_string) = options.display_params.get("color_format") {
+            match ColorFormat::from_str(format_string.as_str()) {
+                Ok(format) => Some(format),
+                Err(e) => {
+                    log::warn!("Color format configuration is invalid: {:?}", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let msaa_samples = options.display_params.get("msaa_samples");
+        let msaa_samples = if let Some(value) = msaa_samples {
+            str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?
+        } else {
+            1
+        };
+
+        let use_msaa_resolve_buffer = options.display_params.get("use_msaa_resolve_buffer");
+        let use_msaa_resolve_buffer = if let Some(value) = use_msaa_resolve_buffer {
+            str::parse::<bool>(value).map_err(|e| Error::Msg(e.to_string()))?
+        } else {
+            false
+        };
+
+        #[allow(deprecated)]
+        let context_id = HarGlContextId::DirectRendering(HarDirectRenderingContextId {
+            path: display_path,
+            interface_type: display_interface,
+            interface_id: display_interface_id,
+            edid_hash,
+            z_order,
+            width: Some(options.width),
+            height: Some(options.height),
+            samples: Some(msaa_samples),
+            use_msaa_resolve_buffer,
+            use_preferred_mode,
+            use_exact_size,
+            color_format,
+        });
+        log::info!("Creating HAR Direct Rendering context with id: {:?}", context_id);
+        let impeller_gl_context = ImpellerGLContext {
+            context_manager: self.gl_context_manager.clone(),
+            context_id: context_id.clone(),
+        };
+
+        // # Safety: There may be multiple renderers (one per display, each with its own context),
+        // but all only run on the looper thread. No other thread has access to any renderer
+        // context.
+        unsafe {
+            log::info!("Attempting to make renderer context current ...");
+            impeller_gl_context.make_current().expect("Failed to make Impeller GL context current");
+        }
+        let mut renderer = Box::new(
+            ImpellerRenderer::new(impeller_gl_context)
+                .map_err(|e| Error::Msg(format!("{:?}", e)))?,
+        );
+
+        log::info!("Initializing Renderer...");
+        self.renderer_factory.initialize_renderer(&mut *renderer)?;
+
+        // # Safety: The context was just made current above, so it's safe to set the size
+        // of the rendering surface.
+        unsafe {
+            log::info!(
+                "Setting surface size to {}x{} at {} dpi...",
+                options.width,
+                options.height,
+                options.dpi
+            );
+            renderer.set_size(options.width, options.height, options.dpi);
+        }
+        if let Some(rotation) = options.display_params.get("display_rotation") {
+            let rotation = match rotation.as_str() {
+                "CW0" => DisplayRotation::CW0,
+                "CW90" => DisplayRotation::CW90,
+                "CW180" => DisplayRotation::CW180,
+                "CW270" => DisplayRotation::CW270,
+                _ => return Err(Error::Msg(format!("Invalid DisplayRotation: {}", rotation))),
+            };
+            renderer.set_display_rotation(rotation);
+        }
+        let display_context = DisplayContext {
+            display_id,
+            context_id,
+            renderer,
+            external_renderers: HashMap::new(),
+            external_scenes: vec![],
+            interaction_helper: InteractionHelper::new(vec![]),
+        };
+        if self.display_contexts.contains_key(&display_id) {
+            return Err(Error::Msg(format!("Display #{} already exists.", display_id)));
+        }
+        self.display_contexts.insert(display_id, display_context);
+        Ok(())
+    }
+
+    fn set_ui_event_listener<EventHandlerType: 'static + UiEventListener>(
+        &mut self,
+        event_handler: EventHandlerType,
+    ) -> Result<(), Error> {
+        self.event_handler = Some(Box::new(event_handler));
+        Ok(())
+    }
+
+    fn set_observer(&mut self, observer: SimpleRenderObserver) {
+        self.observer = Some(observer);
+    }
+
+    // # Safety: The EGL Display associated with the display's context must be
+    // valid, or context creation would have failed.
+    fn get_egl_display(&self, display_id: &DisplayId) -> Option<HarGlDisplay> {
+        if let Some(display_context) = self.display_contexts.get(display_id) {
+            if let Ok(context) =
+                self.gl_context_manager.borrow_mut().get_context(&display_context.context_id)
+            {
+                return context.get_egl_display();
+            }
+        }
+        None
+    }
+
+    fn get_context_factory(&self) -> Option<Arc<dyn GlContextFactory>> {
+        Some(self.gl_context_factory.clone())
+    }
+}
+
+impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
+    fn force_redraw(&mut self, target: RedrawTarget) {
+        #[cfg(feature = "tracing-android")]
+        let trace_span = crate::tracing::info_span!("looper: force_redraw", ?target).entered();
+        if !self.last_display_lists.is_empty() {
+            let mut token = self.fps_monitor.frame_start();
+            for (display_id, display_list) in &self.last_display_lists {
+                let should_redraw = match &target {
+                    RedrawTarget::AllDisplays => true,
+                    RedrawTarget::SpecificDisplays(ids) => ids.contains(display_id),
+                };
+
+                if !should_redraw {
+                    continue;
+                }
+
+                if let Some(display_context) = self.display_contexts.get_mut(display_id) {
+                    // Set a GL context associate with current target display as current.
+                    // # SAFETY: The context is owned and used only by this tyhread. No
+                    // other thread has access to the context.
+                    unsafe {
+                        display_context.renderer.make_current().unwrap_or_else(|e| {
+                            panic!(
+                                "Failed to set a current context for a display {}: {:?}",
+                                display_id.get_raw_id(),
+                                e
+                            )
+                        });
+                    }
+                    // Let external renderers know that a new frame is starting to render.
+                    for renderer in display_context.external_renderers.values() {
+                        let _ = renderer.message_port.send(ExternalRendererMessage::RenderStart);
+                    }
+
+                    token.render_started();
+                    // # SAFETY: The renderer's context was made current above, so it's safe
+                    // to render.
+                    unsafe {
+                        // Render the display list
+                        display_context.renderer.render(display_list);
+                    }
+                    token.render_finished();
+
+                    // Let external renderers know that a new frame is now visible.
+                    for renderer in display_context.external_renderers.values() {
+                        let _ = renderer.message_port.send(ExternalRendererMessage::SwapComplete);
+                    }
+                } else {
+                    log::warn!("Failed to find display context for display: {:?}", display_id);
+                }
+            }
+            self.fps_monitor.complete_frame(token);
+        }
+        #[cfg(feature = "tracing-android")]
+        drop(trace_span);
+    }
+}
+
+struct ImpellerGLContext {
+    context_manager: Rc<RefCell<HarGlContextManager>>,
+    context_id: har_gl_context::HarGlContextId,
+}
+
+// Impeller needs a GLContext implementation.
+// SAFETY: See individual method documentation for implementation safety notes.
+unsafe impl GLContext for ImpellerGLContext {
+    // SAFETY: The returned pointer will either be a valid pointer to a static OpenGL
+    // library function, or null.
+    fn resolve_symbol(&self, name: &str) -> *const std::ffi::c_void {
+        har_gl_context::get_gl_proc_address(name) as *mut std::ffi::c_void
+    }
+
+    unsafe fn make_current(&self) -> Result<(), GLContextError> {
+        let mut manager = self.context_manager.borrow_mut();
+        let context = manager.get_context(&self.context_id).map_err(|err| {
+            GLContextError::Other(format!("Failed to find context for make_current {:?}", err))
+        })?;
+        // SAFETY: context is guaranteed to be valid
+        unsafe { context.make_current() }.map_err(|err| {
+            GLContextError::Other(format!("Unable to make GL context current {:?}", err))
+        })?;
+        Ok(())
+    }
+
+    unsafe fn swap_buffers(&mut self) -> bool {
+        let mut manager = self.context_manager.borrow_mut();
+        let context = match manager.get_context(&self.context_id) {
+            Err(_) => {
+                return false;
+            }
+            Ok(c) => c,
+        };
+        // SAFETY:
+        // This is using a valid context with valid buffers
+        unsafe { context.swap_buffers() }
+    }
+
+    // SAFETY: The context will be a HarDirectRenderingContext, which guarantees the validity
+    // of the Display pointer as long as the context itself is valid.
+    fn get_egl_display(&self) -> Option<HarGlDisplay> {
+        match self.context_manager.borrow_mut().get_context(&self.context_id) {
+            Ok(context) => context.get_egl_display(),
+            Err(_) => None,
+        }
+    }
+}

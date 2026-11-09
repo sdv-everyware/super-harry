@@ -1,0 +1,62 @@
+# Copyright 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "gui-playground-app"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["windowed"]
+windowed = ["harry-app-platform-specific/windowed"]
+grpc = []
+driverui-grpc = []
+harry-sdv = ["impeller-renderer/flip-canvas", "harry-app-platform-specific/sdv", "harry-app-platform-specific/tracing-android"]
+harry-tracing = ["harry-app-platform-specific/tracing"]
+
+[[bin]]
+name = "gui-playground"
+path="src/main.rs"
+
+[dependencies]
+customizations = { workspace = true }
+derive_customizations = { workspace = true }
+glob = { version= "0.3.1" }
+har-platform-api = { workspace = true }
+har-types = { workspace = true }
+har-ui-model-derive = { workspace = true }
+harry = { workspace = true }
+harry-animation = { workspace = true }
+harry-app-platform-specific = { workspace = true }
+harry-app-utils = { workspace = true }
+image = { workspace = true , default-features = false, features = ["png"] }
+impeller-renderer = { workspace = true }
+log = { workspace = true }
+har-log = { workspace = true }
+log-panics = { workspace = true, features = ["with-backtrace"] }
+har_monitoring = { workspace = true }
+simple_logger = { workspace = true }
+har-user-input-evdev = {workspace = true}
+# Force indirect dependency "time" to pinned version
+# This fixes build breakage with rustc v1.84.1
+time = { workspace = true }
+
+# Comman line args parsing. Approved in http://aosc/external/rust/crates/clap/
+clap = { workspace = true }
+clap_derive = { workspace = true }
+
+# Tracing dependencies
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+

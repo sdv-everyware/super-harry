@@ -1,0 +1,68 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+python_binary_host {
+    name: "ds_toolkit",
+    srcs: ["src/**/*.py"],
+    data: ["res/**/*"],
+    main: "src/main.py",
+}
+
+python_test_host {
+    name: "ds_toolkit_tests",
+    main: "tests/src/main_test.py",
+    srcs: ["tests/src/**/*.py"],
+    libs: ["ds_toolkit_lib"],
+    data: [
+        "res/**/*",
+        "tests/res/**/*",
+    ],
+    test_suites: ["general-tests"],
+}
+
+python_library_host {
+    name: "ds_toolkit_lib",
+    srcs: ["src/**/*.py"],
+}
+
+filegroup {
+    name: "ds_toolkit_resources",
+    srcs: [
+        "res/**/*",
+    ],
+}
+
+genrule {
+    name: "ds_toolkit_bundle",
+    tools: [
+        "soong_zip",
+        "ds_toolkit",
+    ],
+    srcs: [
+        ":ds_toolkit_resources",
+    ],
+    out: ["ds_toolkit_bundle.zip"],
+    cmd: "$(location soong_zip) -P ds_toolkit_bundle -j -f $(location ds_toolkit) -P ds_toolkit_bundle/res/ -f $(locations :ds_toolkit_resources) -o $(out)",
+    dists: [
+        {
+            targets: ["google-tradefed-all"],
+            dir: "ds_toolkit_bundle",
+        },
+    ],
+}

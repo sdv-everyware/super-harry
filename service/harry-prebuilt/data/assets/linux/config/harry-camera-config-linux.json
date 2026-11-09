@@ -1,0 +1,8 @@
+{
+  "cameras": [
+    {
+      "id": "/dev/video0",
+      "pos": "rear"
+    }
+  ]
+}

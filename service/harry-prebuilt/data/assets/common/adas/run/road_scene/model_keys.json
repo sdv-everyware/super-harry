@@ -1,0 +1,477 @@
+{
+  "models": {
+    "RoadMarking_Straight": {
+      "index": 13,
+      "width": 0.8,
+      "height": 0.0,
+      "length": 1.7139226,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE": 0
+      }
+    },
+    "RoadMarking_StraightOrLeftTurn": {
+      "index": 14,
+      "width": 1.3,
+      "height": 0.0,
+      "length": 2.1180704,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE": 0
+      }
+    },
+    "TrafficLight": {
+      "index": 19,
+      "width": 0.4,
+      "height": 0.73510575,
+      "length": 0.42894706,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "LIGHT": 3,
+        "AMBER": 1,
+        "CAMERA": 4,
+        "RED": 2,
+        "GREEN": 0
+      }
+    },
+    "TrafficLightRed": {
+      "index": 19,
+      "width": 0.4,
+      "height": 0.73510575,
+      "length": 0.42894706,
+      "opacity": 1.0,
+      "material_customizations": [
+        {
+          "name": "Bloom-Red",
+          "uniforms": [
+            {
+              "BaseColorFactor": [
+                1.0,
+                0.0,
+                0.0,
+                1.0
+              ]
+            },
+            {
+              "EmissiveFactor": [
+                1.0,
+                0.0,
+                0.0
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Glass-Red",
+          "uniforms": [
+            {
+              "BaseColorFactor": [
+                1.0,
+                0.0,
+                0.0,
+                1.0
+              ]
+            },
+            {
+              "EmissiveFactor": [
+                1.0,
+                0.0,
+                0.0
+              ]
+            }
+          ]
+        }
+      ],
+      "node_indices": {
+        "RED": 2,
+        "CAMERA": 4,
+        "GREEN": 0,
+        "AMBER": 1,
+        "LIGHT": 3
+      }
+    },
+    "TrafficLightAmber": {
+      "index": 19,
+      "width": 0.4,
+      "height": 0.73510575,
+      "length": 0.42894706,
+      "opacity": 1.0,
+      "material_customizations": [
+        {
+          "name": "Bloom-Amber",
+          "uniforms": [
+            {
+              "BaseColorFactor": [
+                1.0,
+                0.5,
+                0.0,
+                1.0
+              ]
+            },
+            {
+              "EmissiveFactor": [
+                1.0,
+                0.5,
+                0.0
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Glass-Amber",
+          "uniforms": [
+            {
+              "BaseColorFactor": [
+                1.0,
+                0.5,
+                0.0,
+                1.0
+              ]
+            },
+            {
+              "EmissiveFactor": [
+                1.0,
+                0.5,
+                0.0
+              ]
+            }
+          ]
+        }
+      ],
+      "node_indices": {
+        "AMBER": 1,
+        "RED": 2,
+        "GREEN": 0,
+        "LIGHT": 3,
+        "CAMERA": 4
+      }
+    },
+    "Car": {
+      "index": 1,
+      "width": 2.13,
+      "height": 1.3720512,
+      "length": 4.940051,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "SEDAN": 0,
+        "VSW_SHADOW": 1
+      }
+    },
+    "RoadMarking_RightTurn": {
+      "index": 17,
+      "width": 1.3,
+      "height": 0.0,
+      "length": 1.5163459,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE": 0
+      }
+    },
+    "Bicycle": {
+      "index": 1,
+      "width": 0.25,
+      "height": 0.16103886,
+      "length": 0.5798181,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "VSW_SHADOW": 1,
+        "SEDAN": 0
+      }
+    },
+    "RoadMarking_Yield": {
+      "index": 18,
+      "width": 1.2,
+      "height": 0.0,
+      "length": 2.2928479,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE": 0
+      }
+    },
+    "RoadMarking_StraightOrRightTurn": {
+      "index": 15,
+      "width": 1.3,
+      "height": 0.0,
+      "length": 2.1180704,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE": 0
+      }
+    },
+    "RoadMarking_Bike": {
+      "index": 6,
+      "width": 1.2,
+      "height": 0.0,
+      "length": 1.5524833,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "LIGHT": 0,
+        "CAMERA": 1,
+        "CURVE": 2
+      }
+    },
+    "RoadMarking_YieldLine": {
+      "index": 18,
+      "width": 1.2,
+      "height": 0.0,
+      "length": 2.2928479,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE": 0
+      }
+    },
+    "RoadMarking_LeftTurn": {
+      "index": 16,
+      "width": 1.3,
+      "height": 0.0,
+      "length": 1.5163459,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE": 0
+      }
+    },
+    "TrafficLightGreen": {
+      "index": 19,
+      "width": 0.4,
+      "height": 0.73510575,
+      "length": 0.42894706,
+      "opacity": 1.0,
+      "material_customizations": [
+        {
+          "name": "Bloom-Green",
+          "uniforms": [
+            {
+              "BaseColorFactor": [
+                0.0,
+                1.0,
+                0.0,
+                1.0
+              ]
+            },
+            {
+              "EmissiveFactor": [
+                0.0,
+                1.0,
+                0.0
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Glass-Green",
+          "uniforms": [
+            {
+              "BaseColorFactor": [
+                0.0,
+                1.0,
+                0.0,
+                1.0
+              ]
+            },
+            {
+              "EmissiveFactor": [
+                0.0,
+                1.0,
+                0.0
+              ]
+            }
+          ]
+        }
+      ],
+      "node_indices": {
+        "RED": 2,
+        "GREEN": 0,
+        "CAMERA": 4,
+        "AMBER": 1,
+        "LIGHT": 3
+      }
+    },
+    "SUV": {
+      "index": 2,
+      "width": 2.06,
+      "height": 1.7786644,
+      "length": 4.8384027,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "SUV": 0,
+        "VSW_SHADOW": 1
+      }
+    },
+    "EGO": {
+      "index": 0,
+      "width": 2.2,
+      "height": 1.6656551,
+      "length": 4.1402755,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "G_CAR": 1,
+        "DISPLAYS_SUBD": 2,
+        "LIGHTS": 3,
+        "STAGE": 4,
+        "PLANE": 5,
+        "_SHIFTSTATE_D": 6,
+        "_SHIFTSTATE_R": 7,
+        "_SHIFTSTATE_P": 0
+      }
+    },
+    "Pedestrian": {
+      "index": 4,
+      "width": 0.4,
+      "height": 1.4154749,
+      "length": 0.30904076,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "LIGHT": 4,
+        "WORKER": 0,
+        "LIGHT_001": 1,
+        "CAMERA": 5,
+        "CAMERA_001": 2,
+        "PLANE": 3
+      }
+    },
+    "Unidentified": {
+      "index": 1,
+      "width": 2.1,
+      "height": 1.3527263,
+      "length": 4.870472,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "SEDAN": 0,
+        "VSW_SHADOW": 1
+      }
+    },
+    "RoadMarking_MergeRight": {
+      "index": 10,
+      "width": 1.2,
+      "height": 0.0,
+      "length": 1.927442,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE_001": 1,
+        "CURVE": 0
+      }
+    },
+    "Truck": {
+      "index": 3,
+      "width": 2.3,
+      "height": 2.9888916,
+      "length": 5.805545,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "LIGHT_001": 3,
+        "CAMERA_002": 4,
+        "CAMERA": 6,
+        "PLANE": 2,
+        "LIGHT": 5,
+        "CAMERA_001": 1,
+        "A1_001_MESH_001": 0
+      }
+    },
+    "RoadMarking_BikeDetector": {
+      "index": 7,
+      "width": 1.2,
+      "height": 0.0,
+      "length": 4.446118,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE_003": 3,
+        "CURVE_001": 1,
+        "CURVE_004": 4,
+        "CURVE_002": 2,
+        "CURVE_006": 6,
+        "CURVE_005": 5,
+        "CURVE": 0
+      }
+    },
+    "RoadMarking_HighOccupancyVehicle": {
+      "index": 8,
+      "width": 1.2,
+      "height": 0.0,
+      "length": 4.174729,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE": 0
+      }
+    },
+    "Motorcycle": {
+      "index": 1,
+      "width": 0.25,
+      "height": 0.16103886,
+      "length": 0.5798181,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "SEDAN": 0,
+        "VSW_SHADOW": 1
+      }
+    },
+    "PickupTruck": {
+      "index": 5,
+      "width": 1.89,
+      "height": 1.7599052,
+      "length": 5.3394322,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "VSW_SHADOW": 1,
+        "PICK_UP": 0
+      }
+    },
+    "RoadMarking_MergeLeft": {
+      "index": 9,
+      "width": 1.2,
+      "height": 0.0,
+      "length": 1.9274546,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE_001": 1,
+        "CURVE": 0
+      }
+    },
+    "RoadMarking_RailroadCrossing": {
+      "index": 11,
+      "width": 1.5,
+      "height": 0.0,
+      "length": 3.4011812,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE_001": 1,
+        "CURVE": 0,
+        "CURVE_002": 2
+      }
+    },
+    "RoadMarking_SpeedHump": {
+      "index": 12,
+      "width": 1.2,
+      "height": 0.0,
+      "length": 0.8036859,
+      "opacity": 1.0,
+      "material_customizations": null,
+      "node_indices": {
+        "CURVE_001": 1,
+        "CURVE": 0
+      }
+    }
+  }
+}

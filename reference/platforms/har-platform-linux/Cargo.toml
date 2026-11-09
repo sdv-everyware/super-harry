@@ -1,0 +1,65 @@
+# Copyright 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "har-platform-linux"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["windowed"]
+windowed = ["dep:glutin", "dep:winit", "dep:glutin-winit", "dep:raw-window-handle", "dep:glob"]
+headless = []
+platform-test-support = [ "har-platform-api/platform-test-support", "dep:lazy_static" ]
+memory-profile = [ "memory-stats" ]
+tracing = ["dep:tracing-perfetto"]
+
+[dependencies]
+display_list = { workspace = true }
+external-image = { workspace = true }
+har-gl-context = { workspace = true }
+har-platform-api = { workspace = true }
+har_monitoring = { workspace = true }
+har-types = { workspace = true }
+impeller-renderer = { workspace = true }
+lazy_static = { workspace = true, optional = true }
+log = { workspace = true }
+serde_json = { workspace = true }
+tinyalsa-audio = { workspace = true }
+vehicle-data-scripts = { workspace = true }
+
+glutin = { workspace = true, default-features = false, features = ["x11", "wayland", "egl"], optional = true }
+winit = { workspace = true, default-features = false, features = ["x11", "wayland", "mint"], optional = true }
+glutin-winit = { workspace = true, features = ["x11", "wayland", "egl"], default-features = false, optional = true }
+raw-window-handle = { workspace = true, optional = true }
+chrono = { workspace = true }
+
+v4l2r = "0.0.7"
+nix = "0.29.0"
+glam.workspace = true
+
+#linux - headless and offscreen rendering.
+glob = { workspace = true, default-features = false, optional = true }
+
+# memory-profile
+memory-stats = { workspace = true, optional = true }
+yuv = { workspace = true }
+
+# Tracing dependencies
+tracing-subscriber = { workspace = true }
+tracing-perfetto = { workspace = true, optional = true }
+
+[dev-dependencies]
+once_cell = { workspace = true, default-features = true, optional = false }
+env_logger = { workspace = true, default-features = true, optional = false }

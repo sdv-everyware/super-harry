@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>adas-viz WebGL Demo</title>
+    <style>
+      body { margin: 0; overflow: hidden; background: #333; font-family: sans-serif; }
+      canvas { width: 100vw; height: 100vh; display: block; }
+      #loading {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        color: white;
+      }
+      #controls {
+        position: absolute;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: rgba(0, 0, 0, 0.7);
+        padding: 10px 20px;
+        border-radius: 8px;
+        display: flex;
+        align-items: center;
+        gap: 15px;
+        color: white;
+        z-index: 10;
+      }
+      #play-pause {
+        background: #444;
+        color: white;
+        border: 1px solid #666;
+        padding: 5px 15px;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      #play-pause:hover { background: #555; }
+      #time-slider { width: 400px; }
+      #time-display { font-variant-numeric: tabular-nums; min-width: 60px; text-align: right; }
+    </style>
+  </head>
+  <body>
+    <div id="loading">Loading assets...</div>
+    <div id="controls" style="display: none;">
+      <button id="play-pause">Pause</button>
+      <input type="range" id="time-slider" min="0" max="100" step="0.01" value="0">
+      <span id="time-display">0.00s</span>
+    </div>
+    <canvas id="canvas"></canvas>
+    <script type="module" src="./index.js"></script>
+  </body>
+</html>

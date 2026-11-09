@@ -1,0 +1,187 @@
+#![enable(implicit_some)]
+(
+    geometry_gen_code: "sc_geometry.rs",
+    pixel_test_gen_code: "sc_pixel_tests.rs",
+    device_scaling: 1.0,
+    device_width: 1024,
+    device_height: 720,
+    telltales : [
+        Telltale(
+            name: "HighBeam",
+            img: "telltale/lights/highbeam.png",
+            color: (1.0, 0.0, 0.0, 1.0),
+            x: 756, // value taken from runtime resultant widget location (i.e. not analytically).
+            y: 662, // value also taken from resultant runtime widget location.
+            width: 32,
+            height: 32,
+            debug_img: "telltale/test/highbeam-sc-debug.png",
+        ),
+        Telltale(
+            name: "LowBeam",
+            img: "telltale/lights/lowbeam.png",
+            color: (0.0, 1.0, 0.0, 1.0),
+            x: 792,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+        Telltale(
+            name: "FrontFogLight",
+            img: "telltale/lights/frontfog.png",
+            color: (0.0, 1.0, 1.0, 1.0),
+            x: 828,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+        Telltale(
+            name: "RearFogLight",
+            img: "telltale/lights/rearfog.png",
+            color: (1.0, 0.0, 1.0, 1.0),
+            x: 864,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+        Telltale(
+            name: "PositionLights",
+            img: "telltale/lights/sidelights.png",
+            color: (0.0, 0.0, 1.0, 1.0),
+            x: 900,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+        Telltale(
+            name: "BrakeFailure",
+            img: "telltale/brakes/failure.png",
+            color: (0.0, 0.0, 1.0, 1.0),
+            x: 936,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+        Telltale(
+            name: "ParkingBrake",
+            img: "telltale/brakes/parking.png",
+            color: (0.0, 1.0, 0.0, 1.0),
+            x: 972,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+        Telltale(
+            name: "AntiLockBrakeFailure",
+            img: "telltale/brakes/abs.png",
+            color: (1.0, 0.0, 0.0, 1.0),
+            x: 1008,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+        Telltale(
+            name: "StabilityControl",
+            img: "telltale/stability/failure.png",
+            color: (1.0, 1.0, 0.0, 1.0),
+            background_color: (1.0, 0.0, 0.0, 1.0),
+            x: 1044,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+        Telltale(
+            name: "SeatBelt",
+            img: "telltale/seatbelt/seatbelt.png",
+            color: (0.0, 1.0, 1.0, 1.0),
+            x: 1080,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+        Telltale(
+            name: "Airbag",
+            img: "telltale/airbag/driver.png",
+            color: (1.0, 1.0, 0.0, 1.0),
+            x: 1116,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+        Telltale(
+            name: "LowTirePressure",
+            img: "telltale/tpms/warning.png",
+            color: (1.0, 0.0, 1.0, 1.0),
+            x: 1152,
+            y: 662,
+            width: 32,
+            height: 32
+        ),
+    ],
+    lateral_control_indicator: LateralControlIndicator(
+        name: "LateralControlIndicator",
+        img: "car_ui/autosteer_indicator.png",
+        color: (1.0, 0.0, 1.0, 1.0),
+        x: 1340,
+        y: 620,
+        width: 74,
+        height: 74,
+    ),
+    cruise_indicator: CruiseIndicator(
+        name: "CruiseIndicator",
+        img: "car_ui/cruise_speed.png",
+        color: (1.0, 0.0, 1.0, 1.0),
+        x: 1331,
+        y: 321,
+        width: 80,
+        height: 94,
+    ),
+    road_scene: RoadScene(
+        name: "CarViz",
+        // The bounding box for the entire carviz display
+        x: 709,
+        y: 133,
+        width: 512,
+        height: 512,
+
+        // Marks pixels as being front collision warnings
+        // Detection of FCW is therefore a fucntion of a pixel having
+        // 1) the correct alpha value
+        // 2) A hue within the parameters below
+        // TODO: we need to be able to set this to specific values/patterns
+        front_collision_alpha_mark: 127, // maps to an alpha value of 0.5
+
+        // The Color and hue variance of detected front collision warnings.
+        // Specify the basic color we're looking for, and then a variance.
+        // The variance is how much the color hue (when color is converted to HSV)
+        // can vary and still be acceptable.
+        front_collision_color: (255, 0, 0), // Base color to detect, RGB
+        front_collision_hue_variance: 0.01, // at runtime we convert to HSV, and similar colors have H +/- this variance.
+        front_collision_sat_variance: 0.25, // at runtime we convert to HSV, and similar colors have H +/- this variance.
+
+        // Similar parameters to detect lateral control indicators in the 3D roadscene.
+        lateral_control_alpha_mark: 64,
+        lateral_control_color: (40, 184, 245), // Base color to detect, RGB (40, 184, 245) -> (0.15, 0.72, 0.96),
+        lateral_control_hue_variance: 0.01, // at runtime we convert to HSV, and similar colors have H +/- this variance.
+        lateral_control_sat_variance: 0.25, // at runtime we convert to HSV, and similar colors have H +/- this variance.
+
+        // Minimum number of marked, connected pixels with correct hue to detect a target
+        // min_count: 10,
+
+        // Minimum size of marked, connected, correcly hued pixels which qualify
+        // as a valid front colision warning
+        //min_target_height: 10,
+        //min_target_width: 10,
+
+    ),
+    prnd: PRND(
+        name: "PRND",
+        x: 1480,
+        y: 660,
+        width: 87,
+        height: 19,
+        p: "safety_critical/prnd_p.png",
+        r: "safety_critical/prnd_r.png",
+        n: "safety_critical/prnd_n.png",
+        d: "safety_critical/prnd_d.png",
+    ),
+)

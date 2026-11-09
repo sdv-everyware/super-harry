@@ -1,0 +1,108 @@
+# Copyright 2025 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "harry-app"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "harry-app"
+path = "src/main.rs"
+
+[[bin]]
+name = "safety-design-compiler"
+path = "src/compiler-main.rs"
+
+[features]
+# Enable linux build by default
+default = ["harry-windowed"]
+
+harry-windowed = ["harry-app-platform-specific/windowed", "user-input-evdev"]
+harry-tracing = ["harry-app-platform-specific/tracing", "har_monitoring/tracing"]
+harry-android = ["impeller-renderer/flip-canvas", "harry-app-platform-specific/sharedlib-looper", "harry-app-platform-specific/tracing-android"]
+# TODO(b/430649021): Add back "harry-app-platform-specific/tracing-android" after fixing the libandroid.so dependency.
+harry-sdv = ["impeller-renderer/flip-canvas", "harry-app-platform-specific/sdv", "user-input-evdev"]
+# Developer/debugging features
+developer-mode = []
+flip-canvas = ["impeller-renderer/flip-canvas"]
+emulate-driverui-connection = ["impeller-renderer/debug-background", "har-platform-api/emulate-driverui-connection"]
+driverui-grpc = []
+ego-car = [ "gl", "gl-helpers", "har-gl-context", "harry-app-core/ego-car", "har-adas-viz" ]
+memory-profile = [ "har-platform-linux/memory-profile" ]
+# Whether to run additional threads which monitor and log potential health issues.
+health-monitoring = []
+# Whether to use data stream from emulated camera devices.
+use-emulated-camera = ["emulated-camera", "harry-app-core/use-emulated-camera"]
+# Evdev based user input service
+user-input-evdev = ["dep:har-user-input-evdev"]
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+android_logger = { workspace = true }
+customizations = { workspace = true }
+dc_bundle = { workspace = true }
+har-audio = { workspace = true }
+har-log = { workspace = true }
+harry-control-api = { workspace = true }
+har-platform-api = { workspace = true }
+har-platform-linux = { workspace = true, optional = true }
+har-types = { workspace = true }
+harry = { workspace = true }
+harry-app-platform-specific = { workspace = true, default-features = false}
+harry-app-utils = { workspace = true }
+harry-app-i18n = { workspace = true }
+harry-app-core = { workspace = true, features = ["health-monitoring"] }
+harry-animation = {workspace = true}
+har-ui-model-derive = { workspace = true }
+har-user-input-evdev = {workspace = true, optional = true}
+image = { workspace = true , default-features = false, features = ["png"] }
+impeller-renderer = { workspace = true }
+log = { workspace = true }
+log-panics = { workspace = true, features = ["with-backtrace"] }
+har_monitoring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+simple_logger = { workspace = true }
+squoosh = { workspace = true }
+task_scheduler = { workspace = true }
+clap = { workspace = true, features = ["derive"]}
+
+# For GRPC
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# ego-car
+gl = { workspace = true, optional = true }
+gl-helpers = { workspace = true , optional = true }
+har-gl-context = { workspace = true, optional = true }
+har-adas-viz = { workspace = true, optional = true }
+
+# camera emulation / test pattern generator
+emulated-camera = { workspace = true, optional = true }
+
+# Force indirect dependency "time" to pinned version
+# This fixes build breakage with rustc v1.84.1
+time = { workspace = true }
+
+# Tracing dependencies
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(not(soong))'.dependencies]
+harry-tonic-server = {workspace = true}
+
+[dev-dependencies]
+mockall.workspace = true

@@ -1,0 +1,82 @@
+// Copyright (C) 2026 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_defaults {
+    name: "har_cv@rust_defaults",
+    crate_name: "har_cv",
+    rustlibs: [
+        "libanyhow",
+        "liblog_rust",
+        "libserde",
+        "libimage",
+        "libserde_json",
+        "libhar_screencap",
+        "libhar_correlation_filter_algorithm",
+        "libhar_telltale_algorithm_interface",
+    ],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    product_available: true,
+    vendor_available: true,
+    min_sdk_version: "29",
+    host_supported: true,
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+    ],
+}
+
+rust_library {
+    name: "libhar_cv",
+    defaults: ["har_cv@rust_defaults"],
+    srcs: ["src/lib.rs"],
+    host_supported: true,
+}
+
+rust_binary {
+    name: "har_cv_test_harness",
+    defaults: ["har_cv@rust_defaults"],
+    srcs: ["src/bin/test_harness.rs"],
+    rustlibs: [
+        "libhar_cv",
+    ],
+    host_supported: true,
+}
+
+rust_test {
+    name: "har_cv_test",
+    defaults: ["har_cv@rust_defaults"],
+    srcs: ["tests/robustness.rs"],
+    test_suites: [
+        "automotive-sdv-tests",
+        "general-tests",
+    ],
+    test_options: {
+        unit_test: true,
+    },
+    data: [
+        "test_data/*",
+    ],
+    host_supported: true,
+    rustlibs: [
+        "libhar_cv",
+    ],
+}

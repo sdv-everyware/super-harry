@@ -1,0 +1,95 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_defaults {
+    name: "libharry_app_utils_defaults",
+    crate_name: "harry_app_utils",
+    srcs: ["src/lib.rs"],
+    vendor_available: true,
+    rustlibs: [
+        "libdc_bundle",
+        "libdisplay_list",
+        "libhar_platform_api",
+        "libharry",
+        "libimpeller_renderer",
+        "liblog_rust",
+        "libsquoosh",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    min_sdk_version: "29",
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+rust_library {
+    name: "libharry_app_utils",
+    defaults: ["libharry_app_utils_defaults"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+filegroup {
+    name: "harry_app_utils_test_data",
+    srcs: ["data/*"],
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+rust_test {
+    name: "libharry_app_utils_tests",
+    defaults: ["libharry_app_utils_defaults"],
+    rustlibs: ["libharry_app_utils"],
+    data: [":harry_app_utils_test_data"],
+    test_suites: [
+        "general-tests",
+        "display-safety-unit-tests",
+    ],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}

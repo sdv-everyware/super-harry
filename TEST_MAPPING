@@ -1,0 +1,132 @@
+// go/keep-sorted start
+{
+  "display_safety_host_presubmit": [
+    {
+      "name": "ds_toolkit_tests",
+      "host": true
+    },
+    {
+      "name": "harry_animation_tests",
+      "host": true
+    },
+    {
+      "name": "harry_test",
+      "host": true
+    },
+    {
+      "name": "impeller_renderer_tests",
+      "host": true
+    },
+    {
+      "name": "ktx_utils_test",
+      "host": true
+    },
+    {
+      "name": "libasset_manager_tests",
+      "host": true
+    },
+    {
+      "name": "libcustomizations_tests",
+      "host": true
+    },
+    {
+      "name": "libderive_customizations_tests",
+      "host": true
+    },
+    {
+      "name": "libexternal_image_tests",
+      "host": true
+    },
+    {
+      "name": "libhar_audio_tests",
+      "host": true
+    },
+    {
+      "name": "libhar_layout_tests",
+      "host": true
+    },
+    {
+      "name": "libhar_monitoring_tests",
+      "host": true
+    },
+    {
+      "name": "libhar_platform_api_tests",
+      "host": true
+    },
+    {
+      "name": "libhar_types_tests",
+      "host": true
+    },
+    {
+      "name": "libhar_user_input_evdevtests",
+      "host": true
+    },
+    {
+      "name": "libhar_utils_test",
+      "host": true
+    },
+    {
+      "name": "libharry_app_core_tests",
+      "host": true
+    },
+    {
+      "name": "libharry_app_i18n_tests",
+      "host": true
+    },
+    {
+      "name": "libsquoosh_tests",
+      "host": true
+    },
+    {
+      "name": "libtinyalsa_audio_tests",
+      "host": true
+    },
+    {
+      "name": "task_scheduler_test",
+      "host": true
+    }
+  ],
+  "display_safety_host_postsubmit": [],
+  "display_safety_sdv_media_presubmit": [
+    {
+      "name": "har_gl_context_tests"
+    },
+    {
+      "name": "har_looper_headless_tests"
+    },
+    {
+      "name": "har_safety_monitor_test"
+    },
+    {
+      "name": "har_screencap_test"
+    },
+    {
+      "name": "har_sdv_service_bundles_integration_tests"
+    },
+    {
+      "name": "har_sdv_service_monitoring_test"
+    },
+    {
+      "name": "impeller_renderer_tests"
+    },
+    {
+      "name": "libhar_sdv_service_bundle_common_tests"
+    },
+    {
+      "name": "libhar_sdv_service_bundle_tests"
+    },
+    {
+      "name": "libhar_sdv_vehicle_data_publisher_service_bundle_tests"
+    },
+    {
+      "name": "libhar_tracing_common_tests"
+    },
+    {
+      "name": "libharry_app_utils_tests"
+    }
+  ],
+  "display_safety_sdv_media_postsubmit": [],
+  "display_safety_sdv_ivi_presubmit": [],
+  "display_safety_sdv_ivi_postsubmit": []
+}
+// go/keep-sorted end

@@ -1,0 +1,14 @@
+{
+  "instances": [
+    {
+      "disk": {
+        "default_build": "@ab/87654321/custom_media_target"
+      }
+    },
+    {
+      "disk": {
+        "default_build": "@ab/12345678/custom_ivi_target"
+      }
+    }
+  ]
+}

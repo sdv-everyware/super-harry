@@ -1,0 +1,57 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package monitoring;
+
+// Identifier for a unique renderer in HAR.
+message RendererId {
+  oneof id {
+    // Internal HAR Display ID.
+    uint32 display_id = 1;
+    // External context renderer.
+    string external_context = 2;
+  }
+}
+
+// Performance monitoring stats for a single renderer.
+message RendererPerformanceReport {
+  // Identifier for the renderer metrics apply for
+  RendererId renderer_id = 1;
+
+  // Number of actual frames rendered per second (over the previous 3
+  // seconds).
+  float actual_frames_per_second = 2;
+
+  // 95th percentile latency, from creating a displaylist until the frame is
+  // rendered.
+  uint64 approx_95_percentile_latency_millis = 3;
+
+  // Millis of application runtime until the first frame was rendered.
+  map<string, uint64> first_frame_rendered_millis = 4;
+
+  // Effective frame rate (calculated by inverting the average time taken to
+  // render each frame over the last 3 seconds).
+  float effective_frame_rate = 5;
+
+  // Effective 1 percent low frame rate over the past 3 seconds.
+  float effective_one_percent_low_frame_rate = 6;
+}
+
+// Performance monitoring stats for the core Harry looper
+message HarryLooperPerformanceReport {
+  // Frames rendered per second (over the last 3 seconds).
+  float actions_per_second = 1;
+}

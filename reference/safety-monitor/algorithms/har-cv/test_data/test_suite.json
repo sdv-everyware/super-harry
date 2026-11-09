@@ -1,0 +1,42 @@
+{
+  "scenes": [
+    {
+      "name": "ABS Ideal",
+      "background": "bg_3d_cockpit.png",
+      "telltales": [
+        {
+          "name": "telltale/abs",
+          "template_path": "abs.png",
+          "x": 100,
+          "y": 100,
+          "opacity": 1.0,
+          "cv_task": {
+            "ColorCheck": {
+              "expected_rgba": [255, 191, 0, 255],
+              "tolerance": 50
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ABS Faded on 3D",
+      "background": "bg_3d_cockpit.png",
+      "telltales": [
+        {
+          "name": "telltale/abs",
+          "template_path": "abs.png",
+          "x": 200,
+          "y": 150,
+          "opacity": 0.4,
+          "cv_task": {
+            "ColorCheck": {
+              "expected_rgba": [255, 191, 0, 255],
+              "tolerance": 150
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

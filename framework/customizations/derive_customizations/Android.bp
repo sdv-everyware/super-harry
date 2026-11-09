@@ -1,0 +1,66 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_proc_macro {
+    name: "libderive_customizations",
+    crate_name: "derive_customizations",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: [
+        "libdarling",
+        "libproc_macro2",
+        "libquote",
+        "libsyn",
+    ],
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}
+
+// Test target for the helper library
+// We compile src/macro_impl.rs as a separate crate here (customizations_macro_impl)
+// to test the internal logic without involving the proc_macro! entry points in lib.rs,
+// which a rust_test_host target cannot handle directly.
+rust_test_host {
+    name: "libderive_customizations_tests",
+    crate_name: "customizations_macro_impl",
+    srcs: ["src/macro_impl.rs"],
+    rustlibs: [
+        "libdarling",
+        "libproc_macro2",
+        "libquote",
+        "libsyn",
+    ],
+    test_suites: ["general-tests"],
+    auto_gen_config: true,
+    edition: "2021",
+    target: {
+        // Disable these tests when building for device targets.
+        linux_musl: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}

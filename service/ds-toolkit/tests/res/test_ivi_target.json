@@ -1,0 +1,17 @@
+{
+  "common": {
+    "host_package": "/placeholder/android_build_top/out/host/linux-x86"
+  },
+  "instances": [
+    {
+      "disk": {
+        "default_build": "/placeholder/android_build_top/out/target/product/sdv_har_cf"
+      }
+    },
+    {
+      "disk": {
+        "default_build": "/placeholder/android_build_top/out/target/product/custom_ivi_target"
+      }
+    }
+  ]
+}

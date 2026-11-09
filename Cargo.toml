@@ -1,0 +1,255 @@
+# Copyright (C) 2024 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[workspace]
+resolver = "2"
+
+members = [
+    "framework/api/har-platform-api",
+    "framework/api/har-types",
+    "framework/asset-manager",
+    "framework/audio/har-audio",
+    "framework/customizations",
+    "framework/graphics/external-image",
+    "framework/graphics/har-gl-context",
+    "framework/graphics/impeller",
+    "framework/graphics/impeller-renderer",
+    "framework/graphics/impeller-rs-bindgen",
+    "framework/harry",
+    "framework/harry-animation",
+    "reference/harry-app-core",
+    "framework/har-monitoring",
+    "framework/har-utils",
+    "reference/i18n/harry-app-i18n",
+    "reference/i18n/i18n-protos",
+    "framework/task-scheduler",
+    "reference/platforms/har-log",
+    "reference/platforms/har-platform-android",
+    "reference/platforms/har-platform-linux",
+    "reference/platforms/harry-app-platform-specific",
+    "reference/audio/tinyalsa-audio",
+    "reference/audio/tinyalsa-rs",
+    "reference/camera/emulated-camera",
+    "reference/graphics/gl-helpers",
+    "reference/harry-app",
+    "reference/harry-app-utils",
+    "reference/vehicle-data-scripts",
+    "reference/har-adas-viz",
+    "reference/har-adas-viz/adas-renderer",
+    "reference/har-adas-viz/viz-framework",
+    "reference/har-adas-viz/viz-macros",
+    "reference/har-adas-viz/oem-signals-reference",
+    "reference/har-adas-viz/viz-variant-base",
+    "reference/har-user-input-evdev",
+    "reference/harry-control-api",
+    "reference/harry-vehicle-data-grpc",
+    "reference/harry-tonic-server",
+    "utils/asset-manager-cli",
+    "utils/figma-utils",
+    "utils/gauge-test",
+    "utils/gui-playground-app",
+    "utils/har-platform-tests",
+    "utils/har-rendering-parity",
+    "utils/human-readable-report-generator",
+    "utils/harry-rpc-client",
+    "utils/ktx-utils",
+    "utils/list-test-app",
+    "utils/transfer-localizations",
+    "utils/variable-density-analyzer",
+    "utils/adas-viz-web",
+]
+
+# If no targets or features are specified, we only build the default `harry-app` and its dependencies.
+# This will only build direct linux dependencies of this application.
+# Default Members also contain crates with examples, so that `cargo run --example example-name` works
+default-members = [
+    "framework/audio/har-audio",
+    "framework/graphics/har-gl-context",
+    "framework/harry",
+    "framework/task-scheduler",
+    "reference/audio/tinyalsa-audio",
+    "reference/audio/tinyalsa-rs",
+    "reference/har-user-input-evdev",
+    "reference/harry-app",
+    "reference/platforms/har-platform-linux",
+    "utils/asset-manager-cli",
+    "utils/figma-utils",
+    "utils/har-rendering-parity",
+    "utils/human-readable-report-generator",
+    "utils/transfer-localizations",
+    "utils/harry-rpc-client",
+    "utils/variable-density-analyzer",
+]
+
+[profile.release] # https://github.com/johnthagen/min-sized-rust
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = 'abort'
+
+[workspace.metadata.vet]
+store = { path = './supply-chain/cargo_vendor/audits' }
+
+# Dependency versions managed centralized across the workspace to not depend on different versions of the same crates.
+# Crates within the workspace can inherit these by specifying `crate.workspace = true`, e.g. `figma_import.workspace = true`.
+# see: https://doc.rust-lang.org/cargo/reference/workspaces.html#the-dependencies-table
+[workspace.dependencies]
+android_logger =                                 { version = "0.13" }
+assert_matches =                                 { version = "1.5.0" }
+autocxx =                                        { version = "0.26" }
+autocxx-build =                                  { version = "0.26.0" }
+bindgen =                                        { version = "0.69.4" }
+bincode =                                        { version = "1.3" }
+bitflags =                                       { version = "2.10.0" }
+byteorder =                                      { version = "1.5" }
+cc =                                             { version = "1.0" }
+chrono =                                         { version = "0.4.24" }
+clap =                                           { version = "4.1.8", features = ["derive"] }
+clap_v2 =                                        { package = "clap", version = "2.33" }
+clap_derive =                                    { version = "4.2.0" }
+comrak =                                         { version = "0.10" }
+console_error_panic_hook =                       { version = "0.1" }
+ctrlc =                                          { version = "3.4.2" }
+cty =                                            { version = "0.2.2" }
+cxx =                                            { version = "1.0.78" }
+darling =                                        { version = "0.20" }
+drm =                                            { version = "0.11.0" }
+env_logger =                                     { version = "0.10.0" }
+evdev =                                          { version = "0.13.2" }
+femtovg =                                        { version = "0.3", default-features = false }
+gbm =                                            { version = "0.14.0", default-features = false }
+gl =                                             { version = "0.14.0" }
+glam =                                           { version = "0.32.0" }
+glob =                                           { version = "0.3.1", default-features = false }
+glow =                                           { version = "0.16.0" }
+glutin =                                         { version = "0.30.8", default-features = false}
+glutin-winit =                                   { version = "0.3.0", default-features = false}
+hound =                                          { version = "3.5.1" }
+image =                                          { version = "0.25.5", default-features = false }
+js-sys =                                         { version = "0.3" }
+khronos-egl =                                    { version = "6.0.0" }
+lazy_static =                                    { version = "1.5.0" }
+libc =                                           { version = "0.2.153" }
+libloading =                                     { version = "0.8.1" }
+log =                                            { version = "0.4.17" }
+log-panics =                                     { version = "2.1.0" }
+memory-stats =                                   { version = "1.0.0" }
+miette =                                         { version = "5" }
+mockall =                                        { version = "0.12.1" }
+lyon_tessellation =                              { version = "1.0.16" }
+num_cpus =                                       { version = "1.0" }
+once_cell =                                      { version = "1.18.0" }
+proc-macro2 =                                    { version = "1.0.106" }
+prost =                                          { version = "0.11.9" }
+prost-build =                                    { version = "0.11.9"}
+protobuf =                                       { version = "3.7.2" }
+protobuf-codegen =                               { version = "3.7.2" }
+quick-xml =                                      { version = "0.23.0-alpha3" }
+quote =                                          { version = "1.0.44" }
+rand =                                           { version = "0.8.5" }
+raw-window-handle =                              { version = "0.5.0" }
+rayon =                                          { version = "1.11.0" }
+regex =                                          { version = "1.5.5" }
+rustix =                                         { version = "0.38.44", default-features = false }
+scoped_threadpool =                              { version = "0.1.9" }
+sequential-test =                                { version = "0.2.4" }
+serde =                                          { version = "1.0.209" }
+serde_bytes =                                    { version = "0.11.12" }
+serde_json =                                     { version = "1.0.108" }
+sha2 =                                           { version = "0.10.6" }
+simple_logger =                                  { version = "4.3.3" }
+smallvec =                                       { version = "1.15.1" }
+syn =                                            { version = "2.0.117" }
+taffy =                                          { version = "0.7.7", default-features = false, features = ["std", "taffy_tree", "flexbox", "content_size", "block_layout", "grid"] }
+tar =                                            { version = "0.4" }
+tera =                                           { version = "1.19.1" }
+thread-priority =                                { version = "2.1.0" }
+time =                                           { version = "0.3.37" }
+timer =                                          { version = "0.2.0" }
+tokio =                                          { version = "1.0" }
+tokio-stream =                                   { version = "0.1" }
+tonic =                                          { version = "0.9.2" }
+tonic-build =                                    { version = "0.9.2" }
+tonic-reflection =                               { version = "0.9.2" }
+tracing =                                        { version = "0.1.40" }
+tracing_android_trace =                          { version = "0.1.1" }
+tracing-perfetto =                               { version = "0.1.1" }
+tracing-subscriber =                             { version = "0.3.18", default-features = false, features = ["std", "fmt", ] }
+ureq =                                           { version = "2" }
+url =                                            { version = "2.4.1" }
+wasm-bindgen =                                   { version = "0.2.114" }
+wasm-bindgen-futures =                           { version = "0.4.64" }
+wasm-bindgen-test =                              { version = "0.3.64" }
+wasmtimer =                                      { version = "0.4.0" }
+web-sys =                                        { version = "0.3" }
+uuid =                                           { version = "1.10.0" }
+winit =                                          { version = "0.28.1", default-features = false }
+tempfile =                                       { version = "3.3.0" }
+thiserror =                                      { version = "2.0.17" }
+yuv =                                            { version = "0.8.8", features = ["rdp"] }
+
+# Harry workspace crates
+asset-manager =                                  { path = "framework/asset-manager" }
+customizations =                                 { path = "framework/customizations" }
+derive_customizations =                          { path = "framework/customizations/derive_customizations" }
+display_list =                                   { path = "framework/display_list" }
+external-image =                                 { path = "framework/graphics/external-image" }
+emulated-camera =                                { path = "reference/camera/emulated-camera" }
+gl-helpers =                                     { path = "reference/graphics/gl-helpers" }
+har-audio =                                      { path = "framework/audio/har-audio" }
+har-adas-viz =                                   { path = "reference/har-adas-viz" }
+adas-renderer =                                  { path = "reference/har-adas-viz/adas-renderer" }
+viz-framework =                                  { path = "reference/har-adas-viz/viz-framework" }
+viz-macros =                                     { path = "reference/har-adas-viz/viz-macros" }
+oem-signals-reference =                          { path = "reference/har-adas-viz/oem-signals-reference" }
+viz-variant-base =                               { path = "reference/har-adas-viz/viz-variant-base" }
+har-gl-context =                                 { path = "framework/graphics/har-gl-context" }
+har-looper-headless =                            { path = "reference/platforms/har-looper-headless" }
+har-platform-android =                           { path = "reference/platforms/har-platform-android" }
+har-platform-api =                               { path = "framework/api/har-platform-api" }
+har-platform-linux =                             { path = "reference/platforms/har-platform-linux" }
+har-types =                                      { path = "framework/api/har-types" }
+har-ui-model-derive =                            { path = "framework/derive/har-ui-model-derive" }
+har-utils =                                      { path = "framework/har-utils" }
+har-layout =                                     { path = "framework/har-layout" }
+harry =                                          { path = "framework/harry" }
+harry-animation =                                { path = "framework/harry-animation" }
+harry-app-i18n =                                 { path = "reference/i18n/harry-app-i18n" }
+harry-app-platform-specific =                    { path = "reference/platforms/harry-app-platform-specific", default-features = false }
+harry-app-utils =                                { path = "reference/harry-app-utils" }
+harry-app-core =                                 { path = "reference/harry-app-core" }
+harry-control-api =                              { path = "reference/harry-control-api" }
+harry-tonic-server =                             { path = "reference/harry-tonic-server" }
+harry-vehicle-data-grpc =                        { path = "reference/harry-vehicle-data-grpc" }
+i18n-protos =                                    { path = "reference/i18n/i18n-protos" }
+impeller =                                       { path = "framework/graphics/impeller" }
+impeller-renderer =                              { path = "framework/graphics/impeller-renderer" }
+impeller-rs-bindgen =                            { path = "framework/graphics/impeller-rs-bindgen" }
+ktx-utils =                                      { path = "utils/ktx-utils" }
+har_monitoring =                                 { path = "framework/har-monitoring" }
+squoosh =                                        { path = "framework/squoosh" }
+task_scheduler =                                 { path = "framework/task-scheduler" }
+tinyalsa-audio =                                 { path = "reference/audio/tinyalsa-audio" }
+tinyalsa-rs =                                    { path = "reference/audio/tinyalsa-rs" }
+vehicle-data-scripts =                           { path = "reference/vehicle-data-scripts" }
+har-user-input-evdev =                           { path = "reference/har-user-input-evdev" }
+har-log =                                        { path = "reference/platforms/har-log" }
+adas-viz-web =                                   { path = "utils/adas-viz-web" }
+
+# Crates imported from sources other than crates.io
+dc_bundle =    { git = "https://github.com/google/automotive-design-compose.git" , tag = "v0.37.1"}
+figma_import = { git = "https://github.com/google/automotive-design-compose.git", tag = "v0.37.1"}
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(soong)'] }

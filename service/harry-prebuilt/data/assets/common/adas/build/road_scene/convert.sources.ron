@@ -1,0 +1,103 @@
+#![enable(implicit_some)]
+(
+    sources : [
+        GLTF ( file: "build/road_scene/google_car/google_car.glb", name: "EGO", width: 2.2, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/vehicles/generic-car.glb", name: "Car", width: 2.13, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/vehicles/suv.glb", name: "SUV", width: 2.06, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/vehicles/generic-truck.glb", name: "Truck", width: 2.3, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/vehicles/pedestrian.glb", name: "Pedestrian", width: 0.4, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/vehicles/generic-car.glb", name: "Bicycle", width: 0.25, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/vehicles/generic-car.glb", name: "Motorcycle", width: 0.25, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/vehicles/pickup-truck.glb", name: "PickupTruck", width: 1.89, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/vehicles/generic-car.glb", name: "Unidentified", width: 2.1, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+
+        GLTF ( file: "build/road_scene/road_markings/bike.glb", name: "RoadMarking_Bike", width: 1.2, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/bike-detector.glb", name: "RoadMarking_BikeDetector", width: 1.2, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/hov.glb", name: "RoadMarking_HighOccupancyVehicle", width: 1.2, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/merge-left.glb", name: "RoadMarking_MergeLeft", width: 1.2, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/merge-right.glb", name: "RoadMarking_MergeRight", width: 1.2, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/railroad-crossing.glb", name: "RoadMarking_RailroadCrossing", width: 1.5, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/speed-hump.glb", name: "RoadMarking_SpeedHump", width: 1.2, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/straight.glb", name: "RoadMarking_Straight", width: 0.8, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/straight-or-turn-left.glb", name: "RoadMarking_StraightOrLeftTurn", width: 1.3, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/straight-or-turn-right.glb", name: "RoadMarking_StraightOrRightTurn", width: 1.3, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/turn-left.glb", name: "RoadMarking_LeftTurn", width: 1.3, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/turn-right.glb", name: "RoadMarking_RightTurn", width: 1.3, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/yield.glb", name: "RoadMarking_Yield", width: 1.2, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF ( file: "build/road_scene/road_markings/yield.glb", name: "RoadMarking_YieldLine", width: 1.2, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+
+        GLTF ( file: "build/road_scene/static_objects/traffic_light.glb", name: "TrafficLight", width: 0.4, material_customizations: None, node_customizations: None, opacity: 1.0 ),
+        GLTF (
+            file: "build/road_scene/static_objects/traffic_light.glb",
+            name: "TrafficLightRed",
+            width: 0.4,
+            material_customizations:
+                [
+                    ConvertFilesMaterialCustomization (
+                        name: "Bloom-Red",
+                        uniforms: [
+                            BaseColorFactor((1.0, 0.0, 0.0, 1.0)),
+                            EmissiveFactor((1.0, 0.0, 0.0)),
+                        ]
+                    ),
+                    ConvertFilesMaterialCustomization (
+                        name: "Glass-Red",
+                        uniforms: [
+                            BaseColorFactor((1.0, 0.0, 0.0, 1.0)),
+                            EmissiveFactor((1.0, 0.0, 0.0)),
+                        ]
+                    ),
+                ],
+            node_customizations: None,
+            opacity: 1.0
+        ),
+        GLTF (
+            file: "build/road_scene/static_objects/traffic_light.glb",
+            name: "TrafficLightAmber",
+            width: 0.4,
+            material_customizations:
+                [
+                    ConvertFilesMaterialCustomization (
+                        name: "Bloom-Amber",
+                        uniforms: [
+                            BaseColorFactor((1.0, 0.5, 0.0, 1.0)),
+                            EmissiveFactor((1.0, 0.5, 0.0)),
+                        ]
+                    ),
+                    ConvertFilesMaterialCustomization (
+                        name: "Glass-Amber",
+                        uniforms: [
+                            BaseColorFactor((1.0, 0.5, 0.0, 1.0)),
+                            EmissiveFactor((1.0, 0.5, 0.0)),
+                        ]
+                    ),
+                ],
+            node_customizations: None,
+            opacity: 1.0
+        ),
+        GLTF (
+            file: "build/road_scene/static_objects/traffic_light.glb",
+            name: "TrafficLightGreen",
+            width: 0.4,
+            material_customizations:
+                [
+                    ConvertFilesMaterialCustomization (
+                        name: "Bloom-Green",
+                        uniforms: [
+                            BaseColorFactor((0.0, 1.0, 0.0, 1.0)),
+                            EmissiveFactor((0.0, 1.0, 0.0)),
+                        ]
+                    ),
+                    ConvertFilesMaterialCustomization (
+                        name: "Glass-Green",
+                        uniforms: [
+                            BaseColorFactor((0.0, 1.0, 0.0, 1.0)),
+                            EmissiveFactor((0.0, 1.0, 0.0)),
+                        ]
+                    ),
+                ],
+            node_customizations: None,
+            opacity: 1.0,
+        ),
+    ],
+)

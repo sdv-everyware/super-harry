@@ -1,0 +1,83 @@
+{
+  "static_ui_elements": [
+    {
+      "x": 72,
+      "y": 674,
+      "width": 45,
+      "height": 45,
+      "name": "cluster/telltale/no-seatbelt"
+    },
+    {
+      "x": 267,
+      "y": 674,
+      "width": 45,
+      "height": 45,
+      "name": "cluster/telltale/abs"
+    },
+    {
+      "x": 202,
+      "y": 674,
+      "width": 45,
+      "height": 45,
+      "name": "cluster/telltale/airbag"
+    },
+    {
+      "x": 137,
+      "y": 674,
+      "width": 45,
+      "height": 45,
+      "name": "cluster/telltale/low-tire-pressure"
+    },
+    {
+      "x": 332,
+      "y": 674,
+      "width": 45,
+      "height": 45,
+      "name": "cluster/telltale/brake"
+    },
+    {
+      "x": 397,
+      "y": 674,
+      "width": 45,
+      "height": 45,
+      "name": "cluster/telltale/traction"
+    },
+    {
+      "x": 1810,
+      "y": 674,
+      "width": 45,
+      "height": 45,
+      "name": "cluster/telltale/lowbeam"
+    },
+    {
+      "x": 1727,
+      "y": 674,
+      "width": 45,
+      "height": 45,
+      "name": "cluster/telltale/hibeam"
+    },
+    {
+      "x": 1630,
+      "y": 674,
+      "width": 45,
+      "height": 45,
+      "name": "cluster/telltale/park-lights"
+    },
+    {
+      "x": 1555,
+      "y": 674,
+      "width": 45,
+      "height": 45,
+      "name": "cluster/telltale/fog-lights"
+    }
+  ],
+  "screen": {
+    "width": 1920,
+    "height": 720,
+    "display": 1
+  },
+  "build": {
+    "figma_document_id": "12345",
+    "design_compiler_version": "0.1.0"
+  }
+}

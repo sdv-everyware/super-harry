@@ -1,0 +1,77 @@
+// Copyright (C) 2025 The Android Open Source Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_binary {
+    name: "har_gauge_test",
+    crate_root: "src/main.rs",
+    srcs: [
+        "src/*.rs",
+        "data/*.otf",
+    ],
+    use_expansive_default_srcs: false,
+    rustlibs: [
+        "libcustomizations",
+        "libglob",
+        "libhar_user_input_evdev",
+        "libhar_platform_api",
+        "libharry",
+        "libharry_app_platform_specific",
+        "libharry_app_utils",
+        "libimage",
+        "liblog_rust",
+        "libhar_log",
+        "libhar_monitoring",
+        "libclap",
+        "libtracing",
+        "libhar_types",
+        "libharry_animation",
+        "libimpeller_renderer",
+        "libcustomizations",
+        "libtask_scheduler",
+        "libtokio",
+        "libtinyalsa_audio",
+        "libchrono",
+        "libserde",
+        "libserde_json",
+        "libtask_scheduler",
+        "libhar_grpc_services",
+    ],
+    proc_macros: [
+        "libderive_customizations",
+        "libhar_ui_model_derive",
+        "libclap_derive",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    vendor_available: true,
+    min_sdk_version: "29",
+    prefer_rlib: true,
+    ld_flags: ["-Wl,--no-as-needed"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}

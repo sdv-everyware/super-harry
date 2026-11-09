@@ -1,0 +1,17 @@
+{
+  "common": {
+    "host_package": "out/host/linux-x86"
+  },
+  "instances": [
+    {
+      "disk": {
+        "default_build": "out/target/product/sdv_har_cf"
+      }
+    },
+    {
+      "disk": {
+        "default_build": "out/target/product/sdv_ivi_cf"
+      }
+    }
+  ]
+}

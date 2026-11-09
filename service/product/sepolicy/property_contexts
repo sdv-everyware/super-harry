@@ -1,0 +1,4 @@
+# Property trigger to start har_grpc_service after harry started the GRPC server.
+vendor.harplatform.grpc.started u:object_r:vendor_harplatform_props:s0 exact bool
+# Property trigger to tell the safetymonitor process is ready to accept connections.
+vendor.harplatform.safetymonitor u:object_r:vendor_harplatform_props:s0 exact string

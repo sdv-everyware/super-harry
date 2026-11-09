@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+option java_multiple_files = true;
+// TODO: what is the correct package?
+option java_package = "com.google.harry.grpctest";
+option java_outer_classname = "HeartBeatProto";
+// TODO: What is this?
+option objc_class_prefix = "HLW";
+
+package heartbeat;
+
+// The greeting service definition.
+service HeartBeatService {
+  rpc ImHere (HeartBeatRequest) returns (HeartBeatReply) {}
+}
+
+// The request sends the system uptime millis
+message HeartBeatRequest {
+  uint64 uptime = 1;
+
+  // The source of the heartbeat
+  enum Source {
+    SOURCE_UNKNOWN = 0;
+    SOURCE_ANDROID = 1;
+    SOURCE_INSTRUMENT_CLUSTER = 2;
+    SOURCE_CAMERA_SERVICE = 3;
+  }
+  Source source = 2;
+}
+
+// Response contains something useful
+message HeartBeatReply {
+  int32 status = 1;
+}

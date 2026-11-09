@@ -1,0 +1,17 @@
+{
+  "common": {
+    "host_package": "out/host/linux-x86"
+  },
+  "instances": [
+    {
+      "disk": {
+        "default_build": "out/target/product/sdv_har_cf"
+      }
+    },
+    {
+      "disk": {
+        "default_build": "@ab/P123456/cluster_cf_x86_64_auto_ds-trunk_staging-userdebug"
+      }
+    }
+  ]
+}
