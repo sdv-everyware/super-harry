@@ -41,6 +41,9 @@ use crate::impeller::get_version;
 ///
 /// The general guidance is to create as few contexts as possible (typically
 /// just one) and share them as much as possible.
+///
+/// The default is a context that is not set up yet (a null pointer).
+#[derive(Default)]
 pub struct Context {
     context: ImpellerContext,
 }
@@ -222,12 +225,6 @@ impl Context {
     /// for details.
     pub unsafe fn as_impeller_context(&self) -> ImpellerContext {
         self.context
-    }
-}
-
-impl Default for Context {
-    fn default() -> Self {
-        Self { context: std::ptr::null_mut() }
     }
 }
 
