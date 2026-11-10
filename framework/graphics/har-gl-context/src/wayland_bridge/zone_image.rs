@@ -287,6 +287,21 @@ impl ExternalImage for ZoneImage {
     }
 
     unsafe fn bind_texture_backing(&self) -> Result<(), ImageError> {
+        // The entry points of the binding, in case no context of this crate loaded them in
+        // this process yet (a no-op after the first load).
+        crate::load_gl_entry_points()
+            .map_err(|e| ImageError::Msg(format!("zone {}: {e}", self.tag)))?;
+        // glGetError is sticky: an error the renderer left earlier in the frame would be
+        // reported below as this zone's. Only what the binding itself raises counts.
+        loop {
+            // SAFETY: a context is current (trait contract).
+            let stale = unsafe { gl::GetError() };
+            if stale == gl::NO_ERROR {
+                break;
+            }
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| warn!("zone {}: GL error 0x{stale:X} was pending before the binding", self.tag));
+        }
         match &self.backing {
             Backing::Image(image) => {
                 // SAFETY: the trait contract gives us a current context on the calling thread.
@@ -328,10 +343,6 @@ impl ExternalImage for ZoneImage {
                 } else {
                     data
                 };
-                // The entry points of the upload, in case no context of this crate loaded
-                // them in this process yet (a no-op after the first load).
-                crate::load_gl_entry_points()
-                    .map_err(|e| ImageError::Msg(format!("zone {}: {e}", self.tag)))?;
                 let row_pixels = stride / 4;
                 // SAFETY: the trait contract gives us a current context on the calling thread
                 // with the target texture bound; `data` holds stride * height bytes.
