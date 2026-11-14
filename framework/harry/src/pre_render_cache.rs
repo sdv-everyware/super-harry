@@ -37,7 +37,7 @@ pub type BaselineCache = Arc<Mutex<HashMap<u32, f32>>>;
 pub struct PreRenderCache {
     /// A hash of the `RenderCustomizations` that affect the structure or layout of the view tree.
     /// This includes: `Variant`, `ListCustomization`, which nodes have a `TextContent`,
-    /// `ImageContent`, `ExternalImage`, `NodeSizeOverride`, and `NodePositionOverride`.
+    /// `ImageContent`, `NodeSizeOverride`, and a `DisplayState::Gone`.
     pub last_structural_layout_hash: u64,
 
     /// A hash of the text contents (`TextContent`, also in list items). A text change keeps the
@@ -47,7 +47,7 @@ pub struct PreRenderCache {
 
     /// A hash of the `RenderCustomizations` that only affect the visual display.
     /// This includes: `Visibility`, `Opacity`, `MeterValue`, `BackgroundClear`,
-    /// `Interactive`, and `AnimationOverride`.
+    /// `Interactive`, `AnimationOverride`, `NodePositionOverride` and `ExternalImage`.
     pub last_display_hash: u64,
 
     /// The design tokens and variables used in the last frame.
@@ -159,10 +159,6 @@ pub fn customization_hashes(customizations: &RenderCustomizations) -> Customizat
             v.hash(&mut node_structural_hasher);
             has_structural_layout = true;
         }
-        if let Some(v) = collection.get_external_image_content() {
-            v.hash(&mut node_structural_hasher);
-            has_structural_layout = true;
-        }
         if let Some(v) = collection.get_node_size_override() {
             v.hash(&mut node_structural_hasher);
             has_structural_layout = true;
@@ -222,6 +218,14 @@ pub fn customization_hashes(customizations: &RenderCustomizations) -> Customizat
         }
         if let Some(v) = list_display {
             v.hash(&mut node_display_hasher);
+            has_display = true;
+        }
+        // Display, not structural: only the display list reads an external image (an entry
+        // with its tag, generation.rs); the resolved tree and the layout never do. Hashed as
+        // structural, a zone that came or went built the whole tree again, also in the middle
+        // of an animation.
+        if let Some(v) = collection.get_external_image_content() {
+            v.tag.hash(&mut node_display_hasher);
             has_display = true;
         }
 
@@ -397,10 +401,11 @@ mod tests {
         );
         assert_ne!(compute_customization_hashes(&c_img).0, base_struct);
 
+        // only the display list reads an external image (test_all_display_types)
         let mut c_ext_img = RenderCustomizations::new();
         use customizations::ExternalImageContent;
         c_ext_img.set_external_image("n", ExternalImageContent { tag: "t".into() });
-        assert_ne!(compute_customization_hashes(&c_ext_img).0, base_struct);
+        assert_eq!(compute_customization_hashes(&c_ext_img).0, base_struct);
 
         let mut c_size = RenderCustomizations::new();
         c_size.set_node_size_override("n", NodeSizeOverride::new(Some(1.0), Some(1.0)));
@@ -415,6 +420,17 @@ mod tests {
         let mut c_vis = RenderCustomizations::new();
         c_vis.set_visibility("n", false);
         assert_ne!(compute_customization_hashes(&c_vis).1, base_disp);
+
+        let mut c_ext_img = RenderCustomizations::new();
+        c_ext_img.set_external_image("n", customizations::ExternalImageContent { tag: "t".into() });
+        assert_ne!(compute_customization_hashes(&c_ext_img).1, base_disp);
+        let mut c_other_tag = RenderCustomizations::new();
+        c_other_tag
+            .set_external_image("n", customizations::ExternalImageContent { tag: "u".into() });
+        assert_ne!(
+            compute_customization_hashes(&c_other_tag).1,
+            compute_customization_hashes(&c_ext_img).1
+        );
 
         let mut c_op = RenderCustomizations::new();
         c_op.set_opacity("n", 0.5);
