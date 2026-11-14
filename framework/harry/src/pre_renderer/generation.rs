@@ -709,8 +709,8 @@ impl<'a> PreRenderer<'a> {
 
 /// The hash of what `view` draws: its drawn version (squoosh: drawn style, text, layout
 /// bounds; a new number on every change) and the customizations the display list reads for
-/// it (visibility, opacity, meter value, position, debug outline; a position override of a
-/// picture's own root is outside its picture, so it is not here).
+/// it (visibility, opacity, meter value, external image, position, debug outline; a position
+/// override of a picture's own root is outside its picture, so it is not here).
 fn node_content_hash(
     view: &SquooshView,
     customization: Option<&impl Customized>,
@@ -723,6 +723,7 @@ fn node_content_hash(
     customization.get_opacity().map(f32::to_bits).hash(&mut hasher);
     customization.get_meter_value().map(f32::to_bits).hash(&mut hasher);
     customization.get_background_clear().hash(&mut hasher);
+    customization.get_external_image_content().map(|image| &image.tag).hash(&mut hasher);
     if with_position {
         if let Some(position) = customization.get_node_position_override() {
             position.x().map(f32::to_bits).hash(&mut hasher);

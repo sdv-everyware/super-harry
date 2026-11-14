@@ -24,7 +24,7 @@ use crate::pre_renderer::PreRenderer;
 use customizations::render_customizations::{
     DisplayState, ListCustomization, ListItem, NodeSelector, RenderCustomizations,
 };
-use customizations::{AnimationOverride, AnimationSpec, UpdatePolicy};
+use customizations::{AnimationOverride, AnimationSpec, ExternalImageContent, UpdatePolicy};
 use dc_bundle::definition::NodeQuery;
 use dc_bundle::design_compose_definition::DesignComposeDefinition;
 use dc_bundle::variable::VariableMap;
@@ -272,6 +272,17 @@ impl Run {
         customizations: &RenderCustomizations,
         at_ms: u64,
     ) -> (Vec<String>, UpdatePolicy) {
+        let (dl, next_update) = self.render(customizations, at_ms);
+        (drawn(&dl), next_update)
+    }
+
+    /// Renders a frame with `customizations` at `at_ms` after the start: its display list and
+    /// when it asks for the next frame.
+    fn render(
+        &mut self,
+        customizations: &RenderCustomizations,
+        at_ms: u64,
+    ) -> (DisplayList, UpdatePolicy) {
         let mut prerenderer = PreRenderer::new(
             self.start + Duration::from_millis(at_ms),
             &self.doc,
@@ -283,8 +294,7 @@ impl Run {
             Some(Arc::new(Mutex::new(CharWidthLayoutHelper))),
             &mut self.repository,
         );
-        let (dl, next_update) = prerenderer.render("Root", &mut self.cache, vec![]);
-        (drawn(&dl), next_update)
+        prerenderer.render("Root", &mut self.cache, vec![])
     }
 }
 
@@ -576,6 +586,55 @@ fn test_a_subtree_built_again_while_it_is_not_drawn() {
         (hidden("a", 1.0), 300),
     ]);
     assert_eq!(run.cache.trees_built, 1);
+}
+
+/// The content hashes of a display list's pictures, in their order: a recorded picture is
+/// drawn again as long as its hash stays.
+fn picture_hashes(dl: &DisplayList) -> Vec<u64> {
+    dl.iter()
+        .filter_map(|entry| match entry.appearance {
+            DisplayListAppearance::BeginPicture { content_hash, .. } => Some(content_hash),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn test_an_external_image_that_comes_and_goes_keeps_the_tree() {
+    // a zone on a node of the first level, which is a picture of its own, and on a node
+    // inside such a picture (as a zone in a sheet's card): A is in both panels, so in two
+    // pictures
+    for (node, pictures_with_it) in [("Header", 1), ("A", 2)] {
+        let zone = |on: bool| {
+            let mut customizations = screen("a", &TWO_ROWS);
+            if on {
+                customizations
+                    .set_external_image(node, ExternalImageContent { tag: "#zone".into() });
+            }
+            customizations
+        };
+        let start = Instant::now();
+        let mut run = Run::new(start);
+        let mut pictures = Vec::new();
+        for (index, (customizations, at_ms)) in
+            [(zone(false), 0), (zone(true), 16), (zone(false), 32)].iter().enumerate()
+        {
+            let (dl, _) = run.render(customizations, *at_ms);
+            let (alone, _) = Run::new(start).render(customizations, *at_ms);
+            assert_eq!(drawn(&dl), drawn(&alone), "{node}, frame {index}: as a tree built for it");
+            let with_zone = drawn(&dl).iter().any(|entry| entry.contains("#zone"));
+            assert_eq!(with_zone, index == 1, "{node}, frame {index}: the zone's entry");
+            pictures.push(picture_hashes(&dl));
+        }
+        assert_eq!(run.cache.trees_built, 1, "{node}: the zone builds no tree");
+        let recorded_again =
+            pictures[0].iter().zip(&pictures[1]).filter(|(before, with)| before != with).count();
+        assert_eq!(
+            recorded_again, pictures_with_it,
+            "{node}: the pictures with it are recorded again"
+        );
+        assert_eq!(pictures[0], pictures[2], "{node}: and without it, as before");
+    }
 }
 
 #[test]

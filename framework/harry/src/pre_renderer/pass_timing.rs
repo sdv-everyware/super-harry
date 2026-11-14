@@ -331,9 +331,6 @@ fn structural_parts(collection: &impl Customized) -> Vec<(&'static str, u64)> {
     if let Some(image) = collection.get_image_content() {
         parts.push(("image", hash(&|h| format!("{image:?}").hash(h))));
     }
-    if let Some(image) = collection.get_external_image_content() {
-        parts.push(("external image", hash(&|h| format!("{image:?}").hash(h))));
-    }
     if let Some(size) = collection.get_node_size_override() {
         parts.push(("size", hash(&|h| format!("{size:?}").hash(h))));
     }
