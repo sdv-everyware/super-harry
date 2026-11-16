@@ -235,6 +235,8 @@ impl HarWaylandSurfaceContext {
         }
 
         for i in 0..NUM_BUFFERS {
+            // The modifier the buffer goes out with when GBM cannot tell it.
+            let mut known_modifier: Option<u64> = None;
             let bo = if explicit.is_empty() {
                 // No explicit modifier offered: GBM chooses, and the buffer goes out as INVALID.
                 self.gbm.create_buffer_object::<()>(
@@ -244,13 +246,34 @@ impl HarWaylandSurfaceContext {
                     gbm::BufferObjectFlags::RENDERING,
                 )
             } else {
-                self.gbm.create_buffer_object_with_modifiers2::<()>(
-                    self.width,
-                    self.height,
-                    FOURCC,
-                    explicit.iter().copied(),
-                    gbm::BufferObjectFlags::RENDERING,
-                )
+                self.gbm
+                    .create_buffer_object_with_modifiers2::<()>(
+                        self.width,
+                        self.height,
+                        FOURCC,
+                        explicit.iter().copied(),
+                        gbm::BufferObjectFlags::RENDERING,
+                    )
+                    .or_else(|e| {
+                        // minigbm (Android's libgbm) cannot allocate from a list of modifiers.
+                        // A master that takes linear buffers gets one through the LINEAR flag.
+                        if !explicit.contains(&gbm::Modifier::Linear) {
+                            return Err(e);
+                        }
+                        if i == 0 {
+                            info!(
+                                "zone {}: GBM cannot allocate by modifier ({e}), using the LINEAR flag",
+                                id.tag
+                            );
+                        }
+                        known_modifier = Some(u64::from(gbm::Modifier::Linear));
+                        self.gbm.create_buffer_object::<()>(
+                            self.width,
+                            self.height,
+                            FOURCC,
+                            gbm::BufferObjectFlags::RENDERING | gbm::BufferObjectFlags::LINEAR,
+                        )
+                    })
             }
             .map_err(HarGlError::prefixed_with("Failed to allocate GBM buffer"))?;
 
@@ -259,7 +282,10 @@ impl HarWaylandSurfaceContext {
             })?;
             let stride = bo.stride_for_plane(0)?;
             let offset = bo.offset(0)?;
-            let modifier: u64 = bo.modifier()?.into();
+            let modifier: u64 = match known_modifier {
+                Some(modifier) => modifier,
+                None => bo.modifier()?.into(),
+            };
 
             // SAFETY: `conn` is connected; the shim duplicates `fd`, which stays ours.
             let wl = unsafe {
@@ -379,8 +405,10 @@ impl HarWaylandSurfaceContext {
         }
     }
 
-    /// dmabuf: blits the frame from the draw framebuffer into the current ring buffer, upside
-    /// down, so that the buffer's first row is the top of the frame, as in the wl_shm buffers.
+    /// dmabuf: blits the frame from the draw framebuffer into the current ring buffer, row for
+    /// row. The renderer draws its framebuffer top row first, so the buffer has row 0 at the
+    /// top, as every Wayland buffer has, and the master draws it unflipped
+    /// (ExternalImage::top_down).
     ///
     /// # Safety
     ///
@@ -393,12 +421,12 @@ impl HarWaylandSurfaceContext {
         unsafe {
             gl::BindFramebuffer(gl::READ_FRAMEBUFFER, self.frame_fbo);
             gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, target.fbo);
-            gl::BlitFramebuffer(0, 0, w, h, 0, h, w, 0, gl::COLOR_BUFFER_BIT, gl::NEAREST);
+            gl::BlitFramebuffer(0, 0, w, h, 0, 0, w, h, gl::COLOR_BUFFER_BIT, gl::NEAREST);
         }
     }
 
-    /// wl_shm: reads the frame back and copies it into the current ring buffer, the last row
-    /// of the read first: GL rows go up from the bottom, Wayland rows down from the top.
+    /// wl_shm: reads the frame back and copies it into the current ring buffer as it is: the
+    /// renderer draws top row first, so the read is in Wayland's row order already.
     ///
     /// # Safety
     ///
@@ -424,10 +452,7 @@ impl HarWaylandSurfaceContext {
         // SAFETY: The buffer was mapped with `stride * h` bytes, and the master does not read
         // it before it is presented.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.buffers[self.current].shm, stride * h) };
-        for (row, src) in self.readback.chunks_exact(stride).enumerate() {
-            let top = h - 1 - row;
-            dst[top * stride..(top + 1) * stride].copy_from_slice(src);
-        }
+        dst.copy_from_slice(&self.readback[..stride * h]);
     }
 
     /// Imports a ring buffer as an EGLImage on the context's display. EGL takes its own
