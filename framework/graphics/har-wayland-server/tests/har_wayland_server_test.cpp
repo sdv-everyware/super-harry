@@ -140,6 +140,35 @@ wl_surface* ZoneSurface(Client* client, const char* tag) {
     return surface;
 }
 
+// What a client's wl_touch received, one string an event ("down 0", "up 0", "cancel").
+struct TouchLog {
+    wl_touch* touch = nullptr;
+    std::vector<std::string> events;
+};
+
+const wl_touch_listener kTouchListener = {
+        [](void* data, wl_touch*, uint32_t, uint32_t, wl_surface*, int32_t id, wl_fixed_t,
+           wl_fixed_t) {
+            static_cast<TouchLog*>(data)->events.push_back("down " + std::to_string(id));
+        },
+        [](void* data, wl_touch*, uint32_t, uint32_t, int32_t id) {
+            static_cast<TouchLog*>(data)->events.push_back("up " + std::to_string(id));
+        },
+        [](void* data, wl_touch*, uint32_t, int32_t id, wl_fixed_t, wl_fixed_t) {
+            static_cast<TouchLog*>(data)->events.push_back("motion " + std::to_string(id));
+        },
+        [](void*, wl_touch*) {},
+        [](void* data, wl_touch*) { static_cast<TouchLog*>(data)->events.push_back("cancel"); },
+        [](void*, wl_touch*, int32_t, wl_fixed_t, wl_fixed_t) {},
+        [](void*, wl_touch*, int32_t, wl_fixed_t) {},
+};
+
+// Asks `client`'s seat for wl_touch and logs what it receives into `log`.
+void ListenForTouch(Client* client, TouchLog* log) {
+    log->touch = wl_seat_get_touch(client->seat);
+    wl_touch_add_listener(log->touch, &kTouchListener, log);
+}
+
 class ServerTest : public ::testing::Test {
   protected:
     void SetUp() override {
@@ -226,6 +255,27 @@ class ServerTest : public ::testing::Test {
     }
 
     // How many of `events` are of `type`.
+    // The zones of the ZONE_BOUND events in `events`, in order.
+    static std::vector<hws_zone*> BoundZones(const std::vector<hws_event>& events) {
+        std::vector<hws_zone*> zones;
+        for (const hws_event& e : events) {
+            if (e.type == HWS_EVENT_ZONE_BOUND) {
+                zones.push_back(e.zone);
+            }
+        }
+        return zones;
+    }
+
+    // The zone of the ZONE_BOUND event of `tag` in `events`, or null.
+    static hws_zone* BoundZone(const std::vector<hws_event>& events, const char* tag) {
+        for (const hws_event& e : events) {
+            if (e.type == HWS_EVENT_ZONE_BOUND && std::string(e.tag) == tag) {
+                return e.zone;
+            }
+        }
+        return nullptr;
+    }
+
     static size_t Count(const std::vector<hws_event>& events, uint32_t type) {
         size_t n = 0;
         for (const hws_event& e : events) {
@@ -434,6 +484,115 @@ TEST_F(ServerTest, PointerAndKeyboardRequestsAreAnswered) {
     wl_keyboard_release(keyboard);
     ASSERT_TRUE(Roundtrip(c));
     EXPECT_EQ(c->ProtocolError(), 0u);
+}
+
+
+TEST_F(ServerTest, TwoZonesOfOneTagEachGetTheirUp) {
+    // Two clients in one zone: the bridge sends every event of the tag to each of them.
+    Client* first = Connect();
+    Client* second = Connect();
+    TouchLog first_log, second_log;
+    ListenForTouch(first, &first_log);
+    ListenForTouch(second, &second_log);
+    ZoneSurface(first, "#zone/a");
+    ZoneSurface(second, "#zone/a");
+    ASSERT_TRUE(Roundtrip(first));
+    ASSERT_TRUE(Roundtrip(second));
+    std::vector<hws_zone*> zones = BoundZones(TakeEvents());
+    ASSERT_EQ(zones.size(), 2u);
+    for (uint32_t phase : {HWS_TOUCH_DOWN, HWS_TOUCH_MOTION, HWS_TOUCH_UP}) {
+        for (hws_zone* zone : zones) {
+            hws_zone_touch(zone, phase, 295, 1.0, 2.0, 0);
+        }
+    }
+    Exchange();
+    const std::vector<std::string> sequence = {"down 0", "motion 0", "up 0"};
+    EXPECT_EQ(first_log.events, sequence);
+    EXPECT_EQ(second_log.events, sequence);
+}
+
+TEST_F(ServerTest, ADownTakesTheLowestFreeSlot) {
+    Client* c = Connect();
+    TouchLog log;
+    ListenForTouch(c, &log);
+    ZoneSurface(c, "#zone/a");
+    ASSERT_TRUE(Roundtrip(c));
+    std::vector<hws_zone*> zones = BoundZones(TakeEvents());
+    ASSERT_EQ(zones.size(), 1u);
+    hws_zone_touch(zones[0], HWS_TOUCH_DOWN, 295, 0, 0, 0);
+    hws_zone_touch(zones[0], HWS_TOUCH_DOWN, 296, 0, 0, 0);
+    hws_zone_touch(zones[0], HWS_TOUCH_UP, 295, 0, 0, 0);
+    hws_zone_touch(zones[0], HWS_TOUCH_DOWN, 297, 0, 0, 0);
+    hws_zone_touch(zones[0], HWS_TOUCH_MOTION, 296, 0, 0, 0);
+    // a motion of a touch the zone never got is dropped
+    hws_zone_touch(zones[0], HWS_TOUCH_MOTION, 400, 0, 0, 0);
+    Exchange();
+    const std::vector<std::string> expected = {"down 0", "down 1", "up 0", "down 0", "motion 1"};
+    EXPECT_EQ(log.events, expected);
+}
+
+TEST_F(ServerTest, AnEleventhFingerCancelsTheOthersFirst) {
+    Client* c = Connect();
+    TouchLog log;
+    ListenForTouch(c, &log);
+    ZoneSurface(c, "#zone/a");
+    ASSERT_TRUE(Roundtrip(c));
+    std::vector<hws_zone*> zones = BoundZones(TakeEvents());
+    ASSERT_EQ(zones.size(), 1u);
+    for (int32_t finger = 0; finger < 11; finger++) {
+        hws_zone_touch(zones[0], HWS_TOUCH_DOWN, 100 + finger, 0, 0, 0);
+    }
+    Exchange();
+    ASSERT_EQ(log.events.size(), 12u);
+    EXPECT_EQ(log.events[9], "down 9");
+    EXPECT_EQ(log.events[10], "cancel");
+    EXPECT_EQ(log.events[11], "down 0");
+}
+
+TEST_F(ServerTest, ACancelEndsTheTouchesOfItsZoneOnly) {
+    Client* first = Connect();
+    Client* second = Connect();
+    TouchLog first_log, second_log;
+    ListenForTouch(first, &first_log);
+    ListenForTouch(second, &second_log);
+    ZoneSurface(first, "#zone/a");
+    ZoneSurface(second, "#zone/b");
+    ASSERT_TRUE(Roundtrip(first));
+    ASSERT_TRUE(Roundtrip(second));
+    std::vector<hws_event> events = TakeEvents();
+    hws_zone* a = BoundZone(events, "#zone/a");
+    hws_zone* b = BoundZone(events, "#zone/b");
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    hws_zone_touch(a, HWS_TOUCH_DOWN, 7, 0, 0, 0);
+    hws_zone_touch(b, HWS_TOUCH_DOWN, 8, 0, 0, 0);
+    hws_zone_touch(a, HWS_TOUCH_CANCEL, 0, 0, 0, 0);
+    hws_zone_touch(b, HWS_TOUCH_UP, 8, 0, 0, 0);
+    Exchange();
+    EXPECT_EQ(first_log.events, (std::vector<std::string>{"down 0", "cancel"}));
+    EXPECT_EQ(second_log.events, (std::vector<std::string>{"down 0", "up 0"}));
+}
+
+TEST_F(ServerTest, AZoneThatGoesAwayMidTouchLeavesNoSlotTaken) {
+    Client* c = Connect();
+    TouchLog log;
+    ListenForTouch(c, &log);
+    wl_surface* gone = ZoneSurface(c, "#zone/a");
+    ASSERT_TRUE(Roundtrip(c));
+    std::vector<hws_zone*> zones = BoundZones(TakeEvents());
+    ASSERT_EQ(zones.size(), 1u);
+    hws_zone_touch(zones[0], HWS_TOUCH_DOWN, 5, 0, 0, 0);
+    wl_surface_destroy(gone);
+    ASSERT_TRUE(Roundtrip(c));
+    TakeEvents();  // UNBOUND: the zone is gone with its slots
+
+    ZoneSurface(c, "#zone/a");
+    ASSERT_TRUE(Roundtrip(c));
+    zones = BoundZones(TakeEvents());
+    ASSERT_EQ(zones.size(), 1u);
+    hws_zone_touch(zones[0], HWS_TOUCH_DOWN, 6, 0, 0, 0);
+    Exchange();
+    EXPECT_EQ(log.events, (std::vector<std::string>{"down 0", "down 0"}));
 }
 
 }  // namespace
