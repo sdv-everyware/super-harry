@@ -78,7 +78,8 @@ const MAX_SHM_SIDE: u32 = 8192;
 /// How many bytes a wl_shm row may be longer than its pixels (alignment padding).
 const MAX_SHM_ROW_PADDING: u64 = 256;
 /// A zone that asked for a frame callback but is not drawn (hidden, or the master is idle)
-/// gets its callback after this, so a client never stalls on the master.
+/// gets its callback after this: a client never stalls on the master, and a hidden one renders
+/// no faster than 20 fps.
 const FRAME_FALLBACK: Duration = Duration::from_millis(50);
 
 struct Zone {
@@ -441,7 +442,7 @@ impl Bridge {
             if let Err(e) = self.looper_tx.send(LooperMessage::Render(
                 self.context_id.clone(),
                 Box::new(frame),
-                true,
+                !self.hidden(&tag),
             )) {
                 error!("zone {tag}: cannot send frame to the looper: {e}");
             }
@@ -565,11 +566,12 @@ impl Bridge {
             self.release_tx.clone(),
         );
         // force_redraw: the node's texture object does not change, only its backing, so the
-        // looper has to be told that there is something new to draw.
+        // looper has to be told that there is something new to draw. A hidden zone's frame is
+        // only loaded: it is drawn when the zone shows again, which redraws anyway.
         if let Err(e) = self.looper_tx.send(LooperMessage::Render(
             self.context_id.clone(),
             Box::new(frame),
-            true,
+            !self.hidden(tag),
         )) {
             error!("zone {tag}: cannot send frame to the looper: {e}");
         }
@@ -657,18 +659,21 @@ impl Bridge {
         }
     }
 
-    /// Frame callbacks. A shown zone is answered at once, or, with a frame rate cap, once the
-    /// frame interval since its last callback has passed (the client then renders no faster).
-    /// Hidden zones and zones the master did not redraw get theirs after FRAME_FALLBACK, late
-    /// rather than never.
+    /// True when the looper reported the zone `tag` hidden. A tag it said nothing of yet
+    /// counts as shown, so that the first frame of a new zone is drawn.
+    fn hidden(&self, tag: &str) -> bool {
+        self.scenes.get(tag).is_some_and(|s| !s.visible)
+    }
+
+    /// Frame callbacks, see `frame_due`.
     fn answer_stale_frames(&mut self) {
         let now = self.now_ms();
         let interval = self.min_frame_interval;
         for z in self.zones.values_mut() {
             let Some(since) = z.frame_pending else { continue };
-            let hidden = self.scenes.get(&z.tag).is_none_or(|s| !s.visible);
-            let paced = interval.is_none_or(|i| z.last_done.is_none_or(|t| t.elapsed() >= i));
-            if (z.shown && paced) || hidden || since.elapsed() >= FRAME_FALLBACK {
+            let visible = self.scenes.get(&z.tag).is_some_and(|s| s.visible);
+            let since_done = z.last_done.map(|t| t.elapsed());
+            if frame_due(visible, z.shown, since.elapsed(), since_done, interval) {
                 z.frame_pending = None;
                 z.shown = false;
                 z.last_done = Some(Instant::now());
@@ -683,6 +688,22 @@ impl Bridge {
     }
 }
 
+/// Whether a zone's frame callback goes out now. A visible zone that the master showed is
+/// answered at once, or, with a frame rate cap (`interval`), once that long has passed since
+/// its last callback (`since_done`): the client then renders no faster. A hidden zone, and one
+/// the master did not show (it is idle, or the commit brought no new frame), is answered
+/// FRAME_FALLBACK after it asked (`requested`): late rather than never, and no faster.
+fn frame_due(
+    visible: bool,
+    shown: bool,
+    requested: Duration,
+    since_done: Option<Duration>,
+    interval: Option<Duration>,
+) -> bool {
+    let paced = interval.is_none_or(|i| since_done.is_none_or(|d| d >= i));
+    (visible && shown && paced) || requested >= FRAME_FALLBACK
+}
+
 fn apply_scene_state(zone: *mut hws::hws_zone, state: SceneState) {
     // SAFETY: callers pass a live zone pointer (from `zones`, or the one just bound).
     unsafe {
@@ -690,5 +711,40 @@ fn apply_scene_state(zone: *mut hws::hws_zone, state: SceneState) {
             hws::hws_zone_configure(zone, state.width as i32, state.height as i32);
         }
         hws::hws_zone_set_visible(zone, u32::from(state.visible));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: Duration = Duration::ZERO;
+    const MS_10: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn a_shown_zone_is_answered_at_once() {
+        assert!(frame_due(true, true, NOW, None, None));
+        assert!(!frame_due(true, false, NOW, None, None), "not shown yet");
+    }
+
+    #[test]
+    fn a_frame_rate_cap_holds_the_callback_back() {
+        let cap = Some(Duration::from_millis(33));
+        assert!(!frame_due(true, true, NOW, Some(MS_10), cap));
+        assert!(frame_due(true, true, NOW, Some(Duration::from_millis(33)), cap));
+        assert!(frame_due(true, true, NOW, None, cap), "the first callback");
+    }
+
+    #[test]
+    fn a_hidden_zone_waits_for_the_fallback_even_when_a_swap_marked_it_shown() {
+        assert!(!frame_due(false, true, NOW, None, None));
+        assert!(!frame_due(false, false, MS_10, None, None));
+        assert!(frame_due(false, false, FRAME_FALLBACK, None, None));
+    }
+
+    #[test]
+    fn a_zone_the_master_did_not_show_is_answered_after_the_fallback() {
+        assert!(!frame_due(true, false, Duration::from_millis(49), None, None));
+        assert!(frame_due(true, false, FRAME_FALLBACK, None, None));
     }
 }

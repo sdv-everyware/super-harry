@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-server.h>
 
@@ -46,6 +47,11 @@
 /* wl_drm v2: capabilities(PRIME); only for device discovery by Mesa. */
 #define WL_DRM_VERSION 2
 #define DEFAULT_RENDER_NODE "/dev/dri/renderD128"
+/* A surface that shows nothing (no zone: an xdg window the server has no tag for, or one
+ * whose zone went away) gets its frame callbacks this long after it asked: a client that draws
+ * frame by frame then renders at 20 fps instead of in a busy loop. The bridge does the same
+ * for hidden zones. */
+#define IDLE_FRAME_MS 50
 
 /* wl_shm names ARGB8888 and XRGB8888 0 and 1; every other format is its DRM fourcc. */
 #define DRM_FOURCC_ARGB8888 0x34325241u
@@ -103,6 +109,9 @@ struct hws_server {
     struct wl_list surfaces; /* hws_surface.link */
     struct wl_list zones;    /* hws_zone.link */
     struct wl_list buffers;  /* hws_buffer.link */
+    /* Answers the idle callbacks of every surface (IDLE_FRAME_MS); armed while any wait. */
+    struct wl_event_source* idle_timer;
+    int idle_timer_armed;
 };
 
 struct hws_buffer {
@@ -150,6 +159,8 @@ struct hws_surface {
     int pending_acquire_fd;
     struct wl_resource* pending_release;
     struct wl_list pending_callbacks; /* wl_callback resources */
+    /* Committed callbacks of the surface while it has no zone, for the idle timer. */
+    struct wl_list idle_callbacks;
     /* Current state. */
     struct hws_buffer* current_buffer;
 };
@@ -217,6 +228,47 @@ static void event_init(hws_event* ev, uint32_t type) {
     ev->acquire_fence_fd = -1;
 }
 
+static uint32_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+}
+
+static void send_done_and_destroy(struct wl_list* callbacks, uint32_t time_ms) {
+    struct wl_resource* cb;
+    struct wl_resource* tmp;
+    wl_resource_for_each_safe(cb, tmp, callbacks) {
+        wl_callback_send_done(cb, time_ms);
+        wl_resource_destroy(cb); /* destroy handler unlinks it */
+    }
+}
+
+static int idle_timer_fired(void* data) {
+    hws_server* server = data;
+    server->idle_timer_armed = 0;
+    uint32_t time_ms = now_ms();
+    struct hws_surface* s;
+    wl_list_for_each(s, &server->surfaces, link) {
+        send_done_and_destroy(&s->idle_callbacks, time_ms);
+    }
+    return 0;
+}
+
+/* Moves `callbacks` (wl_callback resources) to the surface's idle callbacks, which the idle
+ * timer answers. */
+static void surface_add_idle_callbacks(struct hws_surface* surface, struct wl_list* callbacks) {
+    if (wl_list_empty(callbacks)) {
+        return;
+    }
+    wl_list_insert_list(surface->idle_callbacks.prev, callbacks);
+    wl_list_init(callbacks);
+    hws_server* server = surface->server;
+    if (!server->idle_timer_armed) {
+        wl_event_source_timer_update(server->idle_timer, IDLE_FRAME_MS);
+        server->idle_timer_armed = 1;
+    }
+}
+
 static int format_supported(const hws_server* server, uint32_t fourcc) {
     if (server->num_formats == 0) {
         return 1; /* nothing advertised: accept everything, EGL decides later */
@@ -255,6 +307,9 @@ static void zone_unbind(struct hws_zone* zone) {
     }
     zone->unbound_queued = 1;
     if (zone->surface != NULL) {
+        /* The surface lives on without a zone: its callbacks are answered as an idle one's,
+         * not dropped unanswered (its client would wait for them for ever). */
+        surface_add_idle_callbacks(zone->surface, &zone->frame_callbacks);
         zone->surface->zone = NULL;
         zone->surface = NULL;
     }
@@ -932,14 +987,9 @@ static void surface_commit_request(struct wl_client* client, struct wl_resource*
     int frame_requested = !wl_list_empty(&surface->pending_callbacks);
 
     if (zone == NULL) {
-        /* Nothing to show this on. Drop the pending state so the client is not
-         * blocked forever: answer frame callbacks right away. */
-        struct wl_resource* cb;
-        struct wl_resource* tmp;
-        wl_resource_for_each_safe(cb, tmp, &surface->pending_callbacks) {
-            wl_callback_send_done(cb, 0);
-            wl_resource_destroy(cb);
-        }
+        /* Nothing to show this on. Drop the pending state so the client is not blocked for
+         * ever, and answer its frame callbacks late rather than never (IDLE_FRAME_MS). */
+        surface_add_idle_callbacks(surface, &surface->pending_callbacks);
         close_fd(&surface->pending_acquire_fd);
         if (surface->pending_release != NULL) {
             zwp_linux_buffer_release_v1_send_immediate_release(surface->pending_release);
@@ -1080,6 +1130,9 @@ static void surface_resource_destroy(struct wl_resource* resource) {
     wl_resource_for_each_safe(cb, tmp, &surface->pending_callbacks) {
         wl_resource_destroy(cb);
     }
+    wl_resource_for_each_safe(cb, tmp, &surface->idle_callbacks) {
+        wl_resource_destroy(cb);
+    }
     close_fd(&surface->pending_acquire_fd);
     if (surface->pending_release != NULL) {
         zwp_linux_buffer_release_v1_send_immediate_release(surface->pending_release);
@@ -1129,6 +1182,7 @@ static void compositor_create_surface_request(struct wl_client* client,
     surface->server = server;
     surface->pending_acquire_fd = -1;
     wl_list_init(&surface->pending_callbacks);
+    wl_list_init(&surface->idle_callbacks);
     wl_list_insert(&server->surfaces, &surface->link);
     wl_resource_set_implementation(surface->resource, &surface_implementation, surface,
                                    surface_resource_destroy);
@@ -1913,6 +1967,13 @@ static hws_server* server_alloc(void) {
         return NULL;
     }
     server->loop = wl_display_get_event_loop(server->display);
+    server->idle_timer = wl_event_loop_add_timer(server->loop, idle_timer_fired, server);
+    if (server->idle_timer == NULL) {
+        ALOGE("wl_event_loop_add_timer failed");
+        wl_display_destroy(server->display);
+        free(server);
+        return NULL;
+    }
     return server;
 }
 
@@ -2016,6 +2077,9 @@ void hws_destroy(hws_server* server) {
         buffer_close_fds(b);
         wl_list_remove(&b->link);
         free(b);
+    }
+    if (server->idle_timer != NULL) {
+        wl_event_source_remove(server->idle_timer);
     }
     if (server->display != NULL) {
         wl_display_destroy(server->display); /* destroys the globals too */
@@ -2123,12 +2187,7 @@ void hws_zone_set_visible(hws_zone* zone, uint32_t state) {
 }
 
 void hws_zone_frame_done(hws_zone* zone, uint32_t time_ms) {
-    struct wl_resource* cb;
-    struct wl_resource* tmp;
-    wl_resource_for_each_safe(cb, tmp, &zone->frame_callbacks) {
-        wl_callback_send_done(cb, time_ms);
-        wl_resource_destroy(cb);
-    }
+    send_done_and_destroy(&zone->frame_callbacks, time_ms);
 }
 
 int hws_zone_frame_pending(const hws_zone* zone) {

@@ -30,7 +30,9 @@
 //!
 //! Frame pacing: a client's `wl_surface.frame` callback is answered on the
 //! looper's `SwapComplete`, so clients run at the master's refresh rate; a
-//! hidden zone gets its callback answered right away so it never stalls.
+//! hidden zone, or one the master does not redraw, gets its callback 50 ms
+//! after it asked: it never stalls, and renders no faster than that. A hidden
+//! zone's frames do not make the master redraw.
 
 mod bridge;
 mod zone_image;
