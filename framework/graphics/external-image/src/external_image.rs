@@ -40,6 +40,14 @@ pub trait ExternalImage: Send + std::fmt::Debug {
     ///
     /// A valid OpenGL ES context must be current on the calling thread.
     unsafe fn bind_texture_backing(&self) -> Result<(), Error>;
+
+    /// Whether row 0 of the image is its top. Images rendered by GL (a camera frame drawn into
+    /// an FBO, an offscreen game) have row 0 at the bottom and are drawn flipped; a Wayland
+    /// client's buffer (wl_shm, dmabuf from any toolkit or browser) has it at the top and is
+    /// drawn as is.
+    fn top_down(&self) -> bool {
+        false
+    }
 }
 
 /// Error message from ExternalImage calls that go wrong.
