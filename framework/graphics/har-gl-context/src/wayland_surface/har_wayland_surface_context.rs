@@ -217,6 +217,13 @@ impl HarWaylandSurfaceContext {
         self.frame_fbo =
             unsafe { create_offscreen_framebuffer(self.width, self.height, 1, gl::RGBA8)? };
 
+        // HAR_WAYLAND_FORCE_SHM=1: wl_shm also where dmabufs import, to tell a dmabuf problem
+        // (tiling, fences, the master's import) from a rendering one.
+        if std::env::var("HAR_WAYLAND_FORCE_SHM").as_deref() == Ok("1") {
+            warn!("zone {}: HAR_WAYLAND_FORCE_SHM=1, using wl_shm", id.tag);
+            return self.allocate_shm(id);
+        }
+
         for i in 0..NUM_BUFFERS {
             let bo = if explicit.is_empty() {
                 // No explicit modifier offered: GBM chooses, and the buffer goes out as INVALID.
