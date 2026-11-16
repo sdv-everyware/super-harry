@@ -18,6 +18,7 @@
 
 mod direct_rendering;
 mod egl;
+mod framebuffer;
 mod gl_loader;
 
 /// Provides OpenGL ES contexts intended for use by an external rendering
