@@ -671,6 +671,23 @@ pub enum ExternalRendererMessage {
     /// Indicates that HAR has finished swapping buffers and has presented a new
     /// frame
     SwapComplete,
+    /// A point of a touch (or mouse) sequence that belongs to the scene with the tag `tag`.
+    /// A sequence belongs to a scene when it starts inside the scene's node where no
+    /// interactive node of the document takes it; all its points then come here, up to its
+    /// end, wherever they are. The position is in display pixels from the node's top left
+    /// corner.
+    Touch {
+        /// Tag of the scene.
+        tag: String,
+        /// Whether the point starts, moves or ends.
+        event_type: crate::user_input::RawInputEventType,
+        /// The finger; 0 for a device that names none.
+        pointer_id: u64,
+        /// Horizontal position in the node.
+        x: f64,
+        /// Vertical position in the node.
+        y: f64,
+    },
 }
 
 /// Deprecated: The `Importance` trait is scheduled to be removed in favor of using IterAvailable.
@@ -684,6 +701,8 @@ impl Importance for ExternalRendererMessage {
             ExternalRendererMessage::RenderStart => false,
             // SwapComplete can be dropped if the external renderer has fallen behind.
             ExternalRendererMessage::SwapComplete => false,
+            // A dropped point can leave a finger down in the scene.
+            ExternalRendererMessage::Touch { .. } => true,
         }
     }
 }
