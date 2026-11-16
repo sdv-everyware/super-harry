@@ -21,24 +21,34 @@
 //! plane instead of a redraw of the whole dashboard.
 //!
 //! Three threads meet here, all through one lock:
+//! - the renderer reports, while it builds a frame, where each zone is on the screen (`place`)
+//!   and asks whether to draw a hole (`on_plane`);
+//! - the dashboard's KMS context puts the zone planes into each of its flips, through the
+//!   scanout listener that `listen` registers (`MergedCommit`). Only these flips move a plane
+//!   or switch it on or off where a hole comes or goes, so the hole and the plane change in the
+//!   same frame. A flip also takes a zone's new frame;
 //! - the bridge imports client buffers as KMS framebuffers, activates a zone (picks a free
-//!   plane with a TEST_ONLY commit) and commits new frames of active zones on their own
-//!   (`pump`), when the dashboard is idle;
-//! - the renderer reports where each zone is on the screen (`place`) and asks whether to draw
-//!   a hole (`on_plane`);
-//! - the dashboard's KMS context puts the zones' planes into each of its flips, through the
-//!   scanout listener that `listen` registers (`MergedCommit`), so the hole and the plane move
-//!   together, and waits for a commit of the bridge to finish first (two nonblocking commits on
-//!   one CRTC: EBUSY).
+//!   plane with a TEST_ONLY commit) and commits the new frames of zones on planes on its own
+//!   (`pump`), at the place they have on screen, while no frame of the dashboard is being
+//!   built. A zone's first frame goes on its plane under the texture the dashboard draws, and
+//!   the next frame of the dashboard draws the hole.
+//!
+//! No commit waits for a client: a frame goes to the screen once its acquire fence signaled,
+//! so a slow client delays its own frames only.
+//!
+//! A zone leaves its plane when it is hidden, its client goes away, or a commit or an import
+//! fails. The bridge then hands the frame the plane shows to the looper as the zone's texture
+//! (`take_shown`) before the zone is drawn as a texture again (`left`), and the first commit
+//! whose frame draws no hole for the zone switches the plane off. Until that commit is on
+//! screen the client does not get the buffer back (`in_scanout`).
 //!
 //! Limits of this first step: one display (the first KMS context that comes up after
-//! `listen`), a zone falls back to the texture only when its activation fails, and a zone
-//! whose client goes away leaves a hole (black) until a new client binds.
+//! `listen`), and the hole is drawn at full opacity, so a zone on a plane does not fade.
 
 use std::collections::HashMap;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use drm::buffer::{DrmFourcc, DrmModifier, Handle as GemHandle, PlanarBuffer};
 use drm::control::atomic::AtomicModeReq;
@@ -49,6 +59,10 @@ use log::{debug, info, warn};
 
 use super::drm_card::GbmDevice;
 use super::scanout::{set_scanout_listener, MergedCommit, ScanoutListener, ScanoutPlane};
+
+/// How long `pump` leaves the planes to a frame the renderer is building. A frame flips within
+/// a vblank or two; one whose swap failed before its flip must not stop the planes for good.
+const BUILD_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Where a zone is on the screen, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +89,8 @@ struct Owner {
 /// A client buffer as a KMS framebuffer, removed with the last reference. Never dropped while
 /// the device lock is held (the drop takes it).
 pub(crate) struct KmsFb {
-    gbm: Arc<Mutex<GbmDevice>>,
+    /// The device the framebuffer is on; None for a framebuffer of a test, which has none.
+    gbm: Option<Arc<Mutex<GbmDevice>>>,
     fb: framebuffer::Handle,
     width: u32,
     height: u32,
@@ -84,9 +99,10 @@ pub(crate) struct KmsFb {
 
 impl Drop for KmsFb {
     fn drop(&mut self) {
+        let Some(gbm) = &self.gbm else { return };
         // Removing a framebuffer that the committed state no longer uses is safe: a scanout
         // still in flight keeps its own reference in the kernel.
-        match self.gbm.lock() {
+        match gbm.lock() {
             Ok(gbm) => {
                 if let Err(e) = gbm.destroy_framebuffer(self.fb) {
                     warn!("zone plane: cannot remove framebuffer {:?}: {e}", self.fb);
@@ -103,14 +119,38 @@ pub(crate) type Release = Box<dyn FnOnce(Option<OwnedFd>) + Send>;
 /// One client frame for a zone plane.
 pub(crate) struct PlaneFrame {
     fb: Arc<KmsFb>,
+    /// The client buffer's serial (`hws_buffer_info::serial`).
+    serial: u64,
     acquire: Option<OwnedFd>,
     release: Option<Release>,
 }
 
 impl PlaneFrame {
-    /// A frame showing `fb`; `acquire` signals when the client finished drawing it.
-    pub(crate) fn new(fb: Arc<KmsFb>, acquire: Option<OwnedFd>, release: Release) -> PlaneFrame {
-        PlaneFrame { fb, acquire, release: Some(release) }
+    /// A frame showing `fb`, the buffer `serial`; `acquire` signals when the client finished
+    /// drawing it.
+    pub(crate) fn new(
+        fb: Arc<KmsFb>,
+        serial: u64,
+        acquire: Option<OwnedFd>,
+        release: Release,
+    ) -> PlaneFrame {
+        PlaneFrame { fb, serial, acquire, release: Some(release) }
+    }
+
+    /// The client buffer's serial.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Drops the frame without giving the buffer back: whoever draws it now (the looper, as
+    /// the zone's texture) does that.
+    pub(crate) fn disarm(mut self) {
+        self.release = None;
+    }
+
+    /// The client finished drawing the frame: its acquire fence signaled, or it has none.
+    fn ready(&self) -> bool {
+        self.acquire.as_ref().is_none_or(|fence| fence_signaled(fence, Duration::ZERO))
     }
 
     fn release(mut self, fence: Option<OwnedFd>) {
@@ -143,30 +183,40 @@ struct PlaneProps {
     crtc_w: property::Handle,
     crtc_h: property::Handle,
     zpos: Option<property::Handle>,
-    in_fence_fd: Option<property::Handle>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
-    /// Drawn into the dashboard as a texture (not tried yet, or hidden).
+    /// Drawn into the dashboard as a texture (not on a plane yet, or hidden).
     Texture,
-    /// On its own plane.
+    /// Has a plane of its own.
     Active,
-    /// Activation or a commit failed: texture from now on.
+    /// Activation, an import or a commit failed: texture from now on.
     Failed,
 }
 
 struct Zone {
-    rect: Option<ScreenRect>,
+    /// Where the frame being built draws the zone (`place`); None: not drawn in it.
+    placed: Option<ScreenRect>,
+    /// The frame being built draws a hole for the zone (`on_plane` said so).
+    hole: bool,
+    /// Where the dashboard frame on screen draws the zone, and whether it draws a hole there.
+    flipped: Option<ScreenRect>,
+    hole_flipped: bool,
     mode: Mode,
     plane: Option<(plane::Handle, PlaneProps)>,
+    /// Where the plane shows the zone; None: the plane is off.
+    on_screen: Option<ScreenRect>,
+    /// A frame went to the plane since the zone got it: the renderer draws a hole for it.
+    lit: bool,
     /// Newest frame not yet committed.
     pending: Option<PlaneFrame>,
     /// Frame on screen (or committed to be).
     shown: Option<PlaneFrame>,
-    /// The rect changed since the last commit.
-    moved: bool,
-    /// The plane is to be switched off with the next commit.
+    /// The buffer of a frame handed to the looper (`take_shown`), which the plane shows until
+    /// it is switched off.
+    leaving: Option<u64>,
+    /// The plane goes off with the first commit whose frame draws no hole for the zone.
     disable: bool,
     /// The looper reported the zone hidden: no activation until it is shown again.
     hidden: bool,
@@ -175,20 +225,36 @@ struct Zone {
 impl Zone {
     fn new() -> Zone {
         Zone {
-            rect: None,
+            placed: None,
+            hole: false,
+            flipped: None,
+            hole_flipped: false,
             mode: Mode::Texture,
             plane: None,
+            on_screen: None,
+            lit: false,
             pending: None,
             shown: None,
-            moved: false,
+            leaving: None,
             disable: false,
             hidden: false,
         }
     }
 
-    fn has_work(&self) -> bool {
-        self.disable || (self.mode == Mode::Active && (self.pending.is_some() || self.moved))
+    /// The pending frame is there and its client finished drawing it.
+    fn pending_ready(&self) -> bool {
+        self.pending.as_ref().is_some_and(PlaneFrame::ready)
     }
+}
+
+/// What a commit does to the plane of one zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// The plane goes off.
+    Off,
+    /// The plane shows the zone at `rect`: its pending frame when `new_frame`, else the frame
+    /// it showed.
+    Show { rect: ScreenRect, new_frame: bool },
 }
 
 /// What the bridge does with a zone's new frame.
@@ -196,10 +262,21 @@ impl Zone {
 pub(crate) enum Want {
     /// Send it to the looper as a texture, as without planes.
     Texture,
-    /// Try `activate`: the zone is placed and has no plane yet.
+    /// Try `activate`: the zone is drawn and has no plane yet.
     Activate,
     /// `queue` it: the zone is on its plane.
     Plane,
+}
+
+/// What a commit of the bridge (`pump`) did.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct Pumped {
+    /// Zones whose new frame went to the screen: their clients may draw the next one.
+    pub(crate) shown: Vec<String>,
+    /// Zones whose plane got its first frame: the dashboard has to draw their holes now.
+    pub(crate) lit: Vec<String>,
+    /// Zones whose commit failed: they leave their planes for good.
+    pub(crate) failed: Vec<String>,
 }
 
 /// Shared state; see the module docs for who takes the lock.
@@ -211,20 +288,31 @@ pub(crate) struct State {
     zones: HashMap<String, Zone>,
     /// Out fence of the newest commit, until it signals.
     last_fence: Option<OwnedFd>,
-    /// Zones whose pending frame went into the commit being made.
-    in_commit: Vec<String>,
+    /// What the commit being made does, zone by zone.
+    in_commit: Vec<(String, Change)>,
+    /// Since when the renderer builds a frame that has not flipped yet.
+    building: Option<Instant>,
+    /// Buffers a commit took off a plane, with that commit's fence: scanned out until it
+    /// signals.
+    retiring: Vec<(u64, OwnedFd)>,
 }
 
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
-    Mutex::new(State {
-        owner: None,
-        enabled: false,
-        no_z_order: false,
-        zones: HashMap::new(),
-        last_fence: None,
-        in_commit: Vec::new(),
-    })
-});
+impl State {
+    fn new() -> State {
+        State {
+            owner: None,
+            enabled: false,
+            no_z_order: false,
+            zones: HashMap::new(),
+            last_fence: None,
+            in_commit: Vec::new(),
+            building: None,
+            retiring: Vec::new(),
+        }
+    }
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::new()));
 
 fn lock() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -276,11 +364,13 @@ impl MergedCommit for DashboardFlip {
         if !self.state.in_use() {
             return;
         }
-        // A commit of the bridge in flight makes this one fail with EBUSY.
+        // A commit of the bridge in flight makes this one fail with EBUSY. The bridge commits
+        // only frames whose clients finished drawing them: this waits for a vblank at most.
         if !self.state.wait_idle(Duration::from_millis(50)) {
             warn!("zone plane: the previous commit did not finish within 50 ms");
         }
-        self.state.add_to_request(request);
+        let changes = self.state.plan_flip();
+        self.state.add_changes(request, changes);
         self.with_planes = true;
     }
 
@@ -289,12 +379,14 @@ impl MergedCommit for DashboardFlip {
             // The zones' replaced frames are released behind the flip's fence.
             self.state.committed(fence);
         }
+        self.state.frame_flipped(true);
     }
 
     fn failed(&mut self, _error: &std::io::Error) {
         if self.with_planes {
             self.state.commit_failed();
         }
+        self.state.frame_flipped(false);
     }
 }
 
@@ -319,36 +411,24 @@ pub(crate) fn enable() {
     info!("zone plane: on (primary plane {:?})", state.owner.as_ref().map(|o| o.primary));
 }
 
-/// Where the renderer drew the zone `tag` this frame.
+/// Where the frame the renderer builds draws the zone `tag`.
 pub fn place(tag: &str, rect: ScreenRect) {
-    let mut state = lock();
-    if !state.enabled {
-        return;
-    }
-    let zone = state.zones.entry(tag.to_string()).or_insert_with(Zone::new);
-    if zone.rect != Some(rect) {
-        debug!("zone plane {tag}: at {rect:?}");
-        zone.rect = Some(rect);
-        zone.moved = true;
-    }
+    lock().place(tag, rect);
 }
 
-/// True when the zone `tag` is shown by its plane: draw a hole instead of its texture.
+/// True when the zone `tag` is shown by its plane in the frame the renderer builds: draw a
+/// hole instead of its texture.
 pub fn on_plane(tag: &str) -> bool {
-    lock().zones.get(tag).is_some_and(|z| z.mode == Mode::Active)
+    lock().on_plane(tag)
 }
 
 /// What to do with a new frame of `tag`.
 pub(crate) fn want(tag: &str) -> Want {
     let state = lock();
-    if !state.enabled || state.owner.is_none() {
+    if state.owner.is_none() {
         return Want::Texture;
     }
-    match state.zones.get(tag) {
-        Some(z) if z.mode == Mode::Active => Want::Plane,
-        Some(z) if z.mode == Mode::Texture && z.rect.is_some() && !z.hidden => Want::Activate,
-        _ => Want::Texture,
-    }
+    state.want(tag)
 }
 
 /// A plane-mapped client buffer: what `import` needs from it.
@@ -427,7 +507,7 @@ pub(crate) fn import(buffer: &ClientBuffer<'_>) -> Result<Arc<KmsFb>, String> {
         buffer.width, buffer.height
     );
     Ok(Arc::new(KmsFb {
-        gbm,
+        gbm: Some(gbm),
         fb,
         width: buffer.width,
         height: buffer.height,
@@ -435,15 +515,15 @@ pub(crate) fn import(buffer: &ClientBuffer<'_>) -> Result<Arc<KmsFb>, String> {
     }))
 }
 
-/// Picks a free plane that takes `fb` at the zone's rect (TEST_ONLY), and puts the zone on it.
-/// False: the zone stays a texture for good.
+/// Picks a free plane that takes `fb` where the frame on screen draws the zone (TEST_ONLY), and
+/// gives it to the zone. False: the zone stays a texture for good.
 pub(crate) fn activate(tag: &str, fb: &KmsFb) -> bool {
     let mut state = lock();
     let State { owner, zones, .. } = &mut *state;
-    let (Some(owner), Some(zone)) = (owner.as_ref(), zones.get_mut(tag)) else {
+    let (Some(owner), Some(zone)) = (owner.as_ref(), zones.get(tag)) else {
         return false;
     };
-    let Some(rect) = zone.rect else {
+    let Some(rect) = zone.flipped else {
         return false;
     };
     let taken: Vec<plane::Handle> = zones_planes(zones);
@@ -455,8 +535,8 @@ pub(crate) fn activate(tag: &str, fb: &KmsFb) -> bool {
             info!("zone plane {tag}: on plane {handle:?} at {rect:?}");
             zone.plane = Some((handle, props));
             zone.mode = Mode::Active;
-            zone.moved = true;
-            zone.disable = false;
+            zone.lit = false;
+            zone.on_screen = None;
             true
         }
         None => {
@@ -495,7 +575,7 @@ fn pick_plane(
         }
         let Some(props) = plane_props(&*device, handle) else { continue };
         let mut req = AtomicModeReq::new();
-        if !add_plane(&mut req, owner, handle, &props, Some(fb), rect, None) {
+        if !add_plane(&mut req, owner, handle, &props, fb, rect) {
             return None; // entirely off screen: no plane would do
         }
         match device.atomic_commit(AtomicCommitFlags::TEST_ONLY, req) {
@@ -521,87 +601,101 @@ fn plane_props<D: ControlDevice>(device: &D, handle: plane::Handle) -> Option<Pl
         crtc_w: get("CRTC_W")?,
         crtc_h: get("CRTC_H")?,
         zpos: get("zpos"),
-        in_fence_fd: get("IN_FENCE_FD"),
     })
 }
 
-/// Adds the plane at `rect` showing `fb` (None: switched off). The part of `rect` outside the
-/// screen is cut off on both sides (SRC and CRTC). False when nothing of it is on screen.
+/// Where a plane takes its pixels from and where it puts them: source in 16.16 fixed point
+/// buffer pixels, destination in screen pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlaneGeometry {
+    src_x: u64,
+    src_y: u64,
+    src_w: u64,
+    src_h: u64,
+    crtc_x: i64,
+    crtc_y: i64,
+    crtc_w: u64,
+    crtc_h: u64,
+}
+
+/// The geometry of a plane that shows a buffer of `fb_size` at `rect` on a screen of
+/// `screen`: the part of `rect` outside the screen is cut off on both sides, the source scaled
+/// from screen pixels to buffer pixels. None when nothing of `rect` is on screen.
+fn plane_geometry(
+    screen: (u32, u32),
+    rect: ScreenRect,
+    fb_size: (u32, u32),
+) -> Option<PlaneGeometry> {
+    let (sw, sh) = (i64::from(screen.0), i64::from(screen.1));
+    let (x0, y0) = (i64::from(rect.x).max(0), i64::from(rect.y).max(0));
+    let x1 = (i64::from(rect.x) + i64::from(rect.width)).min(sw);
+    let y1 = (i64::from(rect.y) + i64::from(rect.height)).min(sh);
+    if x1 <= x0 || y1 <= y0 || rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let (fw, fh) = (i64::from(fb_size.0) << 16, i64::from(fb_size.1) << 16);
+    let scale_x = fw / i64::from(rect.width);
+    let scale_y = fh / i64::from(rect.height);
+    let src_x = (x0 - i64::from(rect.x)) * scale_x;
+    let src_y = (y0 - i64::from(rect.y)) * scale_y;
+    Some(PlaneGeometry {
+        src_x: src_x as u64,
+        src_y: src_y as u64,
+        src_w: ((x1 - x0) * scale_x).min(fw - src_x) as u64,
+        src_h: ((y1 - y0) * scale_y).min(fh - src_y) as u64,
+        crtc_x: x0,
+        crtc_y: y0,
+        crtc_w: (x1 - x0) as u64,
+        crtc_h: (y1 - y0) as u64,
+    })
+}
+
+/// Adds the plane at `rect` showing `fb`. False when nothing of it is on screen.
 fn add_plane(
     req: &mut AtomicModeReq,
     owner: &Owner,
     handle: plane::Handle,
     props: &PlaneProps,
-    fb: Option<&KmsFb>,
+    fb: &KmsFb,
     rect: ScreenRect,
-    acquire: Option<&OwnedFd>,
 ) -> bool {
-    let Some(fb) = fb else {
-        req.add_property(handle, props.fb_id, property::Value::Framebuffer(None));
-        req.add_property(handle, props.crtc_id, property::Value::CRTC(None));
-        return true;
-    };
-    let (sw, sh) = (owner.screen.0 as i64, owner.screen.1 as i64);
-    let (x0, y0) = (i64::from(rect.x).max(0), i64::from(rect.y).max(0));
-    let x1 = (i64::from(rect.x) + i64::from(rect.width)).min(sw);
-    let y1 = (i64::from(rect.y) + i64::from(rect.height)).min(sh);
-    if x1 <= x0 || y1 <= y0 || rect.width == 0 || rect.height == 0 {
+    let Some(g) = plane_geometry(owner.screen, rect, (fb.width, fb.height)) else {
         return false;
-    }
-    // Source in 16.16 fixed point, scaled from screen pixels to buffer pixels.
-    let scale_x = (i64::from(fb.width) << 16) / i64::from(rect.width);
-    let scale_y = (i64::from(fb.height) << 16) / i64::from(rect.height);
-    let src_x = (x0 - i64::from(rect.x)) * scale_x;
-    let src_y = (y0 - i64::from(rect.y)) * scale_y;
-    let src_w = ((x1 - x0) * scale_x).min((i64::from(fb.width) << 16) - src_x);
-    let src_h = ((y1 - y0) * scale_y).min((i64::from(fb.height) << 16) - src_y);
+    };
     use property::Value::{SignedRange, UnsignedRange};
     req.add_property(handle, props.fb_id, property::Value::Framebuffer(Some(fb.fb)));
     req.add_property(handle, props.crtc_id, property::Value::CRTC(Some(owner.crtc)));
-    req.add_property(handle, props.src_x, UnsignedRange(src_x as u64));
-    req.add_property(handle, props.src_y, UnsignedRange(src_y as u64));
-    req.add_property(handle, props.src_w, UnsignedRange(src_w as u64));
-    req.add_property(handle, props.src_h, UnsignedRange(src_h as u64));
-    req.add_property(handle, props.crtc_x, SignedRange(x0));
-    req.add_property(handle, props.crtc_y, SignedRange(y0));
-    req.add_property(handle, props.crtc_w, UnsignedRange((x1 - x0) as u64));
-    req.add_property(handle, props.crtc_h, UnsignedRange((y1 - y0) as u64));
+    req.add_property(handle, props.src_x, UnsignedRange(g.src_x));
+    req.add_property(handle, props.src_y, UnsignedRange(g.src_y));
+    req.add_property(handle, props.src_w, UnsignedRange(g.src_w));
+    req.add_property(handle, props.src_h, UnsignedRange(g.src_h));
+    req.add_property(handle, props.crtc_x, SignedRange(g.crtc_x));
+    req.add_property(handle, props.crtc_y, SignedRange(g.crtc_y));
+    req.add_property(handle, props.crtc_w, UnsignedRange(g.crtc_w));
+    req.add_property(handle, props.crtc_h, UnsignedRange(g.crtc_h));
     // Under the dashboard: the primary plane is raised to zpos 1 (display param z_order).
     if let Some(zpos) = props.zpos {
         req.add_property(handle, zpos, UnsignedRange(0));
     }
-    if let (Some(prop), Some(fd)) = (props.in_fence_fd, acquire) {
-        req.add_property(handle, prop, SignedRange(i64::from(fd.as_raw_fd())));
-    }
     true
 }
 
-/// A new frame of an active zone; replaces one not committed yet.
-pub(crate) fn queue(tag: &str, frame: PlaneFrame) {
-    let mut state = lock();
-    match state.zones.get_mut(tag) {
-        Some(zone) if zone.mode == Mode::Active => {
-            // A replaced pending frame never reached the screen: released at once (drop).
-            zone.pending = Some(frame);
-        }
-        _ => drop(frame),
-    }
+/// Switches the plane off.
+fn add_plane_off(req: &mut AtomicModeReq, handle: plane::Handle, props: &PlaneProps) {
+    req.add_property(handle, props.fb_id, property::Value::Framebuffer(None));
+    req.add_property(handle, props.crtc_id, property::Value::CRTC(None));
 }
 
-/// The zone is hidden or its client went away: its plane goes off with the next commit, and
-/// the zone is a texture again until it is activated anew.
+/// A new frame of a zone on its plane; replaces one not committed yet, which never reached the
+/// screen and is given back at once.
+pub(crate) fn queue(tag: &str, frame: PlaneFrame) {
+    lock().queue(tag, frame);
+}
+
+/// The zone `tag` is hidden: no activation until `show`. The bridge takes it off its plane.
 pub(crate) fn hide(tag: &str) {
-    let mut state = lock();
-    if let Some(zone) = state.zones.get_mut(tag) {
+    if let Some(zone) = lock().zones.get_mut(tag) {
         zone.hidden = true;
-        if zone.mode == Mode::Active {
-            info!("zone plane {tag}: off");
-            zone.disable = true;
-        }
-        if zone.mode != Mode::Failed {
-            zone.mode = Mode::Texture;
-        }
-        zone.pending = None;
     }
 }
 
@@ -610,6 +704,24 @@ pub(crate) fn show(tag: &str) {
     if let Some(zone) = lock().zones.get_mut(tag) {
         zone.hidden = false;
     }
+}
+
+/// First step of taking a zone off its plane: the frame the plane shows, for the looper to
+/// draw as the zone's texture from now on. The plane keeps showing it, and the hole stays,
+/// until `left`.
+pub(crate) fn take_shown(tag: &str) -> Option<PlaneFrame> {
+    lock().take_shown(tag)
+}
+
+/// Second step: the zone is drawn as a texture again (`failed`: for good), and its plane goes
+/// off with the first commit whose frame draws no hole for it.
+pub(crate) fn left(tag: &str, failed: bool) {
+    lock().left(tag, failed);
+}
+
+/// True while a plane may still scan out the buffer `serial`: it is not given back before.
+pub(crate) fn in_scanout(serial: u64) -> bool {
+    lock().in_scanout(serial)
 }
 
 /// True when the fence is gone or signals within `timeout`.
@@ -629,9 +741,9 @@ pub(crate) fn fence_signaled(fence: &OwnedFd, timeout: Duration) -> bool {
 }
 
 impl State {
-    /// True when the dashboard's commits have to carry zone planes.
+    /// True when the dashboard's flips have to carry zone planes.
     pub(crate) fn in_use(&self) -> bool {
-        self.enabled && self.zones.values().any(|z| z.mode == Mode::Active || z.disable)
+        self.enabled && self.zones.values().any(|z| z.plane.is_some())
     }
 
     /// Waits for the newest commit (possibly the bridge's) to finish. False on timeout.
@@ -645,91 +757,268 @@ impl State {
         }
     }
 
-    /// Adds every zone plane that changed to a commit.
-    pub(crate) fn add_to_request(&mut self, req: &mut AtomicModeReq) {
-        self.in_commit.clear();
-        let Some(owner) = self.owner.as_ref() else { return };
-        for (tag, zone) in &mut self.zones {
-            let Some((handle, props)) = zone.plane else { continue };
-            if zone.disable {
-                add_plane(
-                    req,
-                    owner,
-                    handle,
-                    &props,
-                    None,
-                    ScreenRect { x: 0, y: 0, width: 0, height: 0 },
-                    None,
-                );
-                self.in_commit.push(tag.clone());
-                continue;
+    fn place(&mut self, tag: &str, rect: ScreenRect) {
+        if !self.enabled {
+            return;
+        }
+        self.building.get_or_insert_with(Instant::now);
+        let zone = self.zones.entry(tag.to_string()).or_insert_with(Zone::new);
+        if zone.flipped != Some(rect) {
+            debug!("zone plane {tag}: at {rect:?}");
+        }
+        zone.placed = Some(rect);
+    }
+
+    fn on_plane(&mut self, tag: &str) -> bool {
+        let Some(zone) = self.zones.get_mut(tag) else {
+            return false;
+        };
+        zone.hole = zone.mode == Mode::Active && zone.lit;
+        zone.hole
+    }
+
+    fn want(&self, tag: &str) -> Want {
+        if !self.enabled {
+            return Want::Texture;
+        }
+        match self.zones.get(tag) {
+            Some(z) if z.mode == Mode::Active => Want::Plane,
+            // Not while the plane it had is still on: a plane picked now would leave that one
+            // on for good.
+            Some(z)
+                if z.mode == Mode::Texture
+                    && z.plane.is_none()
+                    && !z.hidden
+                    && z.flipped.is_some()
+                    && !z.hole_flipped =>
+            {
+                Want::Activate
             }
-            if zone.mode != Mode::Active || !(zone.pending.is_some() || zone.moved) {
-                continue;
-            }
-            let Some(rect) = zone.rect else { continue };
-            let frame = zone.pending.as_ref().or(zone.shown.as_ref());
-            let Some(frame) = frame else { continue };
-            let fb = frame.fb.clone();
-            let acquire = zone.pending.as_ref().and_then(|f| f.acquire.as_ref());
-            if !add_plane(req, owner, handle, &props, Some(&fb), rect, acquire) {
-                // Scrolled off screen: switch the plane off, it comes back when it moves in.
-                add_plane(req, owner, handle, &props, None, rect, None);
-            }
-            self.in_commit.push(tag.clone());
+            _ => Want::Texture,
         }
     }
 
-    /// The commit with `add_to_request`'s planes went through; `out_fence` signals when it is
-    /// on screen. Frames it replaced are released behind that fence.
-    pub(crate) fn committed(&mut self, out_fence: Option<OwnedFd>) {
-        for tag in std::mem::take(&mut self.in_commit) {
-            let Some(zone) = self.zones.get_mut(&tag) else { continue };
-            zone.moved = false;
-            if zone.disable {
-                zone.disable = false;
-                zone.plane = None;
-                if let Some(old) = zone.shown.take() {
-                    old.release(out_fence.as_ref().and_then(|f| f.try_clone().ok()));
+    fn queue(&mut self, tag: &str, frame: PlaneFrame) {
+        match self.zones.get_mut(tag) {
+            // The zone's first frame for the plane is also its texture (the bridge sent it
+            // without a release) until the plane shows it: it is kept, and the newer one is
+            // given back, so that the texture's buffer stays with the master.
+            Some(zone) if zone.mode == Mode::Active && !zone.lit && zone.pending.is_some() => {
+                drop(frame)
+            }
+            Some(zone) if zone.mode == Mode::Active => zone.pending = Some(frame),
+            _ => drop(frame),
+        }
+    }
+
+    fn take_shown(&mut self, tag: &str) -> Option<PlaneFrame> {
+        let zone = self.zones.get_mut(tag)?;
+        zone.pending = None;
+        let frame = zone.shown.take()?;
+        if zone.plane.is_some() {
+            zone.leaving = Some(frame.serial);
+        }
+        Some(frame)
+    }
+
+    fn left(&mut self, tag: &str, failed: bool) {
+        let Some(zone) = self.zones.get_mut(tag) else {
+            return;
+        };
+        if zone.mode == Mode::Active {
+            info!("zone plane {tag}: off");
+        }
+        if failed || zone.mode == Mode::Failed {
+            zone.mode = Mode::Failed;
+        } else {
+            zone.mode = Mode::Texture;
+        }
+        zone.lit = false;
+        zone.pending = None;
+        zone.disable = zone.plane.is_some();
+    }
+
+    fn in_scanout(&mut self, serial: u64) -> bool {
+        self.retiring.retain(|(_, fence)| !fence_signaled(fence, Duration::ZERO));
+        self.retiring.iter().any(|(s, _)| *s == serial)
+            || self.zones.values().any(|z| {
+                z.leaving == Some(serial) || z.shown.as_ref().is_some_and(|f| f.serial == serial)
+            })
+    }
+
+    /// False while the renderer builds a frame: its flip carries the planes then.
+    fn may_pump(&self) -> bool {
+        self.building.is_none_or(|since| since.elapsed() >= BUILD_TIMEOUT)
+    }
+
+    /// The flip of the frame the renderer built: a plane goes where the frame draws its hole,
+    /// on where a hole comes and off where one goes, and a zone's new frame goes with it once
+    /// its client finished drawing it.
+    fn plan_flip(&self) -> Vec<(String, Change)> {
+        let mut changes = Vec::new();
+        for (tag, z) in &self.zones {
+            if z.plane.is_none() {
+                continue;
+            }
+            if z.disable || z.mode != Mode::Active || !z.hole {
+                // Off once the frame draws no hole for it: nothing may show through then. A
+                // plane being switched off waits for a frame without its hole.
+                if (z.disable || z.on_screen.is_some()) && !z.hole {
+                    changes.push((tag.clone(), Change::Off));
                 }
                 continue;
             }
-            if let Some(mut new) = zone.pending.take() {
-                new.acquire = None; // the kernel took its reference
-                if let Some(old) = zone.shown.replace(new) {
-                    old.release(out_fence.as_ref().and_then(|f| f.try_clone().ok()));
+            let Some(rect) = z.placed else { continue };
+            let new_frame = z.pending_ready();
+            if !new_frame && (z.shown.is_none() || z.on_screen == Some(rect)) {
+                continue;
+            }
+            changes.push((tag.clone(), Change::Show { rect, new_frame }));
+        }
+        changes
+    }
+
+    /// A commit of the bridge between two flips: new frames at the places the planes have on
+    /// screen, a zone's first frame where the frame on screen draws it as a texture, and
+    /// planes off whose zones the frame on screen draws no hole for.
+    fn plan_pump(&self) -> Vec<(String, Change)> {
+        let mut changes = Vec::new();
+        for (tag, z) in &self.zones {
+            if z.plane.is_none() {
+                continue;
+            }
+            if z.disable {
+                if !z.hole_flipped {
+                    changes.push((tag.clone(), Change::Off));
+                }
+                continue;
+            }
+            if z.mode != Mode::Active || !z.pending_ready() {
+                continue;
+            }
+            let rect = if z.lit { z.on_screen } else { z.flipped.filter(|_| !z.hole_flipped) };
+            if let Some(rect) = rect {
+                changes.push((tag.clone(), Change::Show { rect, new_frame: true }));
+            }
+        }
+        changes
+    }
+
+    /// Adds `changes` to `req`, and keeps them for `committed`.
+    fn add_changes(&mut self, req: &mut AtomicModeReq, changes: Vec<(String, Change)>) {
+        self.in_commit.clear();
+        let Some(owner) = self.owner.as_ref() else { return };
+        for (tag, change) in changes {
+            let Some(zone) = self.zones.get(&tag) else { continue };
+            let Some((handle, props)) = zone.plane else { continue };
+            let change = match change {
+                Change::Off => {
+                    add_plane_off(req, handle, &props);
+                    change
+                }
+                Change::Show { rect, new_frame } => {
+                    let frame = if new_frame { zone.pending.as_ref() } else { zone.shown.as_ref() };
+                    let Some(frame) = frame else { continue };
+                    if add_plane(req, owner, handle, &props, &frame.fb, rect) {
+                        change
+                    } else if zone.on_screen.is_some() {
+                        // Moved off screen: off, back when it moves in.
+                        add_plane_off(req, handle, &props);
+                        Change::Off
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            self.in_commit.push((tag, change));
+        }
+    }
+
+    /// The commit with `add_changes`' planes went through; `out_fence` signals when it is on
+    /// screen. The frames it replaced are released behind that fence. Returns what it showed.
+    fn committed(&mut self, out_fence: Option<OwnedFd>) -> Pumped {
+        let dup = |fence: &Option<OwnedFd>| fence.as_ref().and_then(|f| f.try_clone().ok());
+        let mut done = Pumped::default();
+        let State { zones, retiring, in_commit, .. } = self;
+        for (tag, change) in std::mem::take(in_commit) {
+            let Some(zone) = zones.get_mut(&tag) else { continue };
+            match change {
+                Change::Off => {
+                    zone.on_screen = None;
+                    if zone.disable {
+                        zone.disable = false;
+                        zone.plane = None;
+                        if let (Some(serial), Some(fence)) = (zone.leaving.take(), dup(&out_fence))
+                        {
+                            retiring.push((serial, fence));
+                        }
+                        if let Some(old) = zone.shown.take() {
+                            old.release(dup(&out_fence));
+                        }
+                    }
+                }
+                Change::Show { rect, new_frame } => {
+                    zone.on_screen = Some(rect);
+                    let Some(mut new) = zone.pending.take().filter(|_| new_frame) else {
+                        continue;
+                    };
+                    new.acquire = None; // the kernel took its reference
+                    if let Some(old) = zone.shown.replace(new) {
+                        old.release(dup(&out_fence));
+                    }
+                    if !zone.lit {
+                        zone.lit = true;
+                        done.lit.push(tag.clone());
+                    }
+                    done.shown.push(tag);
                 }
             }
         }
         self.last_fence = out_fence;
+        done
     }
 
-    /// The commit failed: nothing of it applies. Zones keep their pending frames.
+    /// The commit failed: nothing of it applies. Zones keep their frames.
     pub(crate) fn commit_failed(&mut self) {
         self.in_commit.clear();
     }
+
+    /// The renderer's frame went to the screen (`flipped`), or its flip failed: the next frame
+    /// places the zones anew.
+    fn frame_flipped(&mut self, flipped: bool) {
+        for zone in self.zones.values_mut() {
+            if flipped {
+                zone.flipped = zone.placed;
+                zone.hole_flipped = zone.hole;
+            }
+            zone.placed = None;
+            zone.hole = false;
+        }
+        self.building = None;
+    }
 }
 
-/// Commits the zone planes with new frames on their own, when the newest commit has finished.
-/// Returns the zones whose frame went to the screen (their clients may draw the next one).
+/// Commits the zone planes' new frames on their own, and switches planes off that no frame on
+/// screen needs, while the renderer builds no frame and the newest commit has finished.
 /// Called on the bridge thread.
-pub(crate) fn pump() -> Vec<String> {
+pub(crate) fn pump() -> Pumped {
     let mut state = lock();
-    if !state.enabled || !state.zones.values().any(Zone::has_work) {
-        return Vec::new();
+    if !state.enabled || !state.may_pump() {
+        return Pumped::default();
     }
-    if !state.wait_idle(Duration::ZERO) {
-        return Vec::new();
+    let changes = state.plan_pump();
+    if changes.is_empty() || !state.wait_idle(Duration::ZERO) {
+        return Pumped::default();
     }
     let Some((gbm, crtc, out_fence_ptr)) =
         state.owner.as_ref().map(|o| (o.gbm.clone(), o.crtc, o.out_fence_ptr))
     else {
-        return Vec::new();
+        return Pumped::default();
     };
     let mut req = AtomicModeReq::new();
-    state.add_to_request(&mut req);
+    state.add_changes(&mut req, changes);
     if state.in_commit.is_empty() {
-        return Vec::new();
+        return Pumped::default();
     }
     let mut out_fence_64: u64 = !0;
     if let Some(prop) = out_fence_ptr {
@@ -744,7 +1033,7 @@ pub(crate) fn pump() -> Vec<String> {
         Err(e) => {
             warn!("zone plane: device lock poisoned: {e}");
             state.commit_failed();
-            return Vec::new();
+            return Pumped::default();
         }
     };
     match result {
@@ -755,24 +1044,326 @@ pub(crate) fn pump() -> Vec<String> {
                 // SAFETY: the commit succeeded and handed us this new fd.
                 unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) }
             });
-            let tags = state.in_commit.clone();
-            state.committed(fence);
-            tags
+            state.committed(fence)
         }
         Err(e) if e.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error()) => {
             state.commit_failed();
-            Vec::new() // a flip of the dashboard is in flight: next poll
+            Pumped::default() // a flip of the dashboard is in flight: next poll
         }
         Err(e) => {
-            warn!("zone plane: commit failed ({e}); zones fall back to textures");
-            let tags = std::mem::take(&mut state.in_commit);
-            for tag in &tags {
-                if let Some(zone) = state.zones.get_mut(tag) {
-                    zone.mode = Mode::Failed;
-                    zone.pending = None;
-                }
-            }
-            Vec::new()
+            warn!("zone plane: commit failed ({e}); its zones fall back to textures");
+            let failed = std::mem::take(&mut state.in_commit);
+            Pumped { failed: failed.into_iter().map(|(tag, _)| tag).collect(), ..Pumped::default() }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    const TAG: &str = "#zone/a";
+    const R1: ScreenRect = ScreenRect { x: 10, y: 20, width: 100, height: 50 };
+    const R2: ScreenRect = ScreenRect { x: 10, y: 80, width: 100, height: 50 };
+
+    /// The serials of the buffers given back, in order.
+    type Released = Arc<Mutex<Vec<u64>>>;
+
+    fn handle<T: From<drm::control::RawResourceHandle>>(id: u32) -> T {
+        drm::control::from_u32(id).expect("a handle")
+    }
+
+    fn props() -> PlaneProps {
+        PlaneProps {
+            fb_id: handle(1),
+            crtc_id: handle(2),
+            src_x: handle(3),
+            src_y: handle(4),
+            src_w: handle(5),
+            src_h: handle(6),
+            crtc_x: handle(7),
+            crtc_y: handle(8),
+            crtc_w: handle(9),
+            crtc_h: handle(10),
+            zpos: None,
+        }
+    }
+
+    /// A fence that signals when `signal` is dropped.
+    fn fence() -> (OwnedFd, UnixStream) {
+        let (fence, signal) = UnixStream::pair().expect("a socket pair");
+        (fence.into(), signal)
+    }
+
+    /// A frame of the buffer `serial`; `acquire`: the client's fence, None when it is done.
+    fn frame(serial: u64, acquire: Option<OwnedFd>, released: &Released) -> PlaneFrame {
+        let fb = Arc::new(KmsFb {
+            gbm: None,
+            fb: handle(100 + serial as u32),
+            width: 100,
+            height: 50,
+            fourcc: 0x3432_5258,
+        });
+        let released = released.clone();
+        PlaneFrame::new(
+            fb,
+            serial,
+            acquire,
+            Box::new(move |_| released.lock().unwrap().push(serial)),
+        )
+    }
+
+    fn enabled() -> State {
+        State { enabled: true, ..State::new() }
+    }
+
+    /// A zone on its plane that shows the buffer `serial` at `rect`, as after a few frames.
+    fn lit_zone(state: &mut State, serial: u64, rect: ScreenRect, released: &Released) {
+        let mut zone = Zone::new();
+        zone.mode = Mode::Active;
+        zone.plane = Some((handle(50), props()));
+        zone.lit = true;
+        zone.on_screen = Some(rect);
+        zone.flipped = Some(rect);
+        zone.hole_flipped = true;
+        zone.shown = Some(frame(serial, None, released));
+        state.zones.insert(TAG.to_string(), zone);
+    }
+
+    /// What the renderer does for one frame that draws the zone at `rect`.
+    fn build_frame(state: &mut State, rect: ScreenRect) -> bool {
+        state.place(TAG, rect);
+        state.on_plane(TAG)
+    }
+
+    /// The changes as a commit takes them (no device: they are only kept).
+    fn commit(state: &mut State, changes: Vec<(String, Change)>) -> Pumped {
+        state.in_commit = changes;
+        state.committed(None)
+    }
+
+    #[test]
+    fn a_plane_is_cut_to_the_screen_and_scaled_to_its_buffer() {
+        let screen = (1920, 1080);
+        // half a 400 x 300 rect left of the screen, a 800 x 600 buffer: twice the pixels
+        let rect = ScreenRect { x: -100, y: 50, width: 400, height: 300 };
+        assert_eq!(
+            plane_geometry(screen, rect, (800, 600)),
+            Some(PlaneGeometry {
+                src_x: 200 << 16,
+                src_y: 0,
+                src_w: 600 << 16,
+                src_h: 600 << 16,
+                crtc_x: 0,
+                crtc_y: 50,
+                crtc_w: 300,
+                crtc_h: 300,
+            })
+        );
+        // past the bottom right corner, one buffer pixel a screen pixel
+        let rect = ScreenRect { x: 1800, y: 1000, width: 240, height: 160 };
+        assert_eq!(
+            plane_geometry(screen, rect, (240, 160)),
+            Some(PlaneGeometry {
+                src_x: 0,
+                src_y: 0,
+                src_w: 120 << 16,
+                src_h: 80 << 16,
+                crtc_x: 1800,
+                crtc_y: 1000,
+                crtc_w: 120,
+                crtc_h: 80,
+            })
+        );
+        // a fractional scale: 3 buffer pixels on 2 screen pixels
+        let rect = ScreenRect { x: 0, y: 0, width: 200, height: 100 };
+        let g = plane_geometry(screen, rect, (300, 150)).unwrap();
+        assert_eq!((g.src_w, g.src_h), (300 << 16, 150 << 16));
+    }
+
+    #[test]
+    fn a_plane_off_screen_or_of_no_size_is_none() {
+        let screen = (1920, 1080);
+        let left = ScreenRect { x: -400, y: 0, width: 400, height: 300 };
+        let below = ScreenRect { x: 0, y: 1080, width: 400, height: 300 };
+        let empty = ScreenRect { x: 0, y: 0, width: 0, height: 300 };
+        for rect in [left, below, empty] {
+            assert_eq!(plane_geometry(screen, rect, (400, 300)), None, "{rect:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_flip_moves_a_plane_and_pump_keeps_it_where_it_is() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 1, R1, &released);
+        // The renderer builds a frame that scrolls the zone to R2.
+        assert!(build_frame(&mut state, R2), "the hole is drawn");
+        state.zones.get_mut(TAG).unwrap().pending = Some(frame(2, None, &released));
+        assert!(!state.may_pump(), "pump leaves the planes to the frame being built");
+        // Had it run, it would have shown the new frame where the plane is, not at R2.
+        assert_eq!(
+            state.plan_pump(),
+            vec![(TAG.to_string(), Change::Show { rect: R1, new_frame: true })]
+        );
+        // The flip moves the plane with the hole, and takes the new frame along.
+        assert_eq!(
+            state.plan_flip(),
+            vec![(TAG.to_string(), Change::Show { rect: R2, new_frame: true })]
+        );
+        let changes = state.plan_flip();
+        let done = commit(&mut state, changes);
+        state.frame_flipped(true);
+        assert_eq!(done.shown, vec![TAG.to_string()]);
+        assert_eq!(state.zones[TAG].on_screen, Some(R2));
+        assert!(state.may_pump());
+        assert_eq!(*released.lock().unwrap(), vec![1], "the replaced frame is given back");
+    }
+
+    #[test]
+    fn a_frame_that_does_not_move_leaves_the_plane_alone() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 1, R1, &released);
+        assert!(build_frame(&mut state, R1));
+        assert!(state.plan_flip().is_empty());
+    }
+
+    #[test]
+    fn a_frame_its_client_did_not_finish_waits_for_pump() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 1, R1, &released);
+        let (acquire, signal) = fence();
+        state.zones.get_mut(TAG).unwrap().pending = Some(frame(2, Some(acquire), &released));
+        assert!(build_frame(&mut state, R1));
+        assert!(state.plan_flip().is_empty(), "the flip does not wait for the client");
+        state.frame_flipped(true);
+        assert!(state.plan_pump().is_empty(), "nor does pump");
+        drop(signal);
+        assert_eq!(
+            state.plan_pump(),
+            vec![(TAG.to_string(), Change::Show { rect: R1, new_frame: true })]
+        );
+    }
+
+    #[test]
+    fn a_zone_s_first_frame_goes_under_its_texture_and_then_lights_the_hole() {
+        let released = Released::default();
+        let mut state = enabled();
+        // The frame on screen draws the zone as a texture at R1.
+        assert!(!build_frame(&mut state, R1));
+        state.frame_flipped(true);
+        assert_eq!(state.want(TAG), Want::Activate);
+        // activate(), without a device
+        let zone = state.zones.get_mut(TAG).unwrap();
+        zone.mode = Mode::Active;
+        zone.plane = Some((handle(50), props()));
+        state.queue(TAG, frame(1, None, &released));
+        state.queue(TAG, frame(2, None, &released));
+        assert_eq!(*released.lock().unwrap(), vec![2], "the first frame is kept, it is the texture");
+        assert!(!state.on_plane(TAG), "no hole before the plane shows a frame");
+        assert_eq!(
+            state.plan_pump(),
+            vec![(TAG.to_string(), Change::Show { rect: R1, new_frame: true })]
+        );
+        let changes = state.plan_pump();
+        let done = commit(&mut state, changes);
+        assert_eq!(done.lit, vec![TAG.to_string()], "the dashboard draws the hole now");
+        assert!(build_frame(&mut state, R1));
+    }
+
+    #[test]
+    fn a_zone_leaves_its_plane_after_its_frame_was_handed_over() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 7, R1, &released);
+        // The bridge hands the shown frame to the looper; the plane still shows it.
+        let shown = state.take_shown(TAG).expect("the shown frame");
+        assert_eq!(shown.serial(), 7);
+        shown.disarm();
+        assert!(state.in_scanout(7));
+        assert!(build_frame(&mut state, R1), "the hole stays until the zone has left");
+        state.frame_flipped(true);
+        state.left(TAG, false);
+        assert_eq!(state.want(TAG), Want::Texture, "no new plane while the old one is on");
+        // The frame flipped last still drew the hole: the plane stays.
+        assert!(state.plan_pump().is_empty());
+        // The next frame draws the texture, and its flip switches the plane off.
+        assert!(!build_frame(&mut state, R1));
+        assert_eq!(state.plan_flip(), vec![(TAG.to_string(), Change::Off)]);
+        let (out_fence, on_screen) = fence();
+        state.in_commit = state.plan_flip();
+        state.committed(Some(out_fence));
+        state.frame_flipped(true);
+        assert!(state.zones[TAG].plane.is_none());
+        assert!(state.in_scanout(7), "scanned out until the flip is on screen");
+        drop(on_screen);
+        assert!(!state.in_scanout(7));
+        assert!(released.lock().unwrap().is_empty(), "the looper gives the buffer back");
+        assert_eq!(state.want(TAG), Want::Activate, "the plane is free again");
+    }
+
+    #[test]
+    fn a_hidden_zone_s_plane_goes_off_with_pump() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 1, R1, &released);
+        // The frame on screen no longer draws the zone.
+        state.frame_flipped(true);
+        hide_in(&mut state);
+        let shown = state.take_shown(TAG).unwrap();
+        drop(shown); // the zone is not drawn: the buffer goes back (after the plane is off)
+        state.left(TAG, false);
+        assert_eq!(state.plan_pump(), vec![(TAG.to_string(), Change::Off)]);
+        assert_eq!(state.want(TAG), Want::Texture, "hidden");
+    }
+
+    fn hide_in(state: &mut State) {
+        state.zones.get_mut(TAG).unwrap().hidden = true;
+    }
+
+    #[test]
+    fn a_zone_not_drawn_in_a_frame_has_its_plane_off_until_it_is_drawn_again() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 1, R1, &released);
+        state.building = Some(Instant::now()); // a frame without the zone
+        assert_eq!(state.plan_flip(), vec![(TAG.to_string(), Change::Off)]);
+        let changes = state.plan_flip();
+        commit(&mut state, changes);
+        state.frame_flipped(true);
+        assert!(build_frame(&mut state, R1), "still lit: drawn as a hole when it is back");
+        assert_eq!(
+            state.plan_flip(),
+            vec![(TAG.to_string(), Change::Show { rect: R1, new_frame: false })]
+        );
+    }
+
+    #[test]
+    fn a_failed_commit_keeps_the_frames() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 1, R1, &released);
+        state.zones.get_mut(TAG).unwrap().pending = Some(frame(2, None, &released));
+        state.in_commit = state.plan_pump();
+        state.commit_failed();
+        let zone = &state.zones[TAG];
+        assert_eq!(zone.pending.as_ref().map(PlaneFrame::serial), Some(2));
+        assert_eq!(zone.shown.as_ref().map(PlaneFrame::serial), Some(1));
+        assert!(released.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_zone_is_not_activated_again() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 1, R1, &released);
+        drop(state.take_shown(TAG));
+        state.left(TAG, true);
+        commit(&mut state, vec![(TAG.to_string(), Change::Off)]);
+        assert_eq!(state.want(TAG), Want::Texture);
+        assert_eq!(state.zones[TAG].mode, Mode::Failed);
     }
 }
