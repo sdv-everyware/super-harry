@@ -343,26 +343,8 @@ impl Bridge {
             }
             self.drain_releases(release_rx);
             self.drain_deferred();
-            // Zones on planes: commit their new frames; a frame on screen counts as shown.
-            let pumped = zone_plane::pump();
-            for tag in &pumped.shown {
-                for z in
-                    self.zones.values_mut().filter(|z| &z.tag == tag && z.frame_pending.is_some())
-                {
-                    z.shown = true;
-                }
-            }
-            if !pumped.lit.is_empty() {
-                // A plane shows its zone's first frame: the next frame draws the hole over it.
-                let _ =
-                    self.looper_tx.send(LooperMessage::RequestRedraw(RedrawTarget::AllDisplays));
-            }
-            for tag in &pumped.failed {
-                self.leave_plane(tag, true);
-            }
-            for tag in &pumped.leave {
-                self.leave_plane(tag, false);
-            }
+            // Zones on planes: commit their new frames.
+            self.on_pumped(zone_plane::pump());
             self.answer_stale_frames();
             // SAFETY: `self.server` is live.
             unsafe { hws::hws_flush(self.server) };
@@ -395,6 +377,28 @@ impl Bridge {
                 hws::HWS_EVENT_BUFFER_DESTROYED => self.on_buffer_destroyed(ev.buffer_serial),
                 other => warn!("unknown server event {other}"),
             }
+        }
+    }
+
+    /// What the zone planes did: a zone's new frame on its plane counts as shown, a plane's
+    /// first frame needs a redraw for its hole, and a zone whose commit failed or that the
+    /// renderer cannot place leaves its plane.
+    fn on_pumped(&mut self, pumped: zone_plane::Pumped) {
+        for tag in &pumped.shown {
+            for z in self.zones.values_mut().filter(|z| &z.tag == tag && z.frame_pending.is_some())
+            {
+                z.shown = true;
+            }
+        }
+        if !pumped.lit.is_empty() {
+            // A plane shows its zone's first frame: the next frame draws the hole over it.
+            let _ = self.looper_tx.send(LooperMessage::RequestRedraw(RedrawTarget::AllDisplays));
+        }
+        for tag in &pumped.failed {
+            self.leave_plane(tag, true);
+        }
+        for tag in &pumped.leave {
+            self.leave_plane(tag, false);
         }
     }
 
@@ -687,9 +691,15 @@ impl Bridge {
                     }
                 }
                 Ok(ExternalRendererMessage::SwapComplete) => {
-                    // The callback itself goes out in answer_stale_frames, which paces it.
+                    // The callback itself goes out in answer_stale_frames, which paces it. A
+                    // zone on its own plane is shown by the plane's commits (on_pumped), not
+                    // by the dashboard's: a callback with every flip of an animating dashboard
+                    // let its client send frames faster than the plane took them, and each
+                    // replaced the last one before it was ready.
                     for z in self.zones.values_mut().filter(|z| z.frame_pending.is_some()) {
-                        z.shown = true;
+                        if !zone_plane::active(&z.tag) {
+                            z.shown = true;
+                        }
                     }
                 }
                 Ok(ExternalRendererMessage::RenderStart) => {}
@@ -1025,6 +1035,25 @@ mod tests {
         drop(on_screen);
         bridge.drain_deferred();
         assert_eq!(shim.released(), vec![(0x4000, true)], "released with the signaled fence");
+    }
+
+    #[test]
+    fn a_zone_on_a_plane_is_shown_by_the_plane_not_by_the_dashboard_s_flips() {
+        let _state = test_state::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        test_state::reset();
+        let shim = FakeShim::default();
+        let (mut bridge, _looper_rx, _release_rx) = test_bridge(&shim);
+        let zone = bind(&mut bridge, 0x200);
+        test_state::put_zone(TAG, plane_frame(7, &Arc::new(Mutex::new(Vec::new()))), true);
+        bridge.zones.get_mut(&(zone as usize)).unwrap().frame_pending = Some(Instant::now());
+        // The dashboard flips while the plane's new frame is not ready.
+        let (sync_tx, sync_rx) = channel();
+        sync_tx.send(ExternalRendererMessage::SwapComplete).unwrap();
+        assert!(bridge.drain_looper_messages(&sync_rx));
+        assert!(!bridge.zones[&(zone as usize)].shown, "answered by a flip that showed nothing");
+        // The plane shows the frame.
+        bridge.on_pumped(zone_plane::Pumped { shown: vec![TAG.to_string()], ..Default::default() });
+        assert!(bridge.zones[&(zone as usize)].shown);
     }
 
     #[test]

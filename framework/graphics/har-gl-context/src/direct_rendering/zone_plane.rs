@@ -307,6 +307,8 @@ pub(crate) struct State {
     /// Buffers a commit took off a plane, with that commit's fence: scanned out until it
     /// signals.
     retiring: Vec<(u64, OwnedFd)>,
+    /// Zones whose new frame a flip of the dashboard showed, for the bridge's next `pump`.
+    flip_shown: Vec<String>,
 }
 
 impl State {
@@ -320,6 +322,7 @@ impl State {
             in_commit: Vec::new(),
             building: None,
             retiring: Vec::new(),
+            flip_shown: Vec::new(),
         }
     }
 }
@@ -389,7 +392,7 @@ impl MergedCommit for DashboardFlip {
     fn committed(&mut self, fence: Option<OwnedFd>) {
         if self.with_planes {
             // The zones' replaced frames are released behind the flip's fence.
-            self.state.committed(fence);
+            self.state.flip_committed(fence);
         }
         self.state.frame_flipped(true);
     }
@@ -1033,11 +1036,26 @@ pub(crate) fn pump() -> Pumped {
     let mut state = lock();
     let leave: Vec<String> =
         state.zones.iter().filter(|(_, z)| z.leave_asked).map(|(tag, _)| tag.clone()).collect();
-    let done = state.pump();
+    let flipped = std::mem::take(&mut state.flip_shown);
+    let mut done = state.pump();
+    done.shown.extend(flipped);
     Pumped { leave, ..done }
 }
 
+/// True when the zone `tag` has a plane of its own: its frames go there, and its client's
+/// frame callbacks follow the plane's commits (`Pumped::shown`), not the dashboard's.
+pub(crate) fn active(tag: &str) -> bool {
+    lock().zones.get(tag).is_some_and(|z| z.mode == Mode::Active)
+}
+
 impl State {
+    /// A flip of the dashboard with zone planes went through: as `committed`, and the zones
+    /// whose new frame it showed go to the bridge with its next `pump`.
+    fn flip_committed(&mut self, fence: Option<OwnedFd>) {
+        let done = self.committed(fence);
+        self.flip_shown.extend(done.shown);
+    }
+
     /// `pump` without the zones to take off.
     fn pump(&mut self) -> Pumped {
         let state = self;
@@ -1328,6 +1346,18 @@ mod tests {
         assert_eq!(state.zones[TAG].on_screen, Some(R2));
         assert!(state.may_pump());
         assert_eq!(*released.lock().unwrap(), vec![1], "the replaced frame is given back");
+    }
+
+    #[test]
+    fn a_new_frame_that_a_flip_shows_goes_to_the_bridge() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 1, R1, &released);
+        state.zones.get_mut(TAG).unwrap().pending = Some(frame(2, None, &released));
+        assert!(build_frame(&mut state, R1));
+        state.in_commit = state.plan_flip();
+        state.flip_committed(None);
+        assert_eq!(state.flip_shown, vec![TAG.to_string()], "for the bridge's next pump");
     }
 
     #[test]
