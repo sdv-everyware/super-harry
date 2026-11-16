@@ -26,10 +26,10 @@ inside it, each in its own zone:
   app gives a tag: the frame `#main/zone-a` gets the tag `#zone/a` (the smart home panel does it in
   [`ui_model.rs`](https://github.com/sdv-everyware/smarthome-app/blob/main/src/ui_model.rs#L22-L60)).
 - **Each app says which zone it is shown in.** A harry app names its tag when it starts
-  ([`zone_tag`](reference/platforms/har-platform-android/src/looper/android.rs#L647-L662) in its display parameters, sent with
+  ([`zone_tag`](reference/platforms/har-platform-android/src/looper/android.rs#L630-L645) in its display parameters, sent with
   [`har_zone`](framework/protocols/har-zone/har-zone.xml)). An ordinary Wayland app, such as a
   browser (experimental), names none and gets the main app's default tag
-  ([`xdg_default_tag`](framework/graphics/har-gl-context/src/wayland_bridge/bridge.rs#L53-L71)).
+  ([`xdg_default_tag`](framework/graphics/har-gl-context/src/wayland_bridge/bridge.rs#L53-L73)).
 - Touch on a zone goes to the app shown there.
 
 <img alt="The main harry app has a frame per zone, each with a tag; harry app A names #zone/a, harry app B names #zone/b, and a browser without a tag gets the default #zone/browser" src="docs/zones.svg" width="880">
@@ -44,9 +44,9 @@ How a frame of an app reaches the screen:
 1. The app connects to the panel, which is the Wayland compositor
    ([`har-wayland-server`](framework/graphics/har-wayland-server/har_wayland_server.c)). A harry app binds its surface to its tag with
    [`har_zone`](framework/protocols/har-zone/har-zone.xml) (`bind(surface, tag)`, from
-   [`zone_tag`](reference/platforms/har-platform-android/src/looper/android.rs#L647-L662)); a browser (Cog, experimental) uses plain xdg-shell and lands in
+   [`zone_tag`](reference/platforms/har-platform-android/src/looper/android.rs#L630-L645)); a browser (Cog, experimental) uses plain xdg-shell and lands in
    the default zone.
-2. The app renders on the GPU and sends the buffer: a [dmabuf](framework/graphics/har-wayland-server/har_wayland_server.c#L353) with explicit sync,
+2. The app renders on the GPU and sends the buffer: a [dmabuf](framework/graphics/har-wayland-server/har_wayland_server.c#L422) with explicit sync,
    or wl_shm. [`wl_drm`](framework/protocols/wl-drm/wayland-drm.xml) tells a Mesa EGL client which
    GPU to use, so it does not fall back to software. A harry app does this in
    [`wayland_surface`](framework/graphics/har-gl-context/src/wayland_surface), a
@@ -54,7 +54,7 @@ How a frame of an app reaches the screen:
    (`HarGlContextId::WaylandSurface`) that the client variant of the platform
    (`libharry_app_platform_specific_client`) creates.
 3. [`wayland_bridge`](framework/graphics/har-gl-context/src/wayland_bridge/bridge.rs) turns the buffer into an external image of that zone, and harry
-   draws it with the rest of the screen. Opt-in ([`BridgeConfig::zone_plane`](framework/graphics/har-gl-context/src/wayland_bridge/bridge.rs#L53-L71)), a
+   draws it with the rest of the screen. Opt-in ([`BridgeConfig::zone_plane`](framework/graphics/har-gl-context/src/wayland_bridge/bridge.rs#L53-L73)), a
    dmabuf zone gets a display plane of its own under the screen instead, and only that plane is
    committed ([`zone_plane.rs`](framework/graphics/har-gl-context/src/direct_rendering/zone_plane.rs)).
    The zone planes join the display's flips as its
@@ -63,8 +63,8 @@ How a frame of an app reaches the screen:
    [`listen_for_zone_planes`](framework/graphics/har-gl-context/src/wayland_bridge/mod.rs#L43-L48)
    before it creates the looper.
 4. The panel sends the frame callback when the frame is shown (at most
-   [`zone_max_fps`](framework/graphics/har-gl-context/src/wayland_bridge/bridge.rs#L53-L71)), and a touch that starts on the zone goes to the app as
-   [`wl_touch`](framework/graphics/har-wayland-server/har_wayland_server.c#L1274), in zone coordinates.
+   [`zone_max_fps`](framework/graphics/har-gl-context/src/wayland_bridge/bridge.rs#L53-L73)), and a touch that starts on the zone goes to the app as
+   [`wl_touch`](framework/graphics/har-wayland-server/har_wayland_server.c#L1413), in zone coordinates.
 
 ### Faster
 

@@ -59,6 +59,18 @@ focuses on:
   EGL pbuffers, often employed in headless environments for testing or batch
   processing where a physical display is not available.
 
+- `wayland_surface` (Cargo feature `wayland`): `HarWaylandSurfaceContext`, the
+  client's side of Wayland zones. The frame goes to a zone of a HAR master over
+  Wayland (the C shim in `har-wayland-client`) instead of to a display;
+  `zone_input` hands the zone's touches to the app.
+
+- `wayland_bridge` (feature `wayland`): the master's side. A thread that serves
+  Wayland clients (the C shim in `har-wayland-server`) and shows each client
+  buffer as an external image of its zone's node.
+
+- `direct_rendering::zone_plane` (feature `wayland`): zones on display planes
+  of their own, under the dashboard's plane (`BridgeConfig::zone_plane`).
+
 ## Building Blocks
 
 These are the pieces that every context kind of this crate is made of, and that new
@@ -80,8 +92,9 @@ kinds (for example a context that presents to a compositor) build on.
   One DRM file descriptor and GBM device per card path, behind one lock, shared by every
   KMS context on the card and by code that commits planes on it.
 - **Planes in the KMS flip** (`ScanoutListener`, set with `set_scanout_listener` before
-  the display is added). The first KMS context that comes up tells the listener its device, CRTC, plane, out fence property, mode size and
-  zpos. Each of its flips then takes the listener's lock (before the device lock), lets
+  the display is added). The first KMS context that comes up tells the listener its
+  device, CRTC, plane, out fence property, mode size and zpos. Each of its flips then
+  takes the listener's lock (before the device lock), lets
   the listener add properties to the atomic request, and tells it the outcome with a
   copy of the out fence (or the retire fence).
 
@@ -95,6 +108,7 @@ factory the first time an id is used and keeps the context until `remove_context
 | `DirectRendering` | `HarDirectRenderingContext` | a draw framebuffer, blitted into three scanout buffers flipped with atomic KMS |
 | `Surfaceless` | `HarSurfacelessContext` | a multisampled framebuffer object of its own |
 | `Window` | `HarWindowSurfaceContext` | an EGL window surface of a native window |
+| `WaylandSurface` | `HarWaylandSurfaceContext` | a draw framebuffer, blitted into a ring of three GBM dmabufs (or copied into wl_shm buffers) presented to a zone of a HAR master; feature `wayland`, `NotFound` without it |
 
 To add a kind: an id type in `har_platform_api::graphics`, a variant of
 `HarGlContextId`, a `GlContextFactory` method (with a default that returns

@@ -21,8 +21,8 @@
  * The master harry is the Wayland server of the multi-process display design:
  * clients submit dmabuf buffers, the master draws each one into a node of its
  * own document. This shim owns the wl_display, the globals and every protocol
- * object; the Rust side (wayland_bridge in harry) only sees opaque zones and
- * buffers plus a queue of events it drains after each dispatch.
+ * object; the Rust side (wayland_bridge in har-gl-context) only sees opaque
+ * zones and buffers plus a queue of events it drains after each dispatch.
  *
  * Globals served:
  *   wl_compositor v4                         surfaces, attach/commit/frame
@@ -30,9 +30,13 @@
  *   zwp_linux_dmabuf_v1 v3                   dmabuf import with modifiers
  *   zwp_linux_explicit_synchronization_v1 v2 acquire and release fences
  *   har_zone_manager v1                      surface -> document node tag
+ *   wl_seat v5                               touch only (hws_zone_touch)
+ *   xdg_wm_base v3                           windows of ordinary apps as zones
+ *   wl_output v3                             the panel's size
+ *   wl_drm v2                                the render node, for Mesa clients
  *
- * Not served yet (foreign clients, phase 2): wl_subcompositor, xdg_wm_base,
- * wl_seat.
+ * Not served: wl_subcompositor, wl_data_device_manager, pointer and keyboard
+ * input (a client that asks gets inert objects).
  *
  * Ownership rules, so the Rust side never guesses:
  *   - A zone pointer is valid from HWS_EVENT_ZONE_BOUND until the
@@ -44,8 +48,9 @@
  *   - An acquire fence fd in HWS_EVENT_ZONE_COMMIT is owned by the caller.
  *   - The release fence fd passed to hws_buffer_release is owned by the shim.
  *
- * Threading: every function must be called from one thread, the thread that
- * drives the master's looper. libwayland-server is not thread safe.
+ * Threading: every function must be called from one thread, the bridge's
+ * thread (wayland_bridge), which serves the clients next to the looper's.
+ * libwayland-server is not thread safe.
  */
 
 #include <stdint.h>

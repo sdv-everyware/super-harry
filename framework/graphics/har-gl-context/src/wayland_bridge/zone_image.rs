@@ -147,7 +147,7 @@ const MAX_PENDING_GL_ERRORS: usize = 16;
 pub(crate) enum Backing {
     /// A client dmabuf imported as an EGLImage: zero copy.
     Image(Arc<ImportedImage>),
-    /// Pixels copied out of a wl_shm buffer (a client whose GPU cannot export dmabufs).
+    /// Pixels copied out of a wl_shm buffer (a client whose GPU cannot import dmabufs).
     /// Uploaded with glTexImage2D when bound. `fourcc` says the byte order.
     Pixels { data: Vec<u8>, stride: u32, fourcc: u32 },
 }
