@@ -82,6 +82,17 @@ rust_library {
 rust_test {
     name: "har_gl_context_tests",
     defaults: ["libhar_gl_context_defaults"],
+    // Also on the host: zone planes, the Wayland bridge and KMS requests need no device, and
+    // the EGL tests run on the host's EGL.
+    host_supported: true,
+    target: {
+        host: {
+            // The host's libgbm leaves libdrm to the process (allow_undefined_symbols): it is
+            // linked here, and kept although no code of the test calls it.
+            shared_libs: ["libdrm"],
+            ld_flags: ["-Wl,--no-as-needed"],
+        },
+    },
     rustlibs: [
         "libmockall",
         "liblogger",

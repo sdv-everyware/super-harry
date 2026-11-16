@@ -13,7 +13,7 @@
  */
 
 #define LOG_TAG "har_wayland_client"
-/* memfd_create: bionic declares it always, glibc only with _GNU_SOURCE (host checks). */
+/* memfd_create: bionic declares it always; mkostemp (host builds, for tests) needs it in glibc. */
 #define _GNU_SOURCE 1
 
 #include "har_wayland_client.h"
@@ -715,9 +715,18 @@ hwc_buffer* hwc_shm_buffer_create(hwc_connection* conn, uint32_t width, uint32_t
         return NULL;
     }
     size_t size = (size_t)stride * height;
+#if defined(__ANDROID__)
     int fd = memfd_create("har-zone-shm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+#else
+    /* Host builds are for tests, and the host's C library may predate memfd_create. */
+    char path[] = "/tmp/har-zone-shm-XXXXXX";
+    int fd = mkostemp(path, O_CLOEXEC);
+    if (fd >= 0) {
+        unlink(path);
+    }
+#endif
     if (fd < 0) {
-        ALOGE("memfd_create failed: %s", strerror(errno));
+        ALOGE("cannot create the shared memory of a wl_shm buffer: %s", strerror(errno));
         return NULL;
     }
     if (ftruncate(fd, (off_t)size) < 0) {

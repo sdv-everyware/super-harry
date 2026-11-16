@@ -28,6 +28,7 @@ use std::sync::OnceLock;
 use std::sync::Weak;
 
 /// EGL_PLATFORM_ANDROID_KHR, from EGL_KHR_platform_android.
+#[cfg(target_os = "android")]
 const PLATFORM_ANDROID: khronos_egl::Enum = 0x3141;
 /// EGL_PLATFORM_SURFACELESS_MESA, from EGL_MESA_platform_surfaceless.
 #[cfg(not(target_os = "android"))]
