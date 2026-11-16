@@ -35,8 +35,8 @@ use crate::egl::display::Display;
 pub enum SocketSource {
     /// A socket name. Resolved in this order: an init-provided socket of that name
     /// (`ANDROID_SOCKET_<name>` in the environment, the `socket` option of an init
-    /// service), then `$XDG_RUNTIME_DIR/<name>`. Without `XDG_RUNTIME_DIR` the bridge
-    /// sets it to [`DEFAULT_RUNTIME_DIR`].
+    /// service), then `$XDG_RUNTIME_DIR/<name>`. Without `XDG_RUNTIME_DIR` the socket is
+    /// made in [`DEFAULT_RUNTIME_DIR`].
     Name(String),
     /// An already bound and listening unix socket. The bridge owns it afterwards.
     Fd(i32),
@@ -175,13 +175,15 @@ fn create_server(socket: &SocketSource) -> Result<*mut hws::hws_server, String> 
                 // SAFETY: init created this listening socket for us; the shim owns it now.
                 unsafe { hws::hws_create_fd(fd) }
             } else {
-                if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-                    std::env::set_var("XDG_RUNTIME_DIR", DEFAULT_RUNTIME_DIR);
-                }
-                let cname = CString::new(name.as_str()).map_err(|e| e.to_string())?;
+                // The shim resolves a relative name in XDG_RUNTIME_DIR. Without it the socket
+                // is named by its whole path: the environment is not changed, as other
+                // threads may read it.
+                let dir = std::env::var("XDG_RUNTIME_DIR").ok();
+                let path = socket_path(name, dir.as_deref());
+                let cname = CString::new(path.as_str()).map_err(|e| e.to_string())?;
                 info!(
-                    "wayland bridge: listening on {}/{name}",
-                    std::env::var("XDG_RUNTIME_DIR").unwrap_or_default()
+                    "wayland bridge: listening on {}",
+                    dir.map_or(path, |d| format!("{d}/{name}"))
                 );
                 // SAFETY: `cname` is a valid C string for the duration of the call.
                 unsafe { hws::hws_create(cname.as_ptr()) }
@@ -748,6 +750,16 @@ impl Bridge {
     }
 }
 
+/// The name to give the shim for the socket `name`: as it is when XDG_RUNTIME_DIR
+/// (`runtime_dir`) is set or it is a path already, else its path in DEFAULT_RUNTIME_DIR.
+fn socket_path(name: &str, runtime_dir: Option<&str>) -> String {
+    if runtime_dir.is_some() || name.starts_with('/') {
+        name.to_string()
+    } else {
+        format!("{DEFAULT_RUNTIME_DIR}/{name}")
+    }
+}
+
 /// Whether a wl_shm buffer of `width` x `height` with rows of `stride` bytes may be copied and
 /// uploaded. The compositor library checks only stride >= width. The upload reads 4 bytes a
 /// pixel from rows of `stride` bytes, and the copy is made for every commit: a client's numbers
@@ -804,6 +816,13 @@ mod tests {
 
     const NOW: Duration = Duration::ZERO;
     const MS_10: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn without_a_runtime_dir_the_socket_goes_to_the_default_one() {
+        assert_eq!(socket_path("wayland-har", None), format!("{DEFAULT_RUNTIME_DIR}/wayland-har"));
+        assert_eq!(socket_path("wayland-har", Some("/run/har")), "wayland-har");
+        assert_eq!(socket_path("/dev/socket/har", None), "/dev/socket/har");
+    }
 
     #[test]
     fn a_wl_shm_buffer_of_whole_pixels_and_little_padding_is_usable() {

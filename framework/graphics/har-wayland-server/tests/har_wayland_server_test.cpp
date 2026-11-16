@@ -32,6 +32,8 @@
 
 #include "har-zone-client-protocol.h"
 #include "har_wayland_server.h"
+#include "linux-dmabuf-unstable-v1-client-protocol.h"
+#include "linux-explicit-synchronization-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
 // The test's clients disconnect without destroying their proxies (libwayland leaves that to the
@@ -53,6 +55,8 @@ struct Client {
     wl_seat* seat = nullptr;
     xdg_wm_base* wm_base = nullptr;
     har_zone_manager* zones = nullptr;
+    zwp_linux_dmabuf_v1* dmabuf = nullptr;
+    zwp_linux_explicit_synchronization_v1* sync = nullptr;
 
     ~Client() {
         if (display != nullptr) {
@@ -93,6 +97,12 @@ void RegistryGlobal(void* data, wl_registry* registry, uint32_t name, const char
     } else if (iface == har_zone_manager_interface.name) {
         c->zones = static_cast<har_zone_manager*>(
                 wl_registry_bind(registry, name, &har_zone_manager_interface, 1));
+    } else if (iface == zwp_linux_dmabuf_v1_interface.name) {
+        c->dmabuf = static_cast<zwp_linux_dmabuf_v1*>(
+                wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, 3));
+    } else if (iface == zwp_linux_explicit_synchronization_v1_interface.name) {
+        c->sync = static_cast<zwp_linux_explicit_synchronization_v1*>(wl_registry_bind(
+                registry, name, &zwp_linux_explicit_synchronization_v1_interface, 2));
     }
 }
 
@@ -143,6 +153,20 @@ wl_callback* RequestFrame(wl_surface* surface, int* done) {
     wl_callback* callback = wl_surface_frame(surface);
     wl_callback_add_listener(callback, &listener, done);
     return callback;
+}
+
+// An unlinked file of `size` bytes, as the fd of a dmabuf or a fence in a request.
+int TempFile(off_t size) {
+    std::string path = ::testing::TempDir() + "har-wayland-file-XXXXXX";
+    int fd = mkstemp(path.data());
+    if (fd >= 0) {
+        unlink(path.c_str());
+        if (ftruncate(fd, size) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
 }
 
 // A surface of `client` bound to the zone `tag` with har_zone.
@@ -315,9 +339,9 @@ class ServerTest : public ::testing::Test {
     void DrainEvents() {
         hws_event ev;
         while (hws_next_event(server_, &ev) == 1) {
+            // Closed, but the number stays in the event: a test may check that there was one.
             if (ev.acquire_fence_fd >= 0) {
                 close(ev.acquire_fence_fd);
-                ev.acquire_fence_fd = -1;
             }
             events_.push_back(ev);
         }
@@ -420,6 +444,91 @@ TEST_F(ServerTest, TheBufferInfoCarriesTheSerial) {
     hws_buffer_info info;
     hws_buffer_get_info(commit.buffer, &info);
     EXPECT_EQ(info.serial, commit.buffer_serial);
+}
+
+// ---- buffers and explicit sync ---------------------------------------------------------------
+
+struct ReleaseLog {
+    int immediate = 0;
+    int fenced = 0;
+};
+
+const zwp_linux_buffer_release_v1_listener kReleaseListener = {
+        [](void* data, zwp_linux_buffer_release_v1*, int32_t fence) {
+            static_cast<ReleaseLog*>(data)->fenced++;
+            close(fence);
+        },
+        [](void* data, zwp_linux_buffer_release_v1*) {
+            static_cast<ReleaseLog*>(data)->immediate++;
+        },
+};
+
+TEST_F(ServerTest, AReleaseObjectDoesNotReplaceWlBufferRelease) {
+    Client* c = Connect();
+    ASSERT_NE(c->sync, nullptr);
+    wl_surface* surface = ZoneSurface(c, "#zone/a");
+    zwp_linux_surface_synchronization_v1* sync =
+            zwp_linux_explicit_synchronization_v1_get_synchronization(c->sync, surface);
+    ShmBuffer b;
+    MakeShmBuffer(c, 4, 4, &b);
+    ReleaseLog log;
+    zwp_linux_buffer_release_v1* release =
+            zwp_linux_surface_synchronization_v1_get_release(sync);
+    zwp_linux_buffer_release_v1_add_listener(release, &kReleaseListener, &log);
+    wl_surface_attach(surface, b.buffer, 0, 0);
+    wl_surface_commit(surface);
+    ASSERT_TRUE(Roundtrip(c));
+    std::vector<hws_event> events = TakeEvents();
+    ASSERT_EQ(Count(events, HWS_EVENT_ZONE_COMMIT), 1u);
+    hws_buffer_release(events.back().buffer, -1);
+    ASSERT_TRUE(Roundtrip(c));
+    EXPECT_EQ(log.immediate, 1);
+    EXPECT_EQ(b.releases, 1) << "wl_buffer.release is required with a release object too";
+}
+
+TEST_F(ServerTest, AFenceOfADestroyedSyncObjectIsDiscarded) {
+    Client* c = Connect();
+    wl_surface* surface = ZoneSurface(c, "#zone/a");
+    zwp_linux_surface_synchronization_v1* sync =
+            zwp_linux_explicit_synchronization_v1_get_synchronization(c->sync, surface);
+    int fence = TempFile(0);
+    ASSERT_GE(fence, 0);
+    zwp_linux_surface_synchronization_v1_set_acquire_fence(sync, fence);
+    close(fence);
+    zwp_linux_surface_synchronization_v1_destroy(sync);
+    ShmBuffer b;
+    MakeShmBuffer(c, 4, 4, &b);
+    wl_surface_attach(surface, b.buffer, 0, 0);
+    wl_surface_commit(surface);
+    ASSERT_TRUE(Roundtrip(c));
+    std::vector<hws_event> events = TakeEvents();
+    ASSERT_EQ(Count(events, HWS_EVENT_ZONE_COMMIT), 1u);
+    EXPECT_EQ(events.back().acquire_fence_fd, -1) << "the fence went with the object";
+}
+
+TEST_F(ServerTest, ADmabufPlanePastTheEndOfItsFileIsRefused) {
+    Client* c = Connect();
+    ASSERT_NE(c->dmabuf, nullptr);
+    constexpr uint32_t kXrgb8888 = 0x34325258u;
+    int fd = TempFile(4 * 4 * 4);  // 4 x 4 pixels
+    ASSERT_GE(fd, 0);
+
+    zwp_linux_buffer_params_v1* fits = zwp_linux_dmabuf_v1_create_params(c->dmabuf);
+    zwp_linux_buffer_params_v1_add(fits, fd, 0, 0, 16, 0, 0);
+    wl_buffer* ok = zwp_linux_buffer_params_v1_create_immed(fits, 4, 4, kXrgb8888, 0);
+    ASSERT_TRUE(Roundtrip(c));
+    EXPECT_EQ(c->ProtocolError(), 0u);
+
+    zwp_linux_buffer_params_v1* too_high = zwp_linux_dmabuf_v1_create_params(c->dmabuf);
+    zwp_linux_buffer_params_v1_add(too_high, fd, 0, 0, 16, 0, 0);
+    zwp_linux_buffer_params_v1_create_immed(too_high, 4, 8, kXrgb8888, 0);
+    EXPECT_FALSE(Roundtrip(c));
+    const wl_interface* where = nullptr;
+    EXPECT_EQ(c->ProtocolError(&where),
+              static_cast<uint32_t>(ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_OUT_OF_BOUNDS));
+    EXPECT_EQ(where, &zwp_linux_buffer_params_v1_interface);
+    close(fd);
+    (void)ok;
 }
 
 // ---- frame callbacks of surfaces that show nothing -------------------------------------------
