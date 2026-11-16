@@ -31,6 +31,12 @@ mod har_gl_error;
 mod har_gl_metrics;
 mod pbuffer_surface;
 mod to_gbm_format;
+/// The master's side of Wayland zones: a Wayland server whose clients are shown in document
+/// nodes.
+#[cfg(feature = "wayland")]
+pub mod wayland_bridge;
+#[cfg(feature = "wayland")]
+mod wayland_surface;
 
 pub use gl_loader::gl_entry_point_loads;
 pub use gl_loader::load_gl_entry_points;
@@ -40,6 +46,8 @@ pub use har_gl_context_factory::DefaultHarGlContextFactory;
 pub use har_gl_context_manager::HarGlContextManager;
 pub use har_gl_error::*;
 pub use pbuffer_surface::*;
+#[cfg(feature = "wayland")]
+pub use wayland_surface::*;
 
 pub use direct_rendering::drm_card::DrmCard;
 pub use direct_rendering::drm_card::GbmDevice;

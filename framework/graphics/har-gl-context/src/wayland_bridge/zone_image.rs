@@ -1,0 +1,330 @@
+/*
+ * Copyright (C) 2026 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::ptr;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+use external_image::{Error as ImageError, ExternalImage};
+use har_wayland_server_bindgen as hws;
+use log::{debug, warn};
+
+use crate::egl::display::Display;
+use crate::har_gl_error::{ErrorKind, HarGlError};
+use crate::{EGL, EGLEXT, GLEXT};
+
+// EGL_EXT_image_dma_buf_import and EGL_EXT_image_dma_buf_import_modifiers. Same values as in
+// the wayland_surface backend; duplicated so neither module reaches into the other.
+const EGL_LINUX_DMA_BUF_EXT: khronos_egl::Enum = 0x3270;
+const EGL_LINUX_DRM_FOURCC_EXT: khronos_egl::Attrib = 0x3271;
+const EGL_DMA_BUF_PLANE0_FD_EXT: khronos_egl::Attrib = 0x3272;
+const EGL_DMA_BUF_PLANE0_OFFSET_EXT: khronos_egl::Attrib = 0x3273;
+const EGL_DMA_BUF_PLANE0_PITCH_EXT: khronos_egl::Attrib = 0x3274;
+const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: khronos_egl::Attrib = 0x3443;
+const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: khronos_egl::Attrib = 0x3444;
+
+// EGL_ANDROID_native_fence_sync.
+const EGL_SYNC_NATIVE_FENCE_ANDROID: khronos_egl::Enum = 0x3144;
+const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: khronos_egl::Attrib = 0x3145;
+const EGL_NO_NATIVE_FENCE_FD_ANDROID: i32 = -1;
+
+/// A client dmabuf imported once as an EGLImage. Shared between the bridge's buffer cache
+/// and every [`ZoneImage`] that presented it; the EGLImage is destroyed with the last owner.
+pub(crate) struct ImportedImage {
+    display: Arc<Display>,
+    image: khronos_egl::Image,
+}
+
+impl ImportedImage {
+    /// Imports plane 0 of `info` on `display`. EGL duplicates the fd; the shim keeps its own.
+    pub(crate) fn import(
+        display: Arc<Display>,
+        info: &hws::hws_buffer_info,
+    ) -> Result<ImportedImage, HarGlError> {
+        if info.num_planes != 1 {
+            return Err(HarGlError::new(
+                ErrorKind::Unknown,
+                format!("{}-plane buffers are not supported", info.num_planes),
+            ));
+        }
+        let plane = &info.planes[0];
+        let mut attrs: Vec<khronos_egl::Attrib> = vec![
+            khronos_egl::WIDTH as khronos_egl::Attrib,
+            info.width as khronos_egl::Attrib,
+            khronos_egl::HEIGHT as khronos_egl::Attrib,
+            info.height as khronos_egl::Attrib,
+            EGL_LINUX_DRM_FOURCC_EXT,
+            info.fourcc as khronos_egl::Attrib,
+            EGL_DMA_BUF_PLANE0_FD_EXT,
+            plane.fd as khronos_egl::Attrib,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+            plane.offset as khronos_egl::Attrib,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT,
+            plane.stride as khronos_egl::Attrib,
+        ];
+        if info.modifier != hws::HWS_MODIFIER_INVALID {
+            attrs.extend_from_slice(&[
+                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+                (info.modifier & 0xffff_ffff) as khronos_egl::Attrib,
+                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+                (info.modifier >> 32) as khronos_egl::Attrib,
+            ]);
+        }
+        attrs.push(khronos_egl::ATTRIB_NONE);
+
+        // SAFETY: EGL_LINUX_DMA_BUF_EXT requires EGL_NO_CONTEXT and a null client buffer; the
+        // attribute list is well formed and terminated above.
+        let (no_context, no_buffer) = unsafe {
+            (
+                khronos_egl::Context::from_ptr(khronos_egl::NO_CONTEXT),
+                khronos_egl::ClientBuffer::from_ptr(ptr::null_mut()),
+            )
+        };
+        let image = EGL
+            .create_image(display.as_egl_display(), no_context, EGL_LINUX_DMA_BUF_EXT, no_buffer, &attrs)
+            .map_err(HarGlError::prefixed_with("Failed to import client dmabuf as EGLImage"))?;
+        debug!(
+            "imported client buffer {}x{} fourcc 0x{:08x} modifier 0x{:x} as {:?}",
+            info.width, info.height, info.fourcc, info.modifier, image
+        );
+        Ok(ImportedImage { display, image })
+    }
+}
+
+impl Drop for ImportedImage {
+    fn drop(&mut self) {
+        // The image was created on this display and no ZoneImage references it any more
+        // (they hold the Arc). Textures that still use it keep their storage.
+        if let Err(e) = EGL.destroy_image(self.display.as_egl_display(), self.image) {
+            warn!("failed to destroy client EGLImage: {e}");
+        }
+    }
+}
+
+// SAFETY: EGLImage handles are not bound to a thread; the display outlives every image.
+unsafe impl Send for ImportedImage {}
+// SAFETY: the handle is only read after construction.
+unsafe impl Sync for ImportedImage {}
+
+/// Sent to the bridge thread when the looper dropped a frame: the client may reuse the
+/// buffer once `fence` (if any) signals.
+pub(crate) struct ReleaseNote {
+    /// Address of the shim buffer, used as a key; never dereferenced by the receiver before
+    /// checking it is still alive.
+    pub buffer: usize,
+    pub fence: Option<OwnedFd>,
+}
+
+/// What backs a presented frame.
+pub(crate) enum Backing {
+    /// A client dmabuf imported as an EGLImage: zero copy.
+    Image(Arc<ImportedImage>),
+    /// Pixels copied out of a wl_shm buffer (Cuttlefish: no dmabuf import in the guest).
+    /// Uploaded with glTexImage2D when bound. `fourcc` says the byte order.
+    Pixels { data: Vec<u8>, stride: u32, fourcc: u32 },
+}
+
+/// DRM fourcc of the only byte order glTexImage2D(GL_RGBA) takes as is.
+const DRM_FOURCC_ABGR8888: u32 = 0x3432_4241;
+const DRM_FOURCC_XBGR8888: u32 = 0x3432_4258;
+
+/// One presented client frame, handed to the looper as an external image.
+pub struct ZoneImage {
+    tag: String,
+    width: u32,
+    height: u32,
+    backing: Backing,
+    /// Waited for on the looper thread before the first bind; taken once.
+    acquire: Mutex<Option<OwnedFd>>,
+    /// Shim buffer address for the release note; 0 when nothing is to be released.
+    buffer: usize,
+    release_tx: Sender<ReleaseNote>,
+}
+
+impl std::fmt::Debug for ZoneImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("ZoneImage");
+        d.field("tag", &self.tag).field("width", &self.width).field("height", &self.height);
+        match &self.backing {
+            Backing::Image(image) => d.field("image", &image.image),
+            Backing::Pixels { data, stride, .. } => {
+                d.field("pixels", &data.len()).field("stride", stride)
+            }
+        };
+        d.field("buffer", &format_args!("{:#x}", self.buffer)).finish()
+    }
+}
+
+impl ZoneImage {
+    pub(crate) fn new(
+        tag: String,
+        width: u32,
+        height: u32,
+        backing: Backing,
+        acquire: Option<OwnedFd>,
+        buffer: usize,
+        release_tx: Sender<ReleaseNote>,
+    ) -> ZoneImage {
+        ZoneImage { tag, width, height, backing, acquire: Mutex::new(acquire), buffer, release_tx }
+    }
+
+    /// Makes the current context wait for the client's acquire fence, once.
+    ///
+    /// # Safety
+    ///
+    /// A context on the image's display must be current on the calling thread.
+    unsafe fn wait_acquire(&self) {
+        let Some(fd) = self.acquire.lock().ok().and_then(|mut a| a.take()) else {
+            return;
+        };
+        let Backing::Image(image) = &self.backing else {
+            return;
+        };
+        let egl_display = image.display.as_egl_display();
+        let attrs = [
+            EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+            fd.into_raw_fd() as khronos_egl::Attrib, // ownership passes to EGL
+            khronos_egl::ATTRIB_NONE,
+        ];
+        // SAFETY: the fd is valid and now owned by EGL; attrs is well formed.
+        match unsafe { EGL.create_sync(egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, &attrs) } {
+            Ok(sync) => {
+                if let Err(e) = EGL.wait_sync(egl_display, sync, 0) {
+                    warn!("eglWaitSync on client acquire fence failed: {e}");
+                }
+                // SAFETY: `sync` is valid; the wait is already queued in the command stream.
+                unsafe {
+                    let _ = EGL.destroy_sync(egl_display, sync);
+                }
+            }
+            Err(e) => warn!("cannot wrap client acquire fence: {e}"),
+        }
+    }
+
+    /// Creates a native fence behind everything the current context issued so far. `None`
+    /// when no context is current or the driver has no native fences.
+    fn export_release_fence(&self) -> Option<OwnedFd> {
+        EGL.get_current_context()?;
+        let Backing::Image(image) = &self.backing else {
+            return None;
+        };
+        let egl_display = image.display.as_egl_display();
+        // SAFETY: attrs is a terminated list; a context is current (checked above).
+        let sync = unsafe {
+            EGL.create_sync(egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, &[khronos_egl::ATTRIB_NONE]).ok()?
+        };
+        // SAFETY: a context is current; the fence enters the command stream with the flush.
+        unsafe { gl::Flush() };
+        // SAFETY: `sync` was created on `egl_display` just above.
+        let raw = unsafe { EGLEXT.dup_native_fence_fd_android(egl_display, sync) };
+        // SAFETY: `sync` is valid and no longer needed; the fd (if any) outlives it.
+        unsafe {
+            let _ = EGL.destroy_sync(egl_display, sync);
+        }
+        if raw > EGL_NO_NATIVE_FENCE_FD_ANDROID {
+            // SAFETY: `dup_native_fence_fd_android` returned a new fd that we now own.
+            Some(unsafe { OwnedFd::from_raw_fd(raw) })
+        } else {
+            None
+        }
+    }
+}
+
+impl ExternalImage for ZoneImage {
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    unsafe fn bind_texture_backing(&self) -> Result<(), ImageError> {
+        match &self.backing {
+            Backing::Image(image) => {
+                // SAFETY: the trait contract gives us a current context on the calling thread.
+                unsafe {
+                    self.wait_acquire();
+                    GLEXT.egl_image_target_texture_2d_oes(gl::TEXTURE_2D, image.image);
+                }
+            }
+            Backing::Pixels { data, stride, fourcc } => {
+                if !matches!(*fourcc, DRM_FOURCC_ABGR8888 | DRM_FOURCC_XBGR8888) {
+                    // Uploaded as RGBA anyway: red and blue swap. Foreign clients that send
+                    // ARGB8888 need a swizzle or a BGRA upload path; logged, not fatal.
+                    warn!("zone {}: shm fourcc 0x{fourcc:08x} uploaded as RGBA", self.tag);
+                }
+                // The entry points of the upload, in case no context of this crate loaded
+                // them in this process yet (a no-op after the first load).
+                crate::load_gl_entry_points()
+                    .map_err(|e| ImageError::Msg(format!("zone {}: {e}", self.tag)))?;
+                let row_pixels = stride / 4;
+                // SAFETY: the trait contract gives us a current context on the calling thread
+                // with the target texture bound; `data` holds stride * height bytes.
+                unsafe {
+                    gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
+                    gl::PixelStorei(gl::UNPACK_ROW_LENGTH, row_pixels as i32);
+                    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
+                    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+                    gl::TexImage2D(
+                        gl::TEXTURE_2D,
+                        0,
+                        gl::RGBA8 as i32,
+                        self.width as i32,
+                        self.height as i32,
+                        0,
+                        gl::RGBA,
+                        gl::UNSIGNED_BYTE,
+                        data.as_ptr() as *const std::ffi::c_void,
+                    );
+                    gl::PixelStorei(gl::UNPACK_ROW_LENGTH, 0);
+                }
+            }
+        }
+        // SAFETY: a context is current (trait contract).
+        let e = unsafe { gl::GetError() };
+        if e != gl::NO_ERROR {
+            return Err(ImageError::Msg(format!(
+                "binding the client frame of zone {} failed: 0x{e:X}",
+                self.tag
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ZoneImage {
+    fn drop(&mut self) {
+        if self.buffer == 0 {
+            return; // shm frames were released when copied
+        }
+        // Dropped on the looper thread when a newer frame replaced this one (context current:
+        // the fence then covers the last draw that sampled it), or on the bridge thread when
+        // the send failed (no context: no fence, the client gets an immediate release).
+        let fence = self.export_release_fence();
+        if let Some(fd) = &fence {
+            debug!("release fence {} for buffer {:#x}", fd.as_raw_fd(), self.buffer);
+        }
+        if self.release_tx.send(ReleaseNote { buffer: self.buffer, fence }).is_err() {
+            debug!("bridge gone, release of buffer {:#x} dropped", self.buffer);
+        }
+    }
+}

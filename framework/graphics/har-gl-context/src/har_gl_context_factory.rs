@@ -22,7 +22,7 @@ use crate::har_gl_error::HarGlError;
 use crate::pbuffer_surface::HarPbufferSurfaceContext;
 use har_platform_api::graphics::{
     GLContext, GLContextError, GlContextFactory, HarDirectRenderingContextId,
-    HarPbufferSurfaceContextId,
+    HarPbufferSurfaceContextId, HarWaylandSurfaceContextId,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -63,6 +63,27 @@ impl GlContextFactory for DefaultHarGlContextFactory {
             HarDirectRenderingContext::init_boxed(context_id, gbm_device, listener)
         })
         .map_err(|e| e.into())
+    }
+
+    fn create_wayland_surface_context(
+        &self,
+        context_id: &HarWaylandSurfaceContextId,
+    ) -> Result<Box<dyn GLContext>, GLContextError> {
+        // The backend needs the bindings of the C shim over libwayland, which only the Soong
+        // build generates: a Cargo build has the feature off and answers as a factory without
+        // Wayland surfaces does.
+        #[cfg(feature = "wayland")]
+        {
+            crate::wayland_surface::HarWaylandSurfaceContext::init_boxed(context_id)
+                .map_err(|e| e.into())
+        }
+        #[cfg(not(feature = "wayland"))]
+        {
+            Err(GLContextError::NotFound(format!(
+                "Built without the wayland feature, no Wayland surface for zone {}",
+                context_id.tag
+            )))
+        }
     }
 }
 

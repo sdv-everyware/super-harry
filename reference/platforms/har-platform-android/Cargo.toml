@@ -20,6 +20,9 @@ edition = "2021"
 [features]
 sdv-sys = ["dep:har-gl-context"]
 headless = []
+# A Wayland zone client: add_display creates a WaylandSurface context, presenting into a zone of
+# a HAR master, instead of a direct rendering one.
+client = ["sdv-sys"]
 tracing-android = ["dep:tracing_android_trace"]
 platform-test-support = [ "har-platform-api/platform-test-support", "dep:lazy_static" ]
 

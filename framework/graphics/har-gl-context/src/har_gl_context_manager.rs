@@ -65,6 +65,9 @@ impl HarGlContextManager {
             HarGlContextId::Pbuffer(pbuffer_context_id) => {
                 self.factory.create_pbuffer_context(pbuffer_context_id)?
             }
+            HarGlContextId::WaylandSurface(wayland_context_id) => {
+                self.factory.create_wayland_surface_context(wayland_context_id)?
+            }
         };
         self.contexts.insert(context_id.clone(), context);
         Ok(())

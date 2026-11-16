@@ -63,6 +63,24 @@ rust_library {
     ],
 }
 
+// For apps shown in a zone of a HAR master: the looper of libhar_platform_android_client.
+rust_library {
+    name: "libharry_app_platform_specific_client",
+    defaults: ["libharry_app_platform_specific_defaults"],
+    rustlibs: ["libhar_platform_android_client"],
+    features: ["client"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
 rust_library {
     name: "libharry_app_platform_specific_headless",
     defaults: ["libharry_app_platform_specific_defaults"],

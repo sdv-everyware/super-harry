@@ -23,6 +23,8 @@ edition = "2021"
 windowed = ["har-platform-linux/windowed"]
 headless = ["dep:har-looper-headless"]
 sdv = ["har-platform-android/sdv-sys"]
+# An app shown in a zone of a HAR master (Android): the looper presents into the zone.
+client = ["har-platform-android/client"]
 # TODO: Remove tracing feature flags, tracing is part of har-log.
 tracing = []
 tracing-android = []

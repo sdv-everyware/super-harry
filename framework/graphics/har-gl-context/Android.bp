@@ -31,6 +31,8 @@ rust_defaults {
         "libgl",
         "libhar_types",
         "libhar_platform_api",
+        "libhar_wayland_client_bindgen",
+        "libhar_wayland_server_bindgen",
         "libkhronos_egl",
         "liblazy_static",
         "liblibloading",
@@ -38,7 +40,18 @@ rust_defaults {
         "librustix",
         "libtracing",
     ],
-    shared_libs: ["libgbm"],
+    // Wayland zones: wayland_surface presents through the C shim over libwayland-client
+    // (har-wayland-client), wayland_bridge serves through the one over libwayland-server
+    // (har-wayland-server).
+    features: ["wayland"],
+    static_libs: [
+        "libhar_wayland_client",
+        "libhar_wayland_server",
+    ],
+    shared_libs: [
+        "libgbm",
+        "liblog",
+    ],
     apex_available: [
         "//apex_available:platform",
         "//apex_available:anyapex",

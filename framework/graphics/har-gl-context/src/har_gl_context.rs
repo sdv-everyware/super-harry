@@ -19,6 +19,7 @@ use crate::har_gl_metrics::HarGlStats;
 use har_platform_api::graphics::GLContext;
 use har_platform_api::graphics::HarDirectRenderingContextId;
 use har_platform_api::graphics::HarPbufferSurfaceContextId;
+use har_platform_api::graphics::HarWaylandSurfaceContextId;
 
 /// Trait for HAR-specific GL context operations, extending the base GLContext.
 pub trait HarGlContext: GLContext {
@@ -46,6 +47,8 @@ pub enum HarGlContextId {
     DirectRendering(HarDirectRenderingContextId),
     /// Pbuffer context.
     Pbuffer(HarPbufferSurfaceContextId),
+    /// Wayland surface context: presents into a zone of a HAR master.
+    WaylandSurface(HarWaylandSurfaceContextId),
 }
 
 #[cfg(test)]
