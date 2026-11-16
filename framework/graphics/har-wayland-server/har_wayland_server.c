@@ -957,8 +957,11 @@ static void surface_commit_request(struct wl_client* client, struct wl_resource*
     wl_list_init(&surface->pending_callbacks);
 
     if (!surface->pending_attached) {
-        /* Commit without attach: same buffer, maybe new damage or only a
-         * frame request. Report it so the master answers the callback. */
+        /* Commit without attach: no new frame, maybe new damage or only a frame request
+         * (a toolkit that waits for the next frame). The buffer on screen stays committed and
+         * is not reported again: a second report of it would be taken for a new frame, and
+         * the first one released while it is still sampled. The event only carries the
+         * frame request. */
         close_fd(&surface->pending_acquire_fd);
         if (surface->pending_release != NULL) {
             zwp_linux_buffer_release_v1_send_immediate_release(surface->pending_release);
@@ -969,11 +972,7 @@ static void surface_commit_request(struct wl_client* client, struct wl_resource*
             hws_event ev;
             event_init(&ev, HWS_EVENT_ZONE_COMMIT);
             ev.zone = zone;
-            ev.buffer = surface->current_buffer;
             ev.frame_requested = 1;
-            if (surface->current_buffer != NULL) {
-                surface->current_buffer->announced = 1;
-            }
             push_event(server, &ev);
         }
         return;

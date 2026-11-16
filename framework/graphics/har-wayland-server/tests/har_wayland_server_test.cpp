@@ -104,6 +104,42 @@ struct Window {
     xdg_toplevel* toplevel = nullptr;
 };
 
+// A wl_shm buffer that counts the releases the server sends for it.
+struct ShmBuffer {
+    wl_buffer* buffer = nullptr;
+    int releases = 0;
+};
+
+void BufferRelease(void* data, wl_buffer*) {
+    static_cast<ShmBuffer*>(data)->releases++;
+}
+
+const wl_buffer_listener kBufferListener = {BufferRelease};
+
+// Creates `out` as an XRGB8888 wl_shm buffer of `width` x `height`.
+void MakeShmBuffer(Client* c, int32_t width, int32_t height, ShmBuffer* out) {
+    int32_t stride = width * 4;
+    // An unlinked file: the host's C library may predate memfd_create.
+    std::string path = ::testing::TempDir() + "har-wayland-shm-XXXXXX";
+    int fd = mkstemp(path.data());
+    ASSERT_GE(fd, 0);
+    unlink(path.c_str());
+    ASSERT_EQ(ftruncate(fd, stride * height), 0);
+    wl_shm_pool* pool = wl_shm_create_pool(c->shm, fd, stride * height);
+    out->buffer =
+            wl_shm_pool_create_buffer(pool, 0, width, height, stride, WL_SHM_FORMAT_XRGB8888);
+    wl_buffer_add_listener(out->buffer, &kBufferListener, out);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+}
+
+// A surface of `client` bound to the zone `tag` with har_zone.
+wl_surface* ZoneSurface(Client* client, const char* tag) {
+    wl_surface* surface = wl_compositor_create_surface(client->compositor);
+    har_zone_manager_bind(client->zones, surface, tag);
+    return surface;
+}
+
 class ServerTest : public ::testing::Test {
   protected:
     void SetUp() override {
@@ -244,6 +280,38 @@ class ServerTest : public ::testing::Test {
     std::string runtime_dir_;
     std::vector<hws_event> events_;
 };
+
+// ---- commits ---------------------------------------------------------------------------------
+
+TEST_F(ServerTest, ACommitWithoutAttachIsNoNewFrame) {
+    Client* c = Connect();
+    wl_surface* surface = ZoneSurface(c, "#zone/a");
+    ShmBuffer b;
+    MakeShmBuffer(c, 4, 4, &b);
+    wl_surface_attach(surface, b.buffer, 0, 0);
+    wl_surface_commit(surface);
+    ASSERT_TRUE(Roundtrip(c));
+    std::vector<hws_event> events = TakeEvents();
+    ASSERT_EQ(Count(events, HWS_EVENT_ZONE_COMMIT), 1u);
+    EXPECT_NE(events.back().buffer, nullptr);
+
+    // Only a frame request, as a toolkit sends while it waits for the next frame.
+    wl_callback* frame = wl_surface_frame(surface);
+    wl_surface_commit(surface);
+    ASSERT_TRUE(Roundtrip(c));
+    events = TakeEvents();
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].type, HWS_EVENT_ZONE_COMMIT);
+    EXPECT_EQ(events[0].buffer, nullptr) << "the buffer on screen reported as a new frame";
+    EXPECT_EQ(events[0].frame_requested, 1u);
+    EXPECT_EQ(b.releases, 0);
+
+    // Without a frame request the commit is not reported at all.
+    wl_surface_commit(surface);
+    ASSERT_TRUE(Roundtrip(c));
+    EXPECT_TRUE(TakeEvents().empty());
+    wl_callback_destroy(frame);
+}
 
 // ---- xdg-shell -------------------------------------------------------------------------------
 
