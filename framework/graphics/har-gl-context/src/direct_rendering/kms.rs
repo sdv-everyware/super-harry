@@ -304,6 +304,53 @@ fn property(
     })
 }
 
+/// The property handles a mode set and the flips after it use.
+#[derive(Debug, Clone, Copy)]
+struct ModeSetProperties {
+    connector_crtc_id: property::Handle,
+    mode_id: property::Handle,
+    active: property::Handle,
+    fb_id: property::Handle,
+    crtc_id: property::Handle,
+    src_x: property::Handle,
+    src_y: property::Handle,
+    src_w: property::Handle,
+    src_h: property::Handle,
+    crtc_x: property::Handle,
+    crtc_y: property::Handle,
+    crtc_w: property::Handle,
+    crtc_h: property::Handle,
+    in_fence_fd: property::Handle,
+}
+
+impl ModeSetProperties {
+    /// Looks every property up, with the handle of a property by name of the connector, the
+    /// CRTC and the plane, so that a missing one fails the setup before the mode is set: after
+    /// it, the display would scan out a framebuffer that the failed setup removes.
+    fn find(
+        connector: impl Fn(&str) -> Result<property::Handle, HarGlError>,
+        crtc: impl Fn(&str) -> Result<property::Handle, HarGlError>,
+        plane_property: impl Fn(&str) -> Result<property::Handle, HarGlError>,
+    ) -> Result<ModeSetProperties, HarGlError> {
+        Ok(ModeSetProperties {
+            connector_crtc_id: connector("CRTC_ID")?,
+            mode_id: crtc("MODE_ID")?,
+            active: crtc("ACTIVE")?,
+            fb_id: plane_property("FB_ID")?,
+            crtc_id: plane_property("CRTC_ID")?,
+            src_x: plane_property("SRC_X")?,
+            src_y: plane_property("SRC_Y")?,
+            src_w: plane_property("SRC_W")?,
+            src_h: plane_property("SRC_H")?,
+            crtc_x: plane_property("CRTC_X")?,
+            crtc_y: plane_property("CRTC_Y")?,
+            crtc_w: plane_property("CRTC_W")?,
+            crtc_h: plane_property("CRTC_H")?,
+            in_fence_fd: plane_property("IN_FENCE_FD")?,
+        })
+    }
+}
+
 /// Sets the display to the provided `mode` using the provided `connector` and
 /// `crtc` ("CRT controller") to display the provided framebuffers (`buffers`).
 ///
@@ -327,7 +374,11 @@ pub fn atomically_set_mode<D: Device + ControlDevice>(
     let con_props = drm_device.get_properties(kms.connector.handle())?.as_hashmap(drm_device)?;
     let crtc_props = drm_device.get_properties(kms.crtc.handle())?.as_hashmap(drm_device)?;
     let plane_props = drm_device.get_properties(plane)?.as_hashmap(drm_device)?;
-    let plane_property = |name| property(&plane_props, name, "plane");
+    let props = ModeSetProperties::find(
+        |name| property(&con_props, name, "connector"),
+        |name| property(&crtc_props, name, "CRTC"),
+        |name| property(&plane_props, name, "plane"),
+    )?;
 
     // Create a blob for the display mode.
     let blob = drm_device
@@ -340,49 +391,29 @@ pub fn atomically_set_mode<D: Device + ControlDevice>(
     // Associate CRTC to connector.
     req.add_property(
         kms.connector.handle(),
-        property(&con_props, "CRTC_ID", "connector")?,
+        props.connector_crtc_id,
         property::Value::CRTC(Some(kms.crtc.handle())),
     );
 
     // Set display mode and activate the CRTC.
-    req.add_property(kms.crtc.handle(), property(&crtc_props, "MODE_ID", "CRTC")?, blob);
-    req.add_property(
-        kms.crtc.handle(),
-        property(&crtc_props, "ACTIVE", "CRTC")?,
-        property::Value::Boolean(true),
-    );
+    req.add_property(kms.crtc.handle(), props.mode_id, blob);
+    req.add_property(kms.crtc.handle(), props.active, property::Value::Boolean(true));
 
     // Set up the plane with framebuffer and CRTC.
     let (w, h) = kms.mode.size();
-    req.add_property(
-        plane,
-        plane_property("FB_ID")?,
-        property::Value::Framebuffer(Some(initial_buffer)),
-    );
-    req.add_property(
-        plane,
-        plane_property("CRTC_ID")?,
-        property::Value::CRTC(Some(kms.crtc.handle())),
-    );
+    req.add_property(plane, props.fb_id, property::Value::Framebuffer(Some(initial_buffer)));
+    req.add_property(plane, props.crtc_id, property::Value::CRTC(Some(kms.crtc.handle())));
 
     // Configure the scanout coordinates for the CRTC (the whole framebuffer, in this case).
-    req.add_property(plane, plane_property("SRC_X")?, property::Value::UnsignedRange(0));
-    req.add_property(plane, plane_property("SRC_Y")?, property::Value::UnsignedRange(0));
-    req.add_property(
-        plane,
-        plane_property("SRC_W")?,
-        property::Value::UnsignedRange((w as u64) << 16), // SRC_W and SRC_H are in specified in
-                                                          // 16.16 fixed point format.
-    );
-    req.add_property(
-        plane,
-        plane_property("SRC_H")?,
-        property::Value::UnsignedRange((h as u64) << 16),
-    );
-    req.add_property(plane, plane_property("CRTC_X")?, property::Value::SignedRange(0));
-    req.add_property(plane, plane_property("CRTC_Y")?, property::Value::SignedRange(0));
-    req.add_property(plane, plane_property("CRTC_W")?, property::Value::UnsignedRange(w as u64));
-    req.add_property(plane, plane_property("CRTC_H")?, property::Value::UnsignedRange(h as u64));
+    // SRC_W and SRC_H are in 16.16 fixed point.
+    req.add_property(plane, props.src_x, property::Value::UnsignedRange(0));
+    req.add_property(plane, props.src_y, property::Value::UnsignedRange(0));
+    req.add_property(plane, props.src_w, property::Value::UnsignedRange((w as u64) << 16));
+    req.add_property(plane, props.src_h, property::Value::UnsignedRange((h as u64) << 16));
+    req.add_property(plane, props.crtc_x, property::Value::SignedRange(0));
+    req.add_property(plane, props.crtc_y, property::Value::SignedRange(0));
+    req.add_property(plane, props.crtc_w, property::Value::UnsignedRange(w as u64));
+    req.add_property(plane, props.crtc_h, property::Value::UnsignedRange(h as u64));
 
     // Set the plane's Z order, if configured. A plane without zpos keeps the order the driver
     // gives it: no other plane can go under it then, but the display works.
@@ -412,7 +443,15 @@ pub fn atomically_set_mode<D: Device + ControlDevice>(
                 attempt += 1;
                 std::thread::sleep(MODE_SET_RETRY_DELAY);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                // The blob is the context's only after a mode set that went through.
+                if let Some(id) = blob.as_blob() {
+                    if let Err(destroy) = drm_device.destroy_property_blob(id) {
+                        log::warn!("Cannot destroy the mode blob {id}: {destroy}");
+                    }
+                }
+                return Err(e.into());
+            }
         }
     }
     log::info!("Mode set successfully!");
@@ -432,9 +471,9 @@ pub fn atomically_set_mode<D: Device + ControlDevice>(
 
     Ok(PlaneProperties {
         plane,
-        fb_id: plane_property("FB_ID")?,
-        crtc_id: plane_property("CRTC_ID")?,
-        in_fence_fd: plane_property("IN_FENCE_FD")?,
+        fb_id: props.fb_id,
+        crtc_id: props.crtc_id,
+        in_fence_fd: props.in_fence_fd,
         out_fence_ptr: crtc_props.get("OUT_FENCE_PTR").map(|p| p.handle()),
         retire_fence_object,
         retire_fence_ptr,
@@ -546,6 +585,48 @@ mod tests {
         let result = get_kernel_mode_setting(&mock_device, None, None, None, None, false);
 
         assert!(result.is_err());
+    }
+
+    /// The property lookup of an object that has the properties `names`.
+    fn properties<'a>(
+        object: &'a str,
+        names: &'a [&'a str],
+    ) -> impl Fn(&str) -> Result<property::Handle, HarGlError> + 'a {
+        move |name| match names.iter().position(|n| *n == name) {
+            Some(i) => Ok(drm::control::from_u32(i as u32 + 1).unwrap()),
+            None => Err(HarGlError::new(
+                ErrorKind::NotFound,
+                format!("The {object} has no {name} property"),
+            )),
+        }
+    }
+
+    const PLANE: [&str; 11] = [
+        "FB_ID",
+        "CRTC_ID",
+        "SRC_X",
+        "SRC_Y",
+        "SRC_W",
+        "SRC_H",
+        "CRTC_X",
+        "CRTC_Y",
+        "CRTC_W",
+        "CRTC_H",
+        "IN_FENCE_FD",
+    ];
+
+    #[test]
+    fn every_property_of_a_mode_set_is_found_before_it() {
+        let connector = properties("connector", &["CRTC_ID"]);
+        let crtc = properties("CRTC", &["MODE_ID", "ACTIVE"]);
+        assert!(ModeSetProperties::find(&connector, &crtc, properties("plane", &PLANE)).is_ok());
+
+        // A plane without IN_FENCE_FD (looked up after the mode set before): no mode is set.
+        let without_in_fence = properties("plane", &PLANE[..10]);
+        let Err(error) = ModeSetProperties::find(&connector, &crtc, without_in_fence) else {
+            panic!("a plane without IN_FENCE_FD");
+        };
+        assert_eq!(error.message, "The plane has no IN_FENCE_FD property");
     }
 
     #[test]
