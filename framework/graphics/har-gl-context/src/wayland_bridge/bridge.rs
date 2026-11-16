@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use har_platform_api::looper::{DisplayId, ExternalRendererMessage, HarGlDisplay, LooperMessage};
+use har_platform_api::looper::{
+    DisplayId, ExternalRendererMessage, HarGlDisplay, LooperMessage, RedrawTarget,
+};
 use har_wayland_server_bindgen as hws;
 use log::{debug, error, info, warn};
 
@@ -123,8 +125,17 @@ struct Bridge {
     release_tx: Sender<ReleaseNote>,
     /// Buffer serial -> the buffer as a KMS framebuffer (zones on planes).
     fbs: HashMap<u64, Arc<KmsFb>>,
-    /// Releases held until their fence signals (ReleaseNote::defer), by buffer serial.
-    deferred: Vec<(u64, OwnedFd)>,
+    /// Releases held back: until their fence signals (ReleaseNote::defer), and while a plane
+    /// may still scan the buffer out (`zone_plane::in_scanout`).
+    deferred: Vec<Deferred>,
+}
+
+/// A release the bridge holds back.
+struct Deferred {
+    serial: u64,
+    fence: Option<OwnedFd>,
+    /// Wait for `fence` to signal before the release (a buffer that was on a plane).
+    wait_for_fence: bool,
 }
 
 /// Starts the bridge thread. `display` must be the looper's EGL display
@@ -291,12 +302,20 @@ impl Bridge {
             self.drain_releases(release_rx);
             self.drain_deferred();
             // Zones on planes: commit their new frames; a frame on screen counts as shown.
-            for tag in zone_plane::pump() {
+            let pumped = zone_plane::pump();
+            for tag in &pumped.shown {
                 for z in
-                    self.zones.values_mut().filter(|z| z.tag == tag && z.frame_pending.is_some())
+                    self.zones.values_mut().filter(|z| &z.tag == tag && z.frame_pending.is_some())
                 {
                     z.shown = true;
                 }
+            }
+            if !pumped.lit.is_empty() {
+                // A plane shows its zone's first frame: the next frame draws the hole over it.
+                let _ = self.looper_tx.send(LooperMessage::RequestRedraw(RedrawTarget::AllDisplays));
+            }
+            for tag in &pumped.failed {
+                self.leave_plane(tag, true);
             }
             self.answer_stale_frames();
             // SAFETY: `self.server` is live.
@@ -364,9 +383,10 @@ impl Bridge {
     fn on_zone_unbound(&mut self, zone: *mut hws::hws_zone) {
         if let Some(z) = self.zones.remove(&(zone as usize)) {
             // The looper keeps showing the last frame of the tag until a new client binds;
-            // there is no message to unload an external image. (On a plane: a hole.)
+            // there is no message to unload an external image. A zone on a plane hands that
+            // frame to the looper first.
             info!("zone unbound: {}", z.tag);
-            zone_plane::hide(&z.tag);
+            self.leave_plane(&z.tag, false);
         }
     }
 
@@ -472,18 +492,23 @@ impl Bridge {
                     zone_plane::queue(&tag, self.plane_frame(fb, serial, acquire.take()));
                     return;
                 }
+                // The buffer cannot go on the plane: the zone leaves it for good, and this
+                // frame is its texture.
+                self.leave_plane(&tag, true);
             }
-            Want::Activate => {
-                if let Some(fb) = self.plane_fb(serial, &info, &tag) {
-                    if zone_plane::activate(&tag, &fb) {
-                        zone_plane::queue(&tag, self.plane_frame(fb, serial, acquire.take()));
-                        // One more redraw, which draws the hole: a frame of the same buffer
-                        // that releases nothing (the plane frame does).
-                        self.send_image_frame(&tag, &info, serial, None, false);
-                        return;
-                    }
+            Want::Activate => match self.plane_fb(serial, &info, &tag) {
+                Some(fb) if zone_plane::activate(&tag, &fb) => {
+                    zone_plane::queue(&tag, self.plane_frame(fb, serial, acquire.take()));
+                    // The frame is the zone's texture too, until its plane shows it: a frame
+                    // of the same buffer that releases nothing (the plane frame does).
+                    self.send_image_frame(&tag, &info, serial, None, false);
+                    return;
                 }
-            }
+                // No plane takes it (activate marked the zone failed).
+                Some(_) => {}
+                // Not importable: not tried again with every frame.
+                None => zone_plane::left(&tag, true),
+            },
         }
 
         self.send_image_frame(&tag, &info, serial, acquire, true);
@@ -526,12 +551,33 @@ impl Bridge {
         }
     }
 
+    /// Takes the zone `tag` off its plane, if it is on one: the frame the plane shows becomes
+    /// the zone's texture (the looper draws it and gives the buffer back when a newer frame
+    /// replaces it), then the zone is drawn as a texture (`failed`: for good).
+    fn leave_plane(&mut self, tag: &str, failed: bool) {
+        if let Some(frame) = zone_plane::take_shown(tag) {
+            let serial = frame.serial();
+            if let Some(&buffer) = self.buffers.get(&serial) {
+                // SAFETY: `buffer` is live (in `buffers`); `info` is a valid out pointer.
+                let info = unsafe {
+                    let mut info: hws::hws_buffer_info = std::mem::zeroed();
+                    hws::hws_buffer_get_info(buffer, &mut info);
+                    info
+                };
+                frame.disarm();
+                self.send_image_frame(tag, &info, serial, None, true);
+            }
+        }
+        zone_plane::left(tag, failed);
+    }
+
     /// A plane frame of the buffer `serial`: once replaced on screen, the buffer goes back to
     /// the client when the replacing commit is on screen.
     fn plane_frame(&self, fb: Arc<KmsFb>, serial: u64, acquire: Option<OwnedFd>) -> PlaneFrame {
         let release_tx = self.release_tx.clone();
         PlaneFrame::new(
             fb,
+            serial,
             acquire,
             Box::new(move |fence| {
                 let _ = release_tx.send(ReleaseNote { serial, fence, defer: true });
@@ -602,6 +648,7 @@ impl Bridge {
                         zone_plane::show(&tag);
                     } else {
                         zone_plane::hide(&tag);
+                        self.leave_plane(&tag, false);
                     }
                     for z in self.zones.values().filter(|z| z.tag == tag) {
                         apply_scene_state(z.ptr, state);
@@ -641,11 +688,10 @@ impl Bridge {
                 // The client destroyed the buffer already; nothing to release.
                 continue;
             };
-            if note.defer {
-                if let Some(fence) = note.fence {
-                    self.deferred.push((note.serial, fence));
-                    continue;
-                }
+            let wait_for_fence = note.defer && note.fence.is_some();
+            if wait_for_fence || zone_plane::in_scanout(note.serial) {
+                self.deferred.push(Deferred { serial: note.serial, fence: note.fence, wait_for_fence });
+                continue;
             }
             let fd = note.fence.map_or(-1, |f| f.into_raw_fd()); // ownership to the shim
             // SAFETY: the buffer is live: its destroy event has not been drained (it is still
@@ -654,21 +700,25 @@ impl Bridge {
         }
     }
 
-    /// Releases whose fence signaled (buffers that were on a plane, see ReleaseNote::defer).
+    /// Releases held back whose fence signaled and whose buffer no plane scans out any more.
     fn drain_deferred(&mut self) {
         let mut i = 0;
         while i < self.deferred.len() {
-            if !zone_plane::fence_signaled(&self.deferred[i].1, Duration::ZERO) {
+            let d = &self.deferred[i];
+            let fence_pending = d.wait_for_fence
+                && d.fence.as_ref().is_some_and(|f| !zone_plane::fence_signaled(f, Duration::ZERO));
+            if fence_pending || zone_plane::in_scanout(d.serial) {
                 i += 1;
                 continue;
             }
-            let (serial, fence) = self.deferred.swap_remove(i);
-            let Some(buffer) = live_buffer(&self.buffers, serial) else {
+            let d = self.deferred.swap_remove(i);
+            let Some(buffer) = live_buffer(&self.buffers, d.serial) else {
                 continue; // destroyed meanwhile
             };
+            let fd = d.fence.map_or(-1, |f| f.into_raw_fd()); // ownership to the shim
             // SAFETY: the buffer is live: its destroy event has not been drained (it is still
-            // in `self.buffers`). The shim owns the (signaled) fence fd from here on.
-            unsafe { hws::hws_buffer_release(buffer, fence.into_raw_fd()) };
+            // in `self.buffers`). The shim owns the fence fd from here on.
+            unsafe { hws::hws_buffer_release(buffer, fd) };
         }
     }
 
