@@ -111,8 +111,9 @@ impl<'a> PreRenderer<'a> {
         // What the display list does not draw (generate_dl_recursive: hidden, or at opacity 0:
         // a closed sheet, a hidden tab, a page out of view) is not animated either. Its subtree
         // was walked on every frame for nothing; it is animated again from the frame it shows.
-        // A transition that starts in that frame starts from the node's last drawn state: a node
-        // never drawn before takes its target at once instead of fading in from opacity 0.
+        // A transition that starts in that frame starts from the state the node was last drawn
+        // in; a node never drawn starts from the state of a new view (`SquooshViewParams::
+        // initial`: opacity 0). Without a transition a node shows its target at once.
         let visible = view_customization.get_visibility().unwrap_or(true);
         let drawn = view_customization.get_opacity().unwrap_or(1.0) > 0.0;
         if !visible || !drawn {
