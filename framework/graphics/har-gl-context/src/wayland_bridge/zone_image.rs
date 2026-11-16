@@ -17,7 +17,7 @@
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use external_image::{Error as ImageError, ExternalImage};
 use har_wayland_server_bindgen as hws;
@@ -160,8 +160,9 @@ pub struct ZoneImage {
     width: u32,
     height: u32,
     backing: Backing,
-    /// Waited for on the looper thread before the first bind; taken once.
-    acquire: Mutex<Option<OwnedFd>>,
+    /// The client's acquire fence. Kept for the frame's life: every context that binds the
+    /// frame waits for it (the looper binds it once per display of the bridge).
+    acquire: Option<OwnedFd>,
     /// Shim buffer address for the release note; 0 when nothing is to be released.
     buffer: usize,
     release_tx: Sender<ReleaseNote>,
@@ -191,19 +192,33 @@ impl ZoneImage {
         buffer: usize,
         release_tx: Sender<ReleaseNote>,
     ) -> ZoneImage {
-        ZoneImage { tag, width, height, backing, acquire: Mutex::new(acquire), buffer, release_tx }
+        ZoneImage { tag, width, height, backing, acquire, buffer, release_tx }
     }
 
-    /// Makes the current context wait for the client's acquire fence, once.
+    /// A copy of the acquire fence for one wait. A wait is queued in the command stream of
+    /// the context that makes it: a second context that binds the frame (another display)
+    /// has to wait as well, so the frame keeps its fence and each wait takes a duplicate.
+    fn acquire_fence_for_wait(&self) -> Option<OwnedFd> {
+        let fence = self.acquire.as_ref()?;
+        match fence.try_clone() {
+            Ok(copy) => Some(copy),
+            Err(e) => {
+                warn!("zone {}: cannot duplicate the acquire fence, no wait: {e}", self.tag);
+                None
+            }
+        }
+    }
+
+    /// Makes the current context wait for the client's acquire fence.
     ///
     /// # Safety
     ///
     /// A context on the image's display must be current on the calling thread.
     unsafe fn wait_acquire(&self) {
-        let Some(fd) = self.acquire.lock().ok().and_then(|mut a| a.take()) else {
+        let Backing::Image(image) = &self.backing else {
             return;
         };
-        let Backing::Image(image) = &self.backing else {
+        let Some(fd) = self.acquire_fence_for_wait() else {
             return;
         };
         let egl_display = image.display.as_egl_display();
@@ -401,5 +416,41 @@ impl Drop for ZoneImage {
         if self.release_tx.send(ReleaseNote { buffer: self.buffer, fence, defer: false }).is_err() {
             debug!("bridge gone, release of buffer {:#x} dropped", self.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    /// A frame of pixels with `acquire` as its fence. Its buffer is 0: dropping it releases
+    /// nothing.
+    fn frame(acquire: Option<OwnedFd>) -> ZoneImage {
+        let (release_tx, _) = channel();
+        let backing =
+            Backing::Pixels { data: vec![0; 16], stride: 8, fourcc: DRM_FOURCC_ABGR8888 };
+        ZoneImage::new("#zone/test".to_string(), 2, 2, backing, acquire, 0, release_tx)
+    }
+
+    #[test]
+    fn every_binding_waits_for_the_acquire_fence() {
+        let fence: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let fence_fd = fence.as_raw_fd();
+        let image = frame(Some(fence));
+        // Two displays bind the frame, each in its own context: two waits.
+        let first = image.acquire_fence_for_wait().expect("no fence for the first binding");
+        let second = image.acquire_fence_for_wait().expect("no fence for the second binding");
+        assert_ne!(first.as_raw_fd(), second.as_raw_fd());
+        assert!(![first.as_raw_fd(), second.as_raw_fd()].contains(&fence_fd));
+        // The frame keeps its own fence for the bindings to come.
+        assert_eq!(image.acquire.as_ref().map(|f| f.as_raw_fd()), Some(fence_fd));
+    }
+
+    #[test]
+    fn a_frame_without_a_fence_waits_for_nothing() {
+        let image = frame(None);
+        assert!(image.acquire_fence_for_wait().is_none());
+        assert!(image.acquire_fence_for_wait().is_none());
     }
 }
