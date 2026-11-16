@@ -114,12 +114,10 @@ impl HarWaylandSurfaceContext {
         let context = SurfacelessContext::new(display)?;
         let gbm = DrmCard::open_as_gbm_device(&id.render_node)?;
 
-        let socket = id
-            .socket
-            .as_deref()
-            .map(CString::new)
-            .transpose()
-            .map_err(|e| HarGlError::new(ErrorKind::Unknown, format!("bad socket name: {e}")))?;
+        let socket =
+            id.socket.as_deref().map(CString::new).transpose().map_err(|e| {
+                HarGlError::new(ErrorKind::Unknown, format!("bad socket name: {e}"))
+            })?;
         // SAFETY: The name is null (the shim reads $WAYLAND_DISPLAY) or a C string that lives
         // until the call returns.
         let conn = unsafe { hwc::hwc_connect(socket.as_ref().map_or(ptr::null(), |s| s.as_ptr())) };
@@ -170,9 +168,13 @@ impl HarWaylandSurfaceContext {
         let tag = CString::new(id.tag.as_str())
             .map_err(|e| HarGlError::new(ErrorKind::Unknown, format!("bad zone tag: {e}")))?;
         // SAFETY: `conn` is connected; `tag` lives until the call returns.
-        self.zone = unsafe { hwc::hwc_zone_create(self.conn, tag.as_ptr(), self.width, self.height) };
+        self.zone =
+            unsafe { hwc::hwc_zone_create(self.conn, tag.as_ptr(), self.width, self.height) };
         if self.zone.is_null() {
-            return Err(HarGlError::new(ErrorKind::Unknown, format!("Master refused zone {}", id.tag)));
+            return Err(HarGlError::new(
+                ErrorKind::Unknown,
+                format!("Master refused zone {}", id.tag),
+            ));
         }
         // The node's size in the master's layout decides the buffer size. The configure comes
         // once the master's looper has seen the zone, a few milliseconds after the bind.
@@ -201,7 +203,10 @@ impl HarWaylandSurfaceContext {
                 self.height
             );
         } else if (w, h) != (self.width, self.height) && w > 0 && h > 0 {
-            info!("zone {} configured {}x{} (requested {}x{})", id.tag, w, h, self.width, self.height);
+            info!(
+                "zone {} configured {}x{} (requested {}x{})",
+                id.tag, w, h, self.width, self.height
+            );
             self.width = w;
             self.height = h;
         }
@@ -211,7 +216,12 @@ impl HarWaylandSurfaceContext {
         let mut mods = [0u64; 64];
         // SAFETY: `conn` is connected; `mods` holds the number of entries passed.
         let n = unsafe {
-            hwc::hwc_modifiers_for_format(self.conn, FOURCC as u32, mods.as_mut_ptr(), mods.len() as u32)
+            hwc::hwc_modifiers_for_format(
+                self.conn,
+                FOURCC as u32,
+                mods.as_mut_ptr(),
+                mods.len() as u32,
+            )
         } as usize;
         if n == 0 {
             return Err(HarGlError::new(
@@ -315,7 +325,10 @@ impl HarWaylandSurfaceContext {
                     // SAFETY: `wl` was created above and is in no list yet.
                     unsafe { hwc::hwc_buffer_destroy(wl) };
                     if i == 0 {
-                        warn!("this EGL cannot import dmabufs ({e}); zone {} falls back to wl_shm", id.tag);
+                        warn!(
+                            "this EGL cannot import dmabufs ({e}); zone {} falls back to wl_shm",
+                            id.tag
+                        );
                         return self.allocate_shm(id);
                     }
                     return Err(e);
@@ -373,10 +386,19 @@ impl HarWaylandSurfaceContext {
         for i in 0..NUM_BUFFERS {
             // SAFETY: `conn` is connected.
             let wl = unsafe {
-                hwc::hwc_shm_buffer_create(self.conn, self.width, self.height, DRM_FOURCC_ABGR8888, stride)
+                hwc::hwc_shm_buffer_create(
+                    self.conn,
+                    self.width,
+                    self.height,
+                    DRM_FOURCC_ABGR8888,
+                    stride,
+                )
             };
             if wl.is_null() {
-                return Err(HarGlError::new(ErrorKind::Unknown, format!("cannot create shm buffer {i}")));
+                return Err(HarGlError::new(
+                    ErrorKind::Unknown,
+                    format!("cannot create shm buffer {i}"),
+                ));
             }
             // SAFETY: `wl` is a wl_shm buffer; its mapping lives until hwc_buffer_destroy.
             let shm = unsafe { hwc::hwc_buffer_map(wl) }.cast::<u8>();
@@ -453,7 +475,8 @@ impl HarWaylandSurfaceContext {
         }
         // SAFETY: The buffer was mapped with `stride * h` bytes, and the master does not read
         // it before it is presented.
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.buffers[self.current].shm, stride * h) };
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(self.buffers[self.current].shm, stride * h) };
         dst.copy_from_slice(&self.readback[..stride * h]);
     }
 
@@ -522,7 +545,13 @@ impl HarWaylandSurfaceContext {
 
             gl::GenFramebuffers(1, &mut fbo);
             gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
-            gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, texture, 0);
+            gl::FramebufferTexture2D(
+                gl::FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                texture,
+                0,
+            );
             let complete = verify_framebuffer_complete();
             gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
             if let Err(e) = complete {
@@ -569,7 +598,11 @@ impl HarWaylandSurfaceContext {
     unsafe fn wait_release_fence(&self, fence: OwnedFd) {
         let egl_display = self.egl_display();
         let raw = fence.into_raw_fd();
-        let attrs = [EGL_SYNC_NATIVE_FENCE_FD_ANDROID, raw as khronos_egl::Attrib, khronos_egl::ATTRIB_NONE];
+        let attrs = [
+            EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+            raw as khronos_egl::Attrib,
+            khronos_egl::ATTRIB_NONE,
+        ];
         // SAFETY: `raw` is an open fence fd; EGL owns it once the sync exists.
         match unsafe { EGL.create_sync(egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, &attrs) } {
             Ok(sync) => {
@@ -706,7 +739,8 @@ unsafe impl GLContext for HarWaylandSurfaceContext {
         };
 
         // SAFETY: `zone` and the buffer live as long as `self`; the shim owns `fence_fd`.
-        let rc = unsafe { hwc::hwc_zone_present(self.zone, self.buffers[self.current].wl, fence_fd) };
+        let rc =
+            unsafe { hwc::hwc_zone_present(self.zone, self.buffers[self.current].wl, fence_fd) };
         if rc < 0 {
             error!("present of buffer {} failed ({rc})", self.current);
             return false;

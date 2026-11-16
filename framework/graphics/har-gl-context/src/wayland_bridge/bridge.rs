@@ -193,12 +193,9 @@ fn run(
     // a screen of blocks. Linear is what every driver can write and import. Modifier
     // feedback (tiled zero-copy) is a later version.
     const DRM_FORMAT_MOD_LINEAR: u64 = 0;
-    for fourcc in [
-        gbm::Format::Argb8888,
-        gbm::Format::Xrgb8888,
-        gbm::Format::Abgr8888,
-        gbm::Format::Xbgr8888,
-    ] {
+    for fourcc in
+        [gbm::Format::Argb8888, gbm::Format::Xrgb8888, gbm::Format::Abgr8888, gbm::Format::Xbgr8888]
+    {
         // SAFETY: `server` is a live server returned by create_server.
         unsafe { hws::hws_add_format(server, fourcc as u32, DRM_FORMAT_MOD_LINEAR) };
     }
@@ -206,11 +203,13 @@ fn run(
     // Ordinary Wayland apps (xdg_toplevel): which zone their windows go to.
     for (app_id, tag) in &config.xdg_app_zones {
         match (CString::new(app_id.as_str()), CString::new(tag.as_str())) {
-            // SAFETY: `server` is live; both strings are NUL-terminated for the call.
-            (Ok(a), Ok(t)) => match unsafe { hws::hws_map_app_id(server, a.as_ptr(), t.as_ptr()) } {
-                0 => info!("wayland bridge: xdg app_id {app_id} -> {tag}"),
-                rc => warn!("wayland bridge: cannot map app_id {app_id} ({rc})"),
-            },
+            (Ok(a), Ok(t)) => {
+                // SAFETY: `server` is live; both strings are NUL-terminated for the call.
+                match unsafe { hws::hws_map_app_id(server, a.as_ptr(), t.as_ptr()) } {
+                    0 => info!("wayland bridge: xdg app_id {app_id} -> {tag}"),
+                    rc => warn!("wayland bridge: cannot map app_id {app_id} ({rc})"),
+                }
+            }
             _ => warn!("wayland bridge: app_id or tag with a NUL byte: {app_id:?} {tag:?}"),
         }
     }
@@ -289,7 +288,9 @@ impl Bridge {
             self.drain_deferred();
             // Zones on planes: commit their new frames; a frame on screen counts as shown.
             for tag in zone_plane::pump() {
-                for z in self.zones.values_mut().filter(|z| z.tag == tag && z.frame_pending.is_some()) {
+                for z in
+                    self.zones.values_mut().filter(|z| z.tag == tag && z.frame_pending.is_some())
+                {
                     z.shown = true;
                 }
             }
@@ -332,17 +333,20 @@ impl Bridge {
         let tag = unsafe { CStr::from_ptr(tag.as_ptr()) }.to_string_lossy().into_owned();
         info!("zone bound: {tag}");
         if self.registered.insert(tag.clone()) {
-            if let Err(e) = self.looper_tx.send(LooperMessage::RegisterExternalScene(
-                self.context_id.clone(),
-                tag.clone(),
-            )) {
+            if let Err(e) = self
+                .looper_tx
+                .send(LooperMessage::RegisterExternalScene(self.context_id.clone(), tag.clone()))
+            {
                 error!("cannot register scene {tag}: {e}");
             }
         }
         if let Some(state) = self.scenes.get(&tag).copied() {
             apply_scene_state(zone, state);
         }
-        self.zones.insert(zone as usize, Zone { ptr: zone, tag, frame_pending: None, shown: false, last_done: None });
+        self.zones.insert(
+            zone as usize,
+            Zone { ptr: zone, tag, frame_pending: None, shown: false, last_done: None },
+        );
     }
 
     fn on_zone_unbound(&mut self, zone: *mut hws::hws_zone) {
@@ -415,7 +419,9 @@ impl Bridge {
             }
             let mut data = vec![0u8; stride as usize * info.height as usize];
             // SAFETY: `buffer` is live (see above); `data` has the length passed.
-            let n = unsafe { hws::hws_buffer_shm_read(buffer, data.as_mut_ptr().cast(), data.len() as u32) };
+            let n = unsafe {
+                hws::hws_buffer_shm_read(buffer, data.as_mut_ptr().cast(), data.len() as u32)
+            };
             // SAFETY: `buffer` is live; -1 means no release fence.
             unsafe { hws::hws_buffer_release(buffer, -1) };
             drop(acquire);
@@ -432,10 +438,11 @@ impl Bridge {
                 0,
                 self.release_tx.clone(),
             );
-            if let Err(e) = self
-                .looper_tx
-                .send(LooperMessage::Render(self.context_id.clone(), Box::new(frame), true))
-            {
+            if let Err(e) = self.looper_tx.send(LooperMessage::Render(
+                self.context_id.clone(),
+                Box::new(frame),
+                true,
+            )) {
                 error!("zone {tag}: cannot send frame to the looper: {e}");
             }
             return;
@@ -468,7 +475,12 @@ impl Bridge {
     }
 
     /// The buffer `bkey` as a KMS framebuffer, imported once.
-    fn plane_fb(&mut self, bkey: usize, info: &hws::hws_buffer_info, tag: &str) -> Option<Arc<KmsFb>> {
+    fn plane_fb(
+        &mut self,
+        bkey: usize,
+        info: &hws::hws_buffer_info,
+        tag: &str,
+    ) -> Option<Arc<KmsFb>> {
         if let Some(fb) = self.fbs.get(&bkey) {
             return Some(fb.clone());
         }
@@ -554,9 +566,11 @@ impl Bridge {
         );
         // force_redraw: the node's texture object does not change, only its backing, so the
         // looper has to be told that there is something new to draw.
-        if let Err(e) =
-            self.looper_tx.send(LooperMessage::Render(self.context_id.clone(), Box::new(frame), true))
-        {
+        if let Err(e) = self.looper_tx.send(LooperMessage::Render(
+            self.context_id.clone(),
+            Box::new(frame),
+            true,
+        )) {
             error!("zone {tag}: cannot send frame to the looper: {e}");
         }
     }
@@ -619,8 +633,8 @@ impl Bridge {
                 }
             }
             let fd = note.fence.map_or(-1, |f| f.into_raw_fd()); // ownership to the shim
-            // SAFETY: the buffer is live: its destroy event has not been drained (it is still
-            // in `self.images`). The shim owns `fd` from here on.
+                                                                 // SAFETY: the buffer is live: its destroy event has not been drained (it is still
+                                                                 // in `self.images`). The shim owns `fd` from here on.
             unsafe { hws::hws_buffer_release(note.buffer as *mut hws::hws_buffer, fd) };
         }
     }
