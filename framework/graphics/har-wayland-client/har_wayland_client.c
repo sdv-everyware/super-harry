@@ -321,6 +321,11 @@ static void* input_thread_main(void* arg) {
                 ALOGE("input: poll failed: %s", strerror(errno));
                 return NULL;
             }
+            /* A closed socket polls ready at once, for ever, without data to read. */
+            if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                ALOGE("input: the connection to the master is closed");
+                return NULL;
+            }
         }
         if (wl_display_dispatch_queue_pending(d, conn->input_queue) < 0) {
             ALOGE("input: dispatch failed: %s", strerror(errno));
@@ -890,11 +895,19 @@ int hwc_zone_present(hwc_zone* zone, hwc_buffer* buffer, int acquire_fence_fd) {
 static int pump(hwc_connection* conn, int timeout_ms) {
     struct wl_display* d = conn->display;
 
-    /* Dispatch what is already queued before taking the read lock. */
-    while (wl_display_prepare_read(d) != 0) {
+    /* Events read already (by the input thread, which reads the socket for every queue, or by
+     * an earlier call): dispatch them and return, as wl_display_dispatch_queue does. Waiting
+     * on the socket now would wait for the master's next message, although one of these may
+     * be the frame.done or the release the caller waits for. */
+    if (wl_display_prepare_read(d) != 0) {
         if (wl_display_dispatch_pending(d) < 0) {
             return connection_error_or_eio(conn);
         }
+        if (wl_display_flush(d) < 0 && errno != EAGAIN) {
+            ALOGE("wl_display_flush failed: %s", strerror(errno));
+            return -errno;
+        }
+        return 0;
     }
     if (wl_display_flush(d) < 0 && errno != EAGAIN) {
         wl_display_cancel_read(d);

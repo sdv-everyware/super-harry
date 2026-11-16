@@ -25,8 +25,10 @@
  * from Wayland so that bindgen only needs <stdint.h>.
  *
  * Threading: every function must be called from one thread, the thread that
- * owns the GL context of the zone. libwayland itself is not driven from any
- * other thread here.
+ * owns the GL context of the zone. The input thread (hwc_input_start) reads
+ * the same connection for the touch events, with libwayland's prepare_read
+ * and read_events, which let two threads read one connection. What it reads
+ * for this thread is dispatched by this thread's next hwc_dispatch_*.
  */
 
 #include <stdint.h>
@@ -142,8 +144,9 @@ int hwc_zone_present(hwc_zone* zone, hwc_buffer* buffer, int acquire_fence_fd);
 /*
  * Event pump. Reads and dispatches what the server sent, without blocking
  * (`hwc_dispatch_pending`) or waiting up to `timeout_ms` for something to
- * arrive (`hwc_dispatch_timeout`). Returns 0 when events were dispatched,
- * 1 on timeout, a negative errno when the connection is broken.
+ * arrive (`hwc_dispatch_timeout`). Events read already (by the input thread)
+ * are dispatched without a wait. Returns 0 when events were dispatched, 1 on
+ * timeout, a negative errno when the connection is broken.
  */
 int hwc_dispatch_pending(hwc_connection* conn);
 int hwc_dispatch_timeout(hwc_connection* conn, int timeout_ms);
