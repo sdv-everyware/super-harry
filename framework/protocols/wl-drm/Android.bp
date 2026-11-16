@@ -13,11 +13,12 @@
 // wl_drm: Mesa's own Wayland protocol, here only for device discovery. A Mesa EGL client
 // (WPE/Cog in the glibc layer) learns from its `device` event which render node to open;
 // without it and without zwp_linux_dmabuf v4 feedback (the tree's linux-dmabuf is v3) Mesa
-// falls back to software rendering. Buffers still come through zwp_linux_dmabuf_v1.
+// falls back to software rendering. A buffer whose image has no explicit modifier comes
+// through wl_drm.create_prime_buffer; the others through zwp_linux_dmabuf_v1.
 //
 // wayland-drm.xml is Mesa's (external/mesa3d/src/egl/wayland/wayland-drm/wayland-drm.xml),
-// byte for byte, under the MIT licence in its header. The modules made from it carry that
-// licence.
+// byte for byte, with the licence in its header. The modules made from it carry that text, of
+// kind MIT, as external/mesa3d's Android.bp gives it for Mesa.
 
 package {
     default_applicable_licenses: ["display_safety_wl_drm_protocol_license"],

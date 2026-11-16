@@ -803,7 +803,8 @@ static void bind_dmabuf(struct wl_client* client, void* data, uint32_t version, 
         if (version >= 3) {
             zwp_linux_dmabuf_v1_send_modifier(resource, server->formats[i].fourcc,
                                               (uint32_t)(server->formats[i].modifier >> 32),
-                                              (uint32_t)(server->formats[i].modifier & 0xffffffffu));
+                                              (uint32_t)(server->formats[i].modifier &
+                                                         0xffffffffu));
         }
     }
 }
@@ -1218,7 +1219,8 @@ static void compositor_create_surface_request(struct wl_client* client,
         return;
     }
     surface->resource =
-            wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(resource), id);
+            wl_resource_create(client, &wl_surface_interface,
+                               wl_resource_get_version(resource), id);
     if (surface->resource == NULL) {
         free(surface);
         wl_client_post_no_memory(client);
@@ -1982,8 +1984,9 @@ void hws_set_output_size(hws_server* server, int32_t width, int32_t height) {
 
 /* Mesa's Wayland EGL finds its device from zwp_linux_dmabuf v4 feedback or,
  * failing that, from wl_drm.device. The tree's linux-dmabuf is v3, so without
- * this global a browser's EGL renders in software on the CPU. Buffers are not
- * created here: with zwp_linux_dmabuf_v1 bound Mesa uses that. */
+ * this global a browser's EGL renders in software on the CPU. Mesa sends a
+ * buffer whose image has no explicit modifier with create_prime_buffer here;
+ * the others come through zwp_linux_dmabuf_v1. */
 
 static void drm_authenticate(struct wl_client* client, struct wl_resource* resource, uint32_t id) {
     (void)client;
