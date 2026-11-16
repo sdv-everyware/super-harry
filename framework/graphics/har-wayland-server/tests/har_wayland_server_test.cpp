@@ -23,6 +23,9 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
+#include <chrono>
+#include <thread>
+
 #include <memory>
 #include <string>
 #include <vector>
@@ -131,6 +134,15 @@ void MakeShmBuffer(Client* c, int32_t width, int32_t height, ShmBuffer* out) {
     wl_buffer_add_listener(out->buffer, &kBufferListener, out);
     wl_shm_pool_destroy(pool);
     close(fd);
+}
+
+// Asks for a frame callback on `surface`; `*done` counts its done events.
+wl_callback* RequestFrame(wl_surface* surface, int* done) {
+    static const wl_callback_listener listener = {
+            [](void* data, wl_callback*, uint32_t) { (*static_cast<int*>(data))++; }};
+    wl_callback* callback = wl_surface_frame(surface);
+    wl_callback_add_listener(callback, &listener, done);
+    return callback;
 }
 
 // A surface of `client` bound to the zone `tag` with har_zone.
@@ -361,6 +373,38 @@ TEST_F(ServerTest, ACommitWithoutAttachIsNoNewFrame) {
     ASSERT_TRUE(Roundtrip(c));
     EXPECT_TRUE(TakeEvents().empty());
     wl_callback_destroy(frame);
+}
+
+// ---- frame callbacks of surfaces that show nothing -------------------------------------------
+
+TEST_F(ServerTest, ASurfaceWithoutAZoneIsAnsweredLateNotAtOnce) {
+    ASSERT_EQ(hws_set_default_xdg_tag(server_, nullptr), 0);  // windows get no zone
+    Client* c = Connect();
+    Window w = MapWindow(c, "org.example.app");
+    int done = 0;
+    RequestFrame(w.surface, &done);
+    wl_surface_commit(w.surface);
+    ASSERT_TRUE(Roundtrip(c));
+    EXPECT_EQ(done, 0) << "answered at once: a client drawing frame by frame would spin";
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    ASSERT_TRUE(Roundtrip(c));
+    EXPECT_EQ(done, 1);
+    EXPECT_TRUE(TakeEvents().empty());
+}
+
+TEST_F(ServerTest, AFrameRequestOfAZoneThatGoesAwayIsStillAnswered) {
+    Client* c = Connect();
+    wl_surface* surface = wl_compositor_create_surface(c->compositor);
+    har_zone* zone = har_zone_manager_bind(c->zones, surface, "#zone/a");
+    int done = 0;
+    RequestFrame(surface, &done);
+    wl_surface_commit(surface);
+    ASSERT_TRUE(Roundtrip(c));
+    har_zone_destroy(zone);  // the master never showed the frame
+    ASSERT_TRUE(Roundtrip(c));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    ASSERT_TRUE(Roundtrip(c));
+    EXPECT_EQ(done, 1);
 }
 
 // ---- xdg-shell -------------------------------------------------------------------------------
