@@ -16,6 +16,7 @@
 
 use crate::direct_rendering::drm_card::DrmCard;
 use crate::direct_rendering::drm_card::SharedGbmDevice;
+use crate::direct_rendering::scanout::with_scanout_listener;
 use crate::direct_rendering::HarDirectRenderingContext;
 use crate::har_gl_error::HarGlError;
 use crate::pbuffer_surface::HarPbufferSurfaceContext;
@@ -54,9 +55,14 @@ impl GlContextFactory for DefaultHarGlContextFactory {
     ) -> Result<Box<dyn GLContext>, GLContextError> {
         let gbm_device = self.gbm_device(&context_id.path)?;
 
+        // A waiting scanout listener goes to the first context that comes up; later contexts
+        // are on other CRTCs and get none.
         // # Safety: The gbm_device provided to init_boxed is valid, otherwise
         // the above call to `DrmCard::open_as_gbm_device` would have failed.
-        HarDirectRenderingContext::init_boxed(context_id, gbm_device).map_err(|e| e.into())
+        with_scanout_listener(|listener| {
+            HarDirectRenderingContext::init_boxed(context_id, gbm_device, listener)
+        })
+        .map_err(|e| e.into())
     }
 }
 

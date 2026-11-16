@@ -17,6 +17,9 @@
 use super::kms::atomically_set_mode;
 use super::kms::get_kernel_mode_setting;
 use super::kms::PlaneProperties;
+use super::scanout::commit_merged;
+use super::scanout::ScanoutListener;
+use super::scanout::ScanoutPlane;
 
 use crate::direct_rendering::drm_card::GbmDevice;
 use crate::direct_rendering::drm_card::SharedGbmDevice;
@@ -86,6 +89,8 @@ const NUM_BUFFERS: usize = 3;
 pub struct HarDirectRenderingContext {
     /// Reference to the GBM device associated with the DRM card.
     gbm_device_ref: SharedGbmDevice,
+    /// Adds its planes to every flip of this context, if this is the context it listens to.
+    scanout_listener: Option<Arc<dyn ScanoutListener>>,
     /// Information about the CRTC (CRT Controller) being used.
     pub crtc: crtc::Info,
     /// The DRM display mode (resolution, refresh rate, etc.) for the CRTC.
@@ -121,6 +126,49 @@ pub struct HarDirectRenderingContext {
     metrics: HarGlMetrics,
 }
 
+/// The fences an atomic commit returned.
+#[derive(Default)]
+struct KmsFences {
+    /// The CRTC's out fence.
+    out: Option<OwnedFd>,
+    /// The retire fence, where the driver has one.
+    retire: Option<OwnedFd>,
+}
+
+impl KmsFences {
+    /// Takes the fences from the 64-bit slots the kernel wrote them into.
+    ///
+    /// The slots must be initialized to `!0` before the call to atomic_commit. This is used
+    /// to check whether the values have changed during the atomic_commit call.
+    ///
+    /// # Safety
+    ///
+    /// This must be called after a successful atomic commit, once per commit: the file
+    /// descriptors in the slots are new and owned by the caller.
+    unsafe fn from_slots(out_fence_64: u64, retire_fence_64: u64) -> Self {
+        // NOTE: We use 'as i32' here because some drivers only write 4 bytes of the FD into
+        // our 8-byte target. By casting to i32, we correctly extract the FD and ignore any
+        // stale high bits from our !0u64 sentinel.
+        let take = |slot: u64| {
+            if (slot as i32) != -1 {
+                // SAFETY: The atomic commit successfully created any new sync file descriptors
+                // and wrote them into our target memory. By wrapping them in 'OwnedFd', we
+                // ensure they are closed properly even if we don't use them for the fence.
+                Some(unsafe { OwnedFd::from_raw_fd(slot as i32) })
+            } else {
+                None
+            }
+        };
+        KmsFences { out: take(out_fence_64), retire: take(retire_fence_64) }
+    }
+
+    /// A copy of the out fence, or of the retire fence where there is no out fence.
+    fn copy_for_listener(&self) -> Option<OwnedFd> {
+        let fence = self.out.as_ref().or(self.retire.as_ref())?;
+        fence.try_clone().map_err(|e| log::error!("Failed to copy the flip's fence: {}", e)).ok()
+    }
+}
+
 /// Groups resources for a single display buffer in a direct rendering context.
 ///
 /// This includes the DRM framebuffer handle, the corresponding OpenGL framebuffer object,
@@ -142,10 +190,14 @@ impl HarDirectRenderingContext {
     ///
     /// Interface here refers to a port on the graphics card, to initialize the context for
     /// display 2, use interface_id 2 etc.
+    ///
+    /// When `scanout_listener` is given, it learns the plane of this context after the mode
+    /// set and joins every flip of it (see `ScanoutListener`).
     #[allow(deprecated)]
     pub fn init(
         context_id: &HarDirectRenderingContextId,
         gbm_device_ref: SharedGbmDevice,
+        scanout_listener: Option<Arc<dyn ScanoutListener>>,
     ) -> Result<Self, HarGlError> {
         log::info!("HarDirectRenderingContextId configuration: {:?}", context_id);
 
@@ -272,8 +324,22 @@ impl HarDirectRenderingContext {
         )?;
 
         drop(gbm_device);
+
+        // After the device lock is released: the listener takes it itself.
+        if let Some(listener) = &scanout_listener {
+            listener.scanout_started(&ScanoutPlane {
+                device: Arc::clone(&gbm_device_ref),
+                crtc: kms.crtc.handle(),
+                plane: plane_props.plane,
+                out_fence_ptr: plane_props.out_fence_ptr,
+                mode_size: kms.mode.size(),
+                zpos: plane_props.zpos,
+            });
+        }
+
         Ok(HarDirectRenderingContext {
             gbm_device_ref,
+            scanout_listener,
             crtc: kms.crtc,
             mode: kms.mode,
             display,
@@ -293,8 +359,9 @@ impl HarDirectRenderingContext {
     pub fn init_boxed(
         context_id: &HarDirectRenderingContextId,
         gbm_device_ref: SharedGbmDevice,
+        scanout_listener: Option<Arc<dyn ScanoutListener>>,
     ) -> Result<Box<dyn GLContext>, HarGlError> {
-        Ok(Box::new(Self::init(context_id, gbm_device_ref)?))
+        Ok(Box::new(Self::init(context_id, gbm_device_ref, scanout_listener)?))
     }
 
     /// Blocks until the provided sync object is signaled by the hardware.
@@ -529,49 +596,16 @@ impl HarDirectRenderingContext {
         atomic_req
     }
 
-    /// Extracts the KMS fence from the provided 64-bit file descriptors returned by the kernel.
-    ///
-    /// The values for out_fence_64 and retire_fence_64 must be initialized to `!0` prior to
-    /// the call to atomic_commit.  This is used to check whether the values have changed
-    /// during the atomit_commit call.
-    ///
-    /// # Safety
-    ///
-    /// - This must be called after a successful atomic commit.
-    unsafe fn extract_kms_fence(
-        &mut self,
-        out_fence_64: u64,
-        retire_fence_64: u64,
-    ) -> Option<khronos_egl::Sync> {
-        // NOTE: We use 'as i32' here because some drivers only write 4 bytes of the FD into
-        // our 8-byte target. By casting to i32, we correctly extract the FD and ignore any
-        // stale high bits from our !0u64 sentinel.
-        let retire_fd = if (retire_fence_64 as i32) != -1 {
-            // SAFETY: The atomic commit successfully created any new sync file descriptors and
-            // wrote them into our target memory. By wrapping them in 'OwnedFd', we ensure they are
-            // closed properly even if we don't use them for the fence.
-            unsafe { Some(OwnedFd::from_raw_fd(retire_fence_64 as i32)) }
-        } else {
-            None
-        };
-
-        let out_fd = if (out_fence_64 as i32) != -1 {
-            // SAFETY: The atomic commit successfully created any new sync file descriptors and
-            // wrote them into our target memory. By wrapping them in 'OwnedFd', we ensure they are
-            // closed properly even if we don't use them for the fence.
-            unsafe { Some(OwnedFd::from_raw_fd(out_fence_64 as i32)) }
-        } else {
-            None
-        };
-
+    /// Makes the sync object for the next flip from the fences of the last commit.
+    fn extract_kms_fence(&mut self, fences: KmsFences) -> Option<khronos_egl::Sync> {
         // Prioritize the retire fence as it is the most authoritative signal for when a frame
         // is actually visible.
-        let final_fd = retire_fd.or(out_fd);
+        let final_fd = fences.retire.or(fences.out);
 
         if let Some(fd) = final_fd {
             // Consumes the OwnedFd and creates a Sync object.
-            // SAFETY: The provided `fd` is an OwnedFd that was just created from a validated
-            // file descriptor value above.
+            // SAFETY: The provided `fd` is an OwnedFd of a sync file that the commit just
+            // created (KmsFences::from_slots).
             unsafe { self.create_fence(Some(fd)) }
         } else {
             // This isn't fatal, but it might lead to rendering artifacts.
@@ -672,23 +706,49 @@ unsafe impl GLContext for HarDirectRenderingContext {
 
         // Set up 64-bit file descriptors for the next frame's "out-fence" and "retire-fence"
         // from the display hardware. This ensures the kernel has 8 bytes of "landing space" for
-        // the write, preventing stack corruption. We use !0u64 as a sentinel.
+        // the write, preventing stack corruption. We use !0u64 as a sentinel. The kernel
+        // writes them through raw pointers, which are all that is used of them until the
+        // commit is done.
         let mut out_fence_fd_64: u64 = !0;
         let mut retire_fence_fd_64: u64 = !0;
+        let out_fence_slot = &mut out_fence_fd_64 as *mut u64;
+        let retire_fence_slot = &mut retire_fence_fd_64 as *mut u64;
 
         // Queue a page flip on the GBM device.
         let flip_span = tracing::info_span!("page_flip").entered();
         let atomic_req = self.create_page_flip_request(
             self.buffers[self.render_index].drm_buffer_handle,
             kms_in_fence_fd.as_ref().map(|fd| fd.as_raw_fd()),
-            &mut out_fence_fd_64,
-            &mut retire_fence_fd_64,
+            out_fence_slot,
+            retire_fence_slot,
         );
 
-        let committed = match self.gbm_device_ref.lock() {
-            Ok(device) => device.atomic_commit(AtomicCommitFlags::NONBLOCK, atomic_req),
-            Err(e) => Err(std::io::Error::other(format!("The device lock is poisoned: {}", e))),
-        };
+        // A scanout listener's planes go into the same commit, under its lock, which it takes
+        // before the device lock.
+        let listener = self.scanout_listener.clone();
+        let device = &self.gbm_device_ref;
+        let mut fences = KmsFences::default();
+        let committed = commit_merged(
+            listener.as_deref(),
+            atomic_req,
+            |request| match device.lock() {
+                Ok(device) => device.atomic_commit(AtomicCommitFlags::NONBLOCK, request),
+                Err(e) => Err(std::io::Error::other(format!("The device lock is poisoned: {}", e))),
+            },
+            |listener_wants_fence| {
+                // SAFETY: The commit succeeded, and this runs once after it: the slots hold
+                // the new fences, if the kernel made any. The slots are alive and nothing
+                // else reads or writes them now.
+                fences = unsafe {
+                    KmsFences::from_slots(out_fence_slot.read(), retire_fence_slot.read())
+                };
+                if listener_wants_fence {
+                    fences.copy_for_listener()
+                } else {
+                    None
+                }
+            },
+        );
         if let Err(e) = committed {
             log::error!("Failed to swap buffers: {:?}", e);
             return false;
@@ -702,8 +762,7 @@ unsafe impl GLContext for HarDirectRenderingContext {
         // Extract the new KMS fence. The atomic commit returns a fence that signals when the
         // buffer being replaced (self.front_index) has been released by the hardware and is
         // safe to reuse for rendering.
-        // SAFETY: This is only called after a successful atomic commit.
-        self.crtc_fence = unsafe { self.extract_kms_fence(out_fence_fd_64, retire_fence_fd_64) };
+        self.crtc_fence = self.extract_kms_fence(fences);
 
         if self.crtc_fence.is_some() {
             log::debug!("Sync: Assigned new release fence to CRTC");
