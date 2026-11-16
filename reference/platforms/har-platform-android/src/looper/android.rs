@@ -469,7 +469,12 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
     }
 
     fn add_display(&mut self, options: LooperOptions) -> Result<(), Error> {
-        let display_id = options.display_id.expect("Display id is not specified");
+        let display_id =
+            options.display_id.ok_or_else(|| Error::Msg("Display id is not specified".into()))?;
+        // Before anything is created for it.
+        if self.display_contexts.contains_key(&display_id) {
+            return Err(Error::Msg(format!("Display #{} already exists.", display_id)));
+        }
 
         // Default build: this process owns the display and renders straight to KMS.
         #[cfg(not(feature = "client"))]
@@ -604,37 +609,18 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
         // context.
         unsafe {
             log::info!("Attempting to make renderer context current ...");
-            impeller_gl_context.make_current().expect("Failed to make Impeller GL context current");
+            impeller_gl_context.make_current().map_err(|e| {
+                Error::Msg(format!("Failed to make Impeller GL context current: {:?}", e))
+            })?;
         }
-        let mut renderer = Box::new(
-            ImpellerRenderer::new(impeller_gl_context)
-                .map_err(|e| Error::Msg(format!("{:?}", e)))?,
-        );
-
-        log::info!("Initializing Renderer...");
-        self.renderer_factory.initialize_renderer(&mut *renderer)?;
-
-        // # Safety: The context was just made current above, so it's safe to set the size
-        // of the rendering surface.
-        unsafe {
-            log::info!(
-                "Setting surface size to {}x{} at {} dpi...",
-                options.width,
-                options.height,
-                options.dpi
-            );
-            renderer.set_size(options.width, options.height, options.dpi);
-        }
-        if let Some(rotation) = options.display_params.get("display_rotation") {
-            let rotation = match rotation.as_str() {
-                "CW0" => DisplayRotation::CW0,
-                "CW90" => DisplayRotation::CW90,
-                "CW180" => DisplayRotation::CW180,
-                "CW270" => DisplayRotation::CW270,
-                _ => return Err(Error::Msg(format!("Invalid DisplayRotation: {}", rotation))),
-            };
-            renderer.set_display_rotation(rotation);
-        }
+        let renderer = match self.create_renderer(impeller_gl_context, &options) {
+            Ok(renderer) => renderer,
+            Err(e) => {
+                // The display is not added: its context goes too, after its renderer.
+                self.gl_context_manager.borrow_mut().remove_context(&context_id);
+                return Err(e);
+            }
+        };
         let display_context = DisplayContext {
             display_id,
             context_id,
@@ -643,9 +629,6 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             external_scenes: vec![],
             interaction_helper: InteractionHelper::new(vec![]),
         };
-        if self.display_contexts.contains_key(&display_id) {
-            return Err(Error::Msg(format!("Display #{} already exists.", display_id)));
-        }
         self.display_contexts.insert(display_id, display_context);
         Ok(())
     }
@@ -681,6 +664,49 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
 }
 
 impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
+    /// Creates, initializes, sizes and turns the renderer of a display whose context is
+    /// current.
+    fn create_renderer(
+        &self,
+        impeller_gl_context: ImpellerGLContext,
+        options: &LooperOptions,
+    ) -> Result<Box<ImpellerRenderer>, Error> {
+        let rotation = match options.display_params.get("display_rotation").map(String::as_str) {
+            None => None,
+            Some("CW0") => Some(DisplayRotation::CW0),
+            Some("CW90") => Some(DisplayRotation::CW90),
+            Some("CW180") => Some(DisplayRotation::CW180),
+            Some("CW270") => Some(DisplayRotation::CW270),
+            Some(rotation) => {
+                return Err(Error::Msg(format!("Invalid DisplayRotation: {}", rotation)))
+            }
+        };
+        let mut renderer = Box::new(
+            ImpellerRenderer::new(impeller_gl_context)
+                .map_err(|e| Error::Msg(format!("{:?}", e)))?,
+        );
+
+        log::info!("Initializing Renderer...");
+        self.renderer_factory.initialize_renderer(&mut *renderer)?;
+
+        // # Safety: The looper thread owns every context. set_size wraps the framebuffer that
+        // is bound, so the display's context is made current again first.
+        unsafe {
+            log::info!(
+                "Setting surface size to {}x{} at {} dpi...",
+                options.width,
+                options.height,
+                options.dpi
+            );
+            renderer.make_current()?;
+            renderer.set_size(options.width, options.height, options.dpi);
+        }
+        if let Some(rotation) = rotation {
+            renderer.set_display_rotation(rotation);
+        }
+        Ok(renderer)
+    }
+
     /// Tells the UI event listener that frames of `displays` were drawn (the reducer paces
     /// its frames by this, see `UiEventListener::frame_presented`).
     fn frames_presented(&mut self, displays: &[DisplayId]) {
