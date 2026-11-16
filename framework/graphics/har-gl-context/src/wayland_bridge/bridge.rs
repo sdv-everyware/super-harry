@@ -128,6 +128,45 @@ struct Bridge {
     /// Releases held back: until their fence signals (ReleaseNote::defer), and while a plane
     /// may still scan the buffer out (`zone_plane::in_scanout`).
     deferred: Vec<Deferred>,
+    /// The shim's calls on buffers (`Shim`; a stand-in in tests).
+    calls: Box<dyn BufferCalls>,
+}
+
+/// The shim's calls on a client buffer. A trait, so that tests can stand in for the shim with
+/// buffers that no client made.
+trait BufferCalls {
+    /// The buffer's planes, size, format and serial.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` is live: its HWS_EVENT_BUFFER_DESTROYED has not been drained.
+    unsafe fn info(&self, buffer: *mut hws::hws_buffer) -> hws::hws_buffer_info;
+
+    /// Gives the buffer back to its client, after `fence` (-1: none), which the callee owns.
+    ///
+    /// # Safety
+    ///
+    /// As `info`.
+    unsafe fn release(&self, buffer: *mut hws::hws_buffer, fence: i32);
+}
+
+/// The calls of the shim itself.
+struct Shim;
+
+impl BufferCalls for Shim {
+    unsafe fn info(&self, buffer: *mut hws::hws_buffer) -> hws::hws_buffer_info {
+        // SAFETY: the caller's contract: `buffer` is live; `info` is a valid out pointer.
+        unsafe {
+            let mut info: hws::hws_buffer_info = std::mem::zeroed();
+            hws::hws_buffer_get_info(buffer, &mut info);
+            info
+        }
+    }
+
+    unsafe fn release(&self, buffer: *mut hws::hws_buffer, fence: i32) {
+        // SAFETY: the caller's contract: `buffer` is live; the shim owns `fence` from here on.
+        unsafe { hws::hws_buffer_release(buffer, fence) };
+    }
 }
 
 /// A release the bridge holds back.
@@ -272,6 +311,7 @@ fn run(
         release_tx,
         fbs: HashMap::new(),
         deferred: Vec::new(),
+        calls: Box::new(Shim),
     };
     info!("wayland bridge: registered as '{}', serving clients", bridge.context_id);
 
@@ -352,16 +392,18 @@ impl Bridge {
                         ev.frame_requested != 0,
                     );
                 }
-                hws::HWS_EVENT_BUFFER_DESTROYED => {
-                    let serial = ev.buffer_serial;
-                    self.buffers.remove(&serial);
-                    self.fbs.remove(&serial);
-                    if self.images.remove(&serial).is_some() {
-                        debug!("client buffer {serial} destroyed");
-                    }
-                }
+                hws::HWS_EVENT_BUFFER_DESTROYED => self.on_buffer_destroyed(ev.buffer_serial),
                 other => warn!("unknown server event {other}"),
             }
+        }
+    }
+
+    /// The client destroyed the buffer `serial`: what is kept for it goes.
+    fn on_buffer_destroyed(&mut self, serial: u64) {
+        self.buffers.remove(&serial);
+        self.fbs.remove(&serial);
+        if self.images.remove(&serial).is_some() {
+            debug!("client buffer {serial} destroyed");
         }
     }
 
@@ -421,13 +463,8 @@ impl Bridge {
             return;
         }
 
-        // SAFETY: `buffer` is live until its HWS_EVENT_BUFFER_DESTROYED is drained; `info` is
-        // a valid out pointer.
-        let info = unsafe {
-            let mut info: hws::hws_buffer_info = std::mem::zeroed();
-            hws::hws_buffer_get_info(buffer, &mut info);
-            info
-        };
+        // SAFETY: `buffer` is live until its HWS_EVENT_BUFFER_DESTROYED is drained.
+        let info = unsafe { self.calls.info(buffer) };
         self.buffers.insert(serial, buffer);
 
         if info.kind == hws::HWS_BUFFER_SHM {
@@ -444,7 +481,7 @@ impl Bridge {
                     )
                 });
                 // SAFETY: `buffer` is live (see above); -1 means no release fence.
-                unsafe { hws::hws_buffer_release(buffer, -1) };
+                unsafe { self.calls.release(buffer, -1) };
                 return;
             }
             let mut data = vec![0u8; stride as usize * info.height as usize];
@@ -453,7 +490,7 @@ impl Bridge {
                 hws::hws_buffer_shm_read(buffer, data.as_mut_ptr().cast(), data.len() as u32)
             };
             // SAFETY: `buffer` is live; -1 means no release fence.
-            unsafe { hws::hws_buffer_release(buffer, -1) };
+            unsafe { self.calls.release(buffer, -1) };
             drop(acquire);
             if n < 0 {
                 warn!("zone {tag}: shm buffer vanished before it could be read");
@@ -553,12 +590,8 @@ impl Bridge {
         if let Some(frame) = zone_plane::take_shown(tag) {
             let serial = frame.serial();
             if let Some(&buffer) = self.buffers.get(&serial) {
-                // SAFETY: `buffer` is live (in `buffers`); `info` is a valid out pointer.
-                let info = unsafe {
-                    let mut info: hws::hws_buffer_info = std::mem::zeroed();
-                    hws::hws_buffer_get_info(buffer, &mut info);
-                    info
-                };
+                // SAFETY: `buffer` is live (in `buffers`).
+                let info = unsafe { self.calls.info(buffer) };
                 frame.disarm();
                 self.send_image_frame(tag, &info, serial, None, true);
             }
@@ -603,7 +636,7 @@ impl Bridge {
                     drop(acquire);
                     if let Some(&buffer) = self.buffers.get(&serial).filter(|_| release) {
                         // SAFETY: `buffer` is live (in `buffers`); -1: no release fence.
-                        unsafe { hws::hws_buffer_release(buffer, -1) };
+                        unsafe { self.calls.release(buffer, -1) };
                     }
                     return;
                 }
@@ -695,7 +728,7 @@ impl Bridge {
             let fd = note.fence.map_or(-1, |f| f.into_raw_fd());
             // SAFETY: the buffer is live: its destroy event has not been drained (it is still
             // in `self.buffers`). The shim owns `fd` from here on.
-            unsafe { hws::hws_buffer_release(buffer, fd) };
+            unsafe { self.calls.release(buffer, fd) };
         }
     }
 
@@ -717,7 +750,7 @@ impl Bridge {
             let fd = d.fence.map_or(-1, |f| f.into_raw_fd());
             // SAFETY: the buffer is live: its destroy event has not been drained (it is still
             // in `self.buffers`). The shim owns `fd` from here on.
-            unsafe { hws::hws_buffer_release(buffer, fd) };
+            unsafe { self.calls.release(buffer, fd) };
         }
     }
 
@@ -813,6 +846,208 @@ fn apply_scene_state(zone: *mut hws::hws_zone, state: SceneState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::direct_rendering::zone_plane::test_state;
+    use external_image::ExternalImage;
+    use std::sync::Mutex;
+
+    /// A stand-in for the shim: buffers are addresses, and the releases are recorded.
+    #[derive(Clone, Default)]
+    struct FakeShim {
+        /// (buffer address, released with a fence)
+        released: Arc<Mutex<Vec<(usize, bool)>>>,
+    }
+
+    impl FakeShim {
+        fn released(&self) -> Vec<(usize, bool)> {
+            self.released.lock().unwrap().clone()
+        }
+    }
+
+    impl BufferCalls for FakeShim {
+        unsafe fn info(&self, _buffer: *mut hws::hws_buffer) -> hws::hws_buffer_info {
+            // SAFETY: an all-zero hws_buffer_info is plain data.
+            let mut info: hws::hws_buffer_info = unsafe { std::mem::zeroed() };
+            info.width = 4;
+            info.height = 4;
+            info.num_planes = 1;
+            info.kind = hws::HWS_BUFFER_DMABUF;
+            info
+        }
+
+        unsafe fn release(&self, buffer: *mut hws::hws_buffer, fence: i32) {
+            if fence >= 0 {
+                // SAFETY: the fence is ours (the trait's contract).
+                drop(unsafe { OwnedFd::from_raw_fd(fence) });
+            }
+            self.released.lock().unwrap().push((buffer as usize, fence >= 0));
+        }
+    }
+
+    const TAG: &str = "#zone/test";
+
+    /// A bridge without a server, on the host's EGL, with `shim` for the buffer calls; the
+    /// looper's end of its messages and the end of its release notes.
+    fn test_bridge(shim: &FakeShim) -> (Bridge, Receiver<LooperMessage>, Receiver<ReleaseNote>) {
+        let (looper_tx, looper_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let bridge = Bridge {
+            server: std::ptr::null_mut(),
+            display: Display::create_surfaceless().expect("the host's EGL"),
+            looper_tx,
+            context_id: "test".to_string(),
+            started: Instant::now(),
+            min_frame_interval: None,
+            zones: HashMap::new(),
+            buffers: HashMap::new(),
+            images: HashMap::new(),
+            scenes: HashMap::new(),
+            registered: HashSet::new(),
+            release_tx,
+            fbs: HashMap::new(),
+            deferred: Vec::new(),
+            calls: Box::new(shim.clone()),
+        };
+        (bridge, looper_rx, release_rx)
+    }
+
+    /// A zone of the bridge at the (never dereferenced) address `zone`.
+    fn bind(bridge: &mut Bridge, zone: usize) -> *mut hws::hws_zone {
+        let mut tag = [0 as std::os::raw::c_char; hws::HWS_MAX_TAG as usize];
+        for (i, b) in TAG.bytes().enumerate() {
+            tag[i] = b as std::os::raw::c_char;
+        }
+        let zone = zone as *mut hws::hws_zone;
+        bridge.on_zone_bound(zone, &tag);
+        zone
+    }
+
+    /// A buffer `serial` at `address` whose image is imported already (no EGL import).
+    fn buffer(bridge: &mut Bridge, serial: u64, address: usize) -> *mut hws::hws_buffer {
+        let image = Arc::new(ImportedImage::for_test(bridge.display.clone()));
+        bridge.images.insert(serial, image);
+        address as *mut hws::hws_buffer
+    }
+
+    /// The frames the looper got.
+    fn frames(looper_rx: &Receiver<LooperMessage>) -> Vec<Box<dyn ExternalImage>> {
+        looper_rx
+            .try_iter()
+            .filter_map(|m| match m {
+                LooperMessage::Render(_, image, _) => Some(image),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A frame for a plane of the buffer `serial`; `released` gets the serial when the plane
+    /// frame gives it back.
+    fn plane_frame(serial: u64, released: &Arc<Mutex<Vec<u64>>>) -> PlaneFrame {
+        let released = released.clone();
+        PlaneFrame::new(
+            test_state::framebuffer(),
+            serial,
+            None,
+            Box::new(move |_| released.lock().unwrap().push(serial)),
+        )
+    }
+
+    #[test]
+    fn a_late_release_does_not_reach_a_new_buffer_at_the_old_address() {
+        let _state = test_state::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        test_state::reset();
+        let shim = FakeShim::default();
+        let (mut bridge, looper_rx, release_rx) = test_bridge(&shim);
+        let zone = bind(&mut bridge, 0x100);
+        let address = 0x1000;
+        // Buffer 1 is shown, then the client destroys it and its next buffer, 2, gets the
+        // address of 1, while the looper still holds the frame of 1.
+        let first = buffer(&mut bridge, 1, address);
+        bridge.on_zone_commit(zone, first, 1, None, false);
+        bridge.on_buffer_destroyed(1);
+        let second = buffer(&mut bridge, 2, address);
+        bridge.on_zone_commit(zone, second, 2, None, false);
+        let mut shown = frames(&looper_rx);
+        assert_eq!(shown.len(), 2);
+        // The looper replaces the frame of 1 with that of 2: the note of 1 comes late.
+        drop(shown.remove(0));
+        bridge.drain_releases(&release_rx);
+        assert!(shim.released().is_empty(), "the new buffer was released by the old note");
+        drop(shown);
+        bridge.drain_releases(&release_rx);
+        assert_eq!(shim.released(), vec![(address, false)]);
+    }
+
+    #[test]
+    fn a_release_waits_while_a_plane_may_scan_the_buffer_out() {
+        let _state = test_state::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        test_state::reset();
+        let shim = FakeShim::default();
+        let (mut bridge, _looper_rx, release_rx) = test_bridge(&shim);
+        let plane_released = Arc::new(Mutex::new(Vec::new()));
+        // The plane shows buffer 3; the zone leaves the plane and hands it to the looper.
+        bridge.buffers.insert(3, 0x3000 as *mut hws::hws_buffer);
+        test_state::put_zone(TAG, plane_frame(3, &plane_released), true);
+        let shown = zone_plane::take_shown(TAG).expect("the shown frame");
+        shown.disarm();
+        bridge.release_tx.send(ReleaseNote { serial: 3, fence: None, defer: false }).unwrap();
+        bridge.drain_releases(&release_rx);
+        bridge.drain_deferred();
+        assert!(shim.released().is_empty(), "released while the plane may show it");
+        // The commit that switches the plane off is on screen (its fence signaled).
+        zone_plane::left(TAG, false);
+        let (fence, on_screen) = std::os::unix::net::UnixStream::pair().unwrap();
+        test_state::plane_switched_off(TAG, Some(fence.into()));
+        bridge.drain_deferred();
+        assert!(shim.released().is_empty(), "the switch off is not on screen yet");
+        drop(on_screen);
+        bridge.drain_deferred();
+        assert_eq!(shim.released(), vec![(0x3000, false)]);
+        assert!(plane_released.lock().unwrap().is_empty(), "the plane frame was disarmed");
+    }
+
+    #[test]
+    fn a_plane_frame_s_release_waits_for_its_fence() {
+        let _state = test_state::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        test_state::reset();
+        let shim = FakeShim::default();
+        let (mut bridge, _looper_rx, release_rx) = test_bridge(&shim);
+        bridge.buffers.insert(4, 0x4000 as *mut hws::hws_buffer);
+        let (fence, on_screen) = std::os::unix::net::UnixStream::pair().unwrap();
+        let note = ReleaseNote { serial: 4, fence: Some(fence.into()), defer: true };
+        bridge.release_tx.send(note).unwrap();
+        bridge.drain_releases(&release_rx);
+        bridge.drain_deferred();
+        assert!(shim.released().is_empty());
+        drop(on_screen);
+        bridge.drain_deferred();
+        assert_eq!(shim.released(), vec![(0x4000, true)], "released with the signaled fence");
+    }
+
+    #[test]
+    fn a_zone_that_leaves_its_plane_hands_the_shown_frame_to_the_looper() {
+        let _state = test_state::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        test_state::reset();
+        let shim = FakeShim::default();
+        let (mut bridge, looper_rx, release_rx) = test_bridge(&shim);
+        let plane_released = Arc::new(Mutex::new(Vec::new()));
+        buffer(&mut bridge, 5, 0x5000);
+        bridge.buffers.insert(5, 0x5000 as *mut hws::hws_buffer);
+        test_state::put_zone(TAG, plane_frame(5, &plane_released), true);
+        bridge.leave_plane(TAG, false);
+        assert!(!test_state::active(TAG), "a texture again");
+        let shown = frames(&looper_rx);
+        assert_eq!(shown.len(), 1, "the frame the plane showed is the zone's texture");
+        assert!(
+            plane_released.lock().unwrap().is_empty(),
+            "the looper gives it back, not the plane"
+        );
+        // The looper gives it back once a newer frame replaces it, and the plane is off.
+        drop(shown);
+        test_state::plane_switched_off(TAG, None);
+        bridge.drain_releases(&release_rx);
+        bridge.drain_deferred();
+        assert_eq!(shim.released(), vec![(0x5000, false)]);
+    }
 
     const NOW: Duration = Duration::ZERO;
     const MS_10: Duration = Duration::from_millis(10);
@@ -841,18 +1076,6 @@ mod tests {
         assert!(!shm_buffer_usable(640, 0, 640 * 4));
         assert!(!shm_buffer_usable(MAX_SHM_SIDE + 1, 1, (MAX_SHM_SIDE + 1) * 4), "too wide");
         assert!(!shm_buffer_usable(1, MAX_SHM_SIDE + 1, 4), "too high");
-    }
-
-    #[test]
-    fn a_late_release_does_not_reach_a_new_buffer_at_the_old_address() {
-        let address = 0x1000 as *mut hws::hws_buffer;
-        let mut buffers = HashMap::new();
-        buffers.insert(1, address);
-        // the client destroys buffer 1, and its next buffer gets the same address
-        buffers.remove(&1);
-        buffers.insert(2, address);
-        assert_eq!(live_buffer(&buffers, 1), None, "the note of the destroyed buffer");
-        assert_eq!(live_buffer(&buffers, 2), Some(address));
     }
 
     #[test]

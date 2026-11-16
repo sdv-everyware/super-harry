@@ -1089,6 +1089,73 @@ impl State {
     }
 }
 
+/// The process-wide state for tests of the bridge, which calls the functions of this module.
+#[cfg(test)]
+pub(crate) mod test_state {
+    use super::*;
+
+    /// Held by every test that uses the process-wide state: tests run in parallel.
+    pub(crate) static LOCK: Mutex<()> = Mutex::new(());
+
+    /// Zone planes switched on, without a display and without zones.
+    pub(crate) fn reset() {
+        *lock() = State { enabled: true, ..State::new() };
+    }
+
+    /// A framebuffer of no device.
+    pub(crate) fn framebuffer() -> Arc<KmsFb> {
+        Arc::new(KmsFb {
+            gbm: None,
+            fb: drm::control::from_u32(1).expect("a handle"),
+            width: 4,
+            height: 4,
+            fourcc: 0x3432_5258,
+        })
+    }
+
+    /// `tag` on its plane, which shows `frame` (`lit`), or which waits for its first frame
+    /// `frame` (not `lit`, as right after `activate`).
+    pub(crate) fn put_zone(tag: &str, frame: PlaneFrame, lit: bool) {
+        let mut state = lock();
+        let mut zone = Zone::new();
+        zone.mode = Mode::Active;
+        let id = drm::control::from_u32(50).expect("a handle");
+        let props = PlaneProps {
+            fb_id: id,
+            crtc_id: id,
+            src_x: id,
+            src_y: id,
+            src_w: id,
+            src_h: id,
+            crtc_x: id,
+            crtc_y: id,
+            crtc_w: id,
+            crtc_h: id,
+            zpos: None,
+        };
+        zone.plane = Some((drm::control::from_u32(60).expect("a handle"), props));
+        zone.lit = lit;
+        if lit {
+            zone.shown = Some(frame);
+        } else {
+            zone.pending = Some(frame);
+        }
+        state.zones.insert(tag.to_string(), zone);
+    }
+
+    /// The zone `tag` is on a plane (Mode::Active).
+    pub(crate) fn active(tag: &str) -> bool {
+        lock().zones.get(tag).is_some_and(|z| z.mode == Mode::Active)
+    }
+
+    /// The commit that switches the plane of `tag` off went through, with `fence`.
+    pub(crate) fn plane_switched_off(tag: &str, fence: Option<OwnedFd>) {
+        let mut state = lock();
+        state.in_commit = vec![(tag.to_string(), Change::Off)];
+        state.committed(fence);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
