@@ -89,6 +89,7 @@ rust_bindgen {
         "--allowlist-type=hws_.*",
         "--allowlist-var=HWS_.*",
     ],
+    host_supported: true,
     vendor_available: true,
     product_available: true,
     apex_available: [

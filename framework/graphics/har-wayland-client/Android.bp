@@ -29,14 +29,32 @@ cc_library_static {
         "-Werror",
         "-fvisibility=hidden",
     ],
-    // whole: a Rust consumer links this archive alone, so it must carry
-    // libwayland and the protocol objects itself.
-    whole_static_libs: [
-        "libhar_zone_client_protocol",
-        "libwayland_client_static",
-        "libwayland_extension_client_protocols",
-    ],
     shared_libs: ["liblog"],
+    // The host build is for tests (har_gl_context_tests). libwayland-client is a shared
+    // library there, and the protocol code is generated here.
+    host_supported: true,
+    target: {
+        android: {
+            // whole: a Rust consumer links this archive alone, so it must carry
+            // libwayland and the protocol objects itself.
+            whole_static_libs: [
+                "libhar_zone_client_protocol",
+                "libwayland_client_static",
+                "libwayland_extension_client_protocols",
+            ],
+        },
+        host: {
+            shared_libs: ["libwayland_client"],
+            generated_sources: [
+                "har_zone_protocol_sources",
+                "wayland_extension_protocol_sources",
+            ],
+            generated_headers: [
+                "har_zone_client_protocol_headers",
+                "wayland_extension_client_protocol_headers",
+            ],
+        },
+    },
     vendor_available: true,
     product_available: true,
     apex_available: [
@@ -57,6 +75,7 @@ rust_bindgen {
         "--allowlist-type=hwc_.*",
         "--allowlist-var=HWC_.*",
     ],
+    host_supported: true,
     vendor_available: true,
     product_available: true,
     apex_available: [
