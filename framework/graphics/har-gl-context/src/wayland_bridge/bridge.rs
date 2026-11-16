@@ -530,10 +530,12 @@ impl Bridge {
             }
             Want::Activate => match self.plane_fb(serial, &info, &tag) {
                 Some(fb) if zone_plane::activate(&tag, &fb) => {
-                    zone_plane::queue(&tag, self.plane_frame(fb, serial, acquire.take()));
                     // The frame is the zone's texture too, until its plane shows it: a frame
-                    // of the same buffer that releases nothing (the plane frame does).
-                    self.send_image_frame(&tag, &info, serial, None, false);
+                    // of the same buffer that releases nothing (the plane frame does), and
+                    // that waits for the client's GPU as the plane does.
+                    let texture_acquire = acquire.as_ref().and_then(|f| f.try_clone().ok());
+                    zone_plane::queue(&tag, self.plane_frame(fb, serial, acquire.take()));
+                    self.send_image_frame(&tag, &info, serial, texture_acquire, false);
                     return;
                 }
                 // No plane takes it (activate marked the zone failed).
@@ -587,13 +589,15 @@ impl Bridge {
     /// the zone's texture (the looper draws it and gives the buffer back when a newer frame
     /// replaces it), then the zone is drawn as a texture (`failed`: for good).
     fn leave_plane(&mut self, tag: &str, failed: bool) {
-        if let Some(frame) = zone_plane::take_shown(tag) {
+        if let Some(mut frame) = zone_plane::take_shown(tag) {
             let serial = frame.serial();
             if let Some(&buffer) = self.buffers.get(&serial) {
                 // SAFETY: `buffer` is live (in `buffers`).
                 let info = unsafe { self.calls.info(buffer) };
+                // A frame the plane did not show yet may not be drawn by its client yet.
+                let acquire = frame.take_acquire();
                 frame.disarm();
-                self.send_image_frame(tag, &info, serial, None, true);
+                self.send_image_frame(tag, &info, serial, acquire, true);
             }
         }
         zone_plane::left(tag, failed);
@@ -1021,6 +1025,29 @@ mod tests {
         drop(on_screen);
         bridge.drain_deferred();
         assert_eq!(shim.released(), vec![(0x4000, true)], "released with the signaled fence");
+    }
+
+    #[test]
+    fn a_zone_that_leaves_before_its_plane_showed_a_frame_keeps_its_first_frame() {
+        let _state = test_state::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        test_state::reset();
+        let shim = FakeShim::default();
+        let (mut bridge, looper_rx, release_rx) = test_bridge(&shim);
+        let plane_released = Arc::new(Mutex::new(Vec::new()));
+        // Activated: the first frame, of buffer 6, waits for the plane and is the texture.
+        buffer(&mut bridge, 6, 0x6000);
+        bridge.buffers.insert(6, 0x6000 as *mut hws::hws_buffer);
+        test_state::put_zone(TAG, plane_frame(6, &plane_released), false);
+        // Its first plane commit fails.
+        bridge.leave_plane(TAG, true);
+        assert!(plane_released.lock().unwrap().is_empty(), "given back while it is the texture");
+        let shown = frames(&looper_rx);
+        assert_eq!(shown.len(), 1, "handed to the looper with its release");
+        bridge.drain_releases(&release_rx);
+        assert!(shim.released().is_empty());
+        drop(shown);
+        bridge.drain_releases(&release_rx);
+        assert_eq!(shim.released(), vec![(0x6000, false)], "given back with the texture");
     }
 
     #[test]

@@ -150,6 +150,11 @@ impl PlaneFrame {
         self.release = None;
     }
 
+    /// The client's acquire fence, for a texture made of the frame.
+    pub(crate) fn take_acquire(&mut self) -> Option<OwnedFd> {
+        self.acquire.take()
+    }
+
     /// The client finished drawing the frame: its acquire fence signaled, or it has none.
     fn ready(&self) -> bool {
         self.acquire.as_ref().is_none_or(|fence| fence_signaled(fence, Duration::ZERO))
@@ -716,9 +721,10 @@ pub(crate) fn show(tag: &str) {
     }
 }
 
-/// First step of taking a zone off its plane: the frame the plane shows, for the looper to
-/// draw as the zone's texture from now on. The plane keeps showing it, and the hole stays,
-/// until `left`.
+/// First step of taking a zone off its plane: the frame for the looper to draw as the zone's
+/// texture from now on. That is the frame the plane shows, which it keeps showing, with the
+/// hole, until `left`; or, before the plane showed any, the zone's first frame for it, which
+/// the looper draws already (sent without a release at activation).
 pub(crate) fn take_shown(tag: &str) -> Option<PlaneFrame> {
     lock().take_shown(tag)
 }
@@ -829,6 +835,11 @@ impl State {
 
     fn take_shown(&mut self, tag: &str) -> Option<PlaneFrame> {
         let zone = self.zones.get_mut(tag)?;
+        if zone.mode == Mode::Active && !zone.lit {
+            // Its buffer is the looper's texture: it goes back to the client with the texture,
+            // not when the dropped frame would give it back now.
+            return zone.pending.take();
+        }
         zone.pending = None;
         let frame = zone.shown.take()?;
         if zone.plane.is_some() {
@@ -1405,6 +1416,22 @@ mod tests {
         assert!(!state.in_scanout(7));
         assert!(released.lock().unwrap().is_empty(), "the looper gives the buffer back");
         assert_eq!(state.want(TAG), Want::Activate, "the plane is free again");
+    }
+
+    #[test]
+    fn a_zone_that_leaves_before_its_plane_showed_a_frame_hands_over_its_first_frame() {
+        let released = Released::default();
+        let mut state = enabled();
+        let mut zone = Zone::new();
+        zone.mode = Mode::Active;
+        zone.plane = Some((handle(50), props()));
+        state.zones.insert(TAG.to_string(), zone);
+        state.queue(TAG, frame(1, None, &released));
+        let first = state.take_shown(TAG).expect("the first frame, the zone's texture");
+        assert_eq!(first.serial(), 1);
+        first.disarm();
+        state.left(TAG, true);
+        assert!(released.lock().unwrap().is_empty(), "the texture's buffer was given back");
     }
 
     #[test]
