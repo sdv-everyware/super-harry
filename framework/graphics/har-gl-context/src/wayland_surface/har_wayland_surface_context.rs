@@ -144,6 +144,16 @@ impl HarWaylandSurfaceContext {
         };
         // An error drops `surface`, and Drop takes down what was set up so far.
         surface.bind_and_allocate(id)?;
+        // The master's touches on the zone come on a thread of the shim and go to the app
+        // through zone_input::subscribe. A master without a wl_seat only means no touch.
+        // SAFETY: `conn` stays connected until Drop, where hwc_disconnect joins the input
+        // thread first. The callback uses nothing of `surface`.
+        let input = unsafe {
+            hwc::hwc_input_start(surface.conn, Some(super::zone_input::on_touch), ptr::null_mut())
+        };
+        if input != 0 {
+            warn!("zone {}: no touch input from the master ({input})", id.tag);
+        }
         // SAFETY: SurfacelessContext::new made the context current on this thread.
         unsafe { surface.bind_frame_fbo() };
         Ok(surface)
