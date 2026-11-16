@@ -644,6 +644,28 @@ impl HarWaylandSurfaceContext {
         true
     }
 
+    /// Makes a buffer the master has released the current one, after the master's release
+    /// fence. False when none is free.
+    ///
+    /// # Safety
+    ///
+    /// The context must be current on the calling thread.
+    unsafe fn take_free_buffer(&mut self) -> bool {
+        let Some(next) = self.next_free_buffer() else {
+            return false;
+        };
+        // SAFETY: The buffer lives as long as `self`; a fence fd it returns is ours.
+        let release = unsafe { hwc::hwc_buffer_take_release_fence(self.buffers[next].wl) };
+        if release >= 0 {
+            // SAFETY: The caller makes the context current; `release` was handed to us.
+            unsafe { self.wait_release_fence(OwnedFd::from_raw_fd(release)) };
+        }
+        self.current = next;
+        // SAFETY: The caller makes the context current.
+        unsafe { self.bind_frame_fbo() };
+        true
+    }
+
     /// A ring buffer the master has released, reading the socket while none is.
     fn next_free_buffer(&self) -> Option<usize> {
         for round in 0..=MASTER_WAIT_ROUNDS {
@@ -711,6 +733,16 @@ unsafe impl GLContext for HarWaylandSurfaceContext {
         if !self.wait_for_frame_done() {
             return false;
         }
+        // The current buffer is still the master's when the last swap found none free: the
+        // frame is not copied into a buffer the master may be showing. Another one, or no
+        // frame this time.
+        // SAFETY: The buffer lives as long as `self`.
+        let busy = unsafe { hwc::hwc_buffer_is_busy(self.buffers[self.current].wl) } != 0;
+        // SAFETY: The caller makes the context current.
+        if busy && !unsafe { self.take_free_buffer() } {
+            warn!("no buffer released by the master, frame {} dropped", self.frames + 1);
+            return false;
+        }
 
         let shm = self.buffers[self.current].gpu.is_none();
         let fence = if shm {
@@ -748,22 +780,15 @@ unsafe impl GLContext for HarWaylandSurfaceContext {
         self.frames += 1;
         self.log_configure_changes();
 
-        let Some(next) = self.next_free_buffer() else {
+        // SAFETY: The caller makes the context current.
+        if !unsafe { self.take_free_buffer() } {
+            // The presented buffer stays current; the next swap looks for a free one first.
             error!(
                 "no buffer released by the master after {} ms",
                 MASTER_WAIT_MS * (MASTER_WAIT_ROUNDS as i32 + 1)
             );
             return false;
-        };
-        // SAFETY: The buffer lives as long as `self`; a fence fd it returns is ours.
-        let release = unsafe { hwc::hwc_buffer_take_release_fence(self.buffers[next].wl) };
-        if release >= 0 {
-            // SAFETY: The caller makes the context current; `release` was handed to us.
-            unsafe { self.wait_release_fence(OwnedFd::from_raw_fd(release)) };
         }
-        self.current = next;
-        // SAFETY: The caller makes the context current.
-        unsafe { self.bind_frame_fbo() };
         true
     }
 
