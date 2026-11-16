@@ -148,6 +148,10 @@ unsafe impl GLContext for HarPbufferSurfaceContext {
             self.display.as_egl_display().as_ptr(),
         ))
     }
+
+    fn size(&self) -> Option<(u32, u32)> {
+        Some((self.width, self.height))
+    }
 }
 
 impl HarGlContext for HarPbufferSurfaceContext {
