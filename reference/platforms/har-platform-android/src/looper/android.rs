@@ -24,6 +24,7 @@ use har_platform_api::error::Error;
 use har_platform_api::graphics::GlContextFactory;
 use har_platform_api::graphics::HarDirectRenderingContextId;
 use har_platform_api::looper::observer::SimpleRenderObserver;
+use har_platform_api::looper::scene_area::{scene_area_for_touch, SceneArea};
 use har_platform_api::looper::ExternalScene;
 use har_platform_api::looper::HarGlDisplay;
 use har_platform_api::looper::{
@@ -95,24 +96,6 @@ struct SceneTouch {
     /// The top left corner of the scene's node on the display when the sequence started: the
     /// renderer gets the points relative to it.
     origin: (f64, f64),
-}
-
-/// Where the last display list of a display draws an external image: the area in which a
-/// touch can start a sequence for its scene.
-struct SceneArea {
-    tag: String,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    /// The image's place in the display list: what comes later is drawn over it.
-    paint_order: usize,
-}
-
-impl SceneArea {
-    fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
-    }
 }
 
 struct DisplayContext {
@@ -768,9 +751,10 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
 impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
     /// Sends `event` to the external scene that owns its sequence, instead of to the app.
     /// A touch that starts on a visible scene's node, and on no interactive node drawn over
-    /// the scene (a button over it keeps its taps, the tile under it does not), starts a
-    /// sequence of the scene; the scene keeps it until it ends, wherever the finger goes.
-    /// Returns whether the event went to a scene.
+    /// the scene (`scene_area_for_touch`), starts a sequence of the scene; the scene keeps it
+    /// until it ends, wherever the finger goes. Returns whether the event went to a scene.
+    /// The scene gets the points relative to its node's layout position, the coordinates the
+    /// hit test uses: a transform drawn on the node is not taken into account.
     fn route_to_scene(&mut self, event: &RawUserInputEvent) -> bool {
         let key = (event.display_id, event.pointer_id.unwrap_or(0));
         let Some(context) = self.display_contexts.get(&event.display_id) else {
@@ -780,22 +764,17 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
         {
             // A start that went to the app ends what an earlier sequence left behind.
             self.scene_touches.remove(&key);
-            let Some(area) =
-                context.scene_areas.iter().find(|a| a.contains(event.x as f32, event.y as f32))
-            else {
+            let nodes_at_point =
+                context.interaction_helper.find_nodes_for_event(event.x as _, event.y as _);
+            let Some(area) = scene_area_for_touch(
+                &context.scene_areas,
+                &context.interactive_paint_order,
+                &nodes_at_point,
+                event.x as f32,
+                event.y as f32,
+            ) else {
                 return false;
             };
-            // An interactive node under the scene (the tile that holds it, a container) would
-            // otherwise take every touch in the scene.
-            let over_scene = context
-                .interaction_helper
-                .find_nodes_for_event(event.x as _, event.y as _)
-                .iter()
-                .filter_map(|node| context.interactive_paint_order.get(node))
-                .any(|&paint_order| paint_order > area.paint_order);
-            if over_scene {
-                return false;
-            }
             let Some(scene) =
                 context.external_scenes.iter().find(|s| s.tag == area.tag && s.scene_visible)
             else {
