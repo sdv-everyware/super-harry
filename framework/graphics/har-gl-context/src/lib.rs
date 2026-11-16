@@ -51,6 +51,10 @@ pub use direct_rendering::drm_card::DrmCard;
 pub use direct_rendering::drm_card::GbmDevice;
 pub use direct_rendering::drm_card::SharedGbmDevice;
 pub use direct_rendering::kms::DisplayInfo;
+pub use direct_rendering::set_scanout_listener;
+pub use direct_rendering::MergedCommit;
+pub use direct_rendering::ScanoutListener;
+pub use direct_rendering::ScanoutPlane;
 
 /// Returns a list of all displays (connectors) and their available information
 /// for the DRM device at the specified path (e.g., "/dev/dri/card0").

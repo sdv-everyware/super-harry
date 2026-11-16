@@ -16,7 +16,12 @@
 
 pub(crate) mod har_direct_rendering_context;
 pub(crate) mod kms;
+pub(crate) mod scanout;
 
 pub mod drm_card;
 
 pub use har_direct_rendering_context::HarDirectRenderingContext;
+pub use scanout::set_scanout_listener;
+pub use scanout::MergedCommit;
+pub use scanout::ScanoutListener;
+pub use scanout::ScanoutPlane;

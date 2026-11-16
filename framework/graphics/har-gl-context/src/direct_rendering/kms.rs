@@ -302,6 +302,10 @@ pub struct PlaneProperties {
 
     /// The raw identifier for the property blob used to set the display mode.
     pub mode_blob: Option<u64>,
+
+    /// The zpos set on the plane: None when no z order was asked for, or when the plane has
+    /// no zpos property.
+    pub zpos: Option<u32>,
 }
 
 /// How often a mode set is tried while the device is busy with another CRTC's flip.
@@ -403,16 +407,18 @@ pub fn atomically_set_mode<D: Device + ControlDevice>(
 
     // Set the plane's Z order, if configured. A plane without zpos keeps the order the driver
     // gives it: no other plane can go under it then, but the display works.
-    match (z_order, plane_props.get("zpos")) {
+    let zpos = match (z_order, plane_props.get("zpos")) {
         (Some(z_order), Some(zpos)) => {
             log::info!("Setting zpos for plane...");
             req.add_property(plane, zpos.handle(), property::Value::UnsignedRange(z_order as u64));
+            Some(z_order)
         }
         (Some(z_order), None) => {
             log::warn!("The plane has no zpos: z_order {} is not applied", z_order);
+            None
         }
-        (None, _) => {}
-    }
+        (None, _) => None,
+    };
 
     // Commit the atomic request with all the properties set above. A display that is added
     // while another one of the card has a flip in flight may find the device busy for a
@@ -454,6 +460,7 @@ pub fn atomically_set_mode<D: Device + ControlDevice>(
         retire_fence_object,
         retire_fence_ptr,
         mode_blob: blob.as_blob(),
+        zpos,
     })
 }
 
