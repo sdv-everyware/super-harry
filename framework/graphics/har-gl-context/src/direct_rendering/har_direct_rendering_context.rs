@@ -19,6 +19,7 @@ use super::kms::get_kernel_mode_setting;
 use super::kms::PlaneProperties;
 
 use crate::direct_rendering::drm_card::GbmDevice;
+use crate::direct_rendering::drm_card::SharedGbmDevice;
 use crate::egl::context::create_surfaceless_context;
 use crate::egl::display::Display;
 use crate::framebuffer::create_offscreen_framebuffer;
@@ -48,7 +49,6 @@ use std::os::fd::FromRawFd;
 use std::os::fd::IntoRawFd;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use har_platform_api::graphics::GLContext;
 use har_platform_api::graphics::GLContextError;
@@ -90,7 +90,7 @@ const EGL_DISPLAY_POLL_INTERVAL_MS: u64 = 50;
 /// from the top level of this crate.
 pub struct HarDirectRenderingContext {
     /// Reference to the GBM device associated with the DRM card.
-    gbm_device_ref: Arc<Mutex<GbmDevice>>,
+    gbm_device_ref: SharedGbmDevice,
     /// Information about the CRTC (CRT Controller) being used.
     pub crtc: crtc::Info,
     /// The DRM display mode (resolution, refresh rate, etc.) for the CRTC.
@@ -150,7 +150,7 @@ impl HarDirectRenderingContext {
     #[allow(deprecated)]
     pub fn init(
         context_id: &HarDirectRenderingContextId,
-        gbm_device_ref: Arc<Mutex<GbmDevice>>,
+        gbm_device_ref: SharedGbmDevice,
     ) -> Result<Self, HarGlError> {
         log::info!("HarDirectRenderingContextId configuration: {:?}", context_id);
 
@@ -326,7 +326,7 @@ impl HarDirectRenderingContext {
     /// Wrapper for init to simplify mocking.
     pub fn init_boxed(
         context_id: &HarDirectRenderingContextId,
-        gbm_device_ref: Arc<Mutex<GbmDevice>>,
+        gbm_device_ref: SharedGbmDevice,
     ) -> Result<Box<dyn GLContext>, HarGlError> {
         Ok(Box::new(Self::init(context_id, gbm_device_ref)?))
     }

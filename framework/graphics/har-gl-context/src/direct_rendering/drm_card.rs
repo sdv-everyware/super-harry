@@ -14,12 +14,20 @@
  * limitations under the License.
  */
 
+use crate::har_gl_error::ErrorKind;
 use crate::har_gl_error::HarGlError;
 use drm::control::Device as ControlDevice;
 use drm::Device as DrmDevice;
 use std::io::Error;
+use std::sync::Arc;
+use std::sync::Mutex;
 
+/// A DRM device node wrapped as a GBM device.
 pub type GbmDevice = gbm::Device<DrmCard>;
+
+/// The one GBM device of a card, shared by everything that uses the card: one DRM file
+/// descriptor per card, behind one lock.
+pub type SharedGbmDevice = Arc<Mutex<GbmDevice>>;
 
 /// A simple wrapper for a DRM Device node.
 pub struct DrmCard {
@@ -63,7 +71,27 @@ impl DrmCard {
 
     /// Opens the FD for a DRM Card wrapped as a GBM Device.
     pub fn open_as_gbm_device(path: &str) -> Result<GbmDevice, HarGlError> {
-        let drm_card = Self::open(path)?;
-        Ok(gbm::Device::new(drm_card)?)
+        let drm_card = Self::open(path).map_err(|e| {
+            HarGlError::new(ErrorKind::Io, format!("Failed to open DRM device {}: {}", path, e))
+        })?;
+        gbm::Device::new(drm_card).map_err(|e| {
+            HarGlError::new(
+                ErrorKind::Gbm,
+                format!("Failed to create a GBM device on {}: {}", path, e),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_that_does_not_open_is_named_in_the_error() {
+        let Err(error) = DrmCard::open_as_gbm_device("/dev/dri/no-such-card") else {
+            panic!("A missing card opened");
+        };
+        assert!(error.message.contains("/dev/dri/no-such-card"), "{}", error);
     }
 }

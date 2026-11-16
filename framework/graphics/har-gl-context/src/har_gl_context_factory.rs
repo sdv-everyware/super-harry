@@ -15,8 +15,9 @@
  */
 
 use crate::direct_rendering::drm_card::DrmCard;
-use crate::direct_rendering::drm_card::GbmDevice;
+use crate::direct_rendering::drm_card::SharedGbmDevice;
 use crate::direct_rendering::HarDirectRenderingContext;
+use crate::har_gl_error::HarGlError;
 use crate::surfaceless_context::HarSurfacelessContext;
 use har_platform_api::graphics::{
     GLContext, GLContextError, GlContextFactory, HarDirectRenderingContextId,
@@ -25,15 +26,17 @@ use har_platform_api::graphics::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::RwLock;
 
 #[cfg(test)]
 use mockall::automock;
 
 /// Manages shared state needed for creating HarGlContexts.
+///
+/// The EGL displays are shared process-wide (`Display`); the factory keeps the devices: one
+/// GBM device per card path, shared by every KMS context on the card.
 pub struct DefaultHarGlContextFactory {
     // Instantiated GBM Devices
-    gbm_devices: RwLock<HashMap<String, Arc<Mutex<GbmDevice>>>>,
+    gbm_devices: Mutex<HashMap<String, SharedGbmDevice>>,
 }
 
 #[cfg_attr(test, automock)]
@@ -49,30 +52,7 @@ impl GlContextFactory for DefaultHarGlContextFactory {
         &self,
         context_id: &HarDirectRenderingContextId,
     ) -> Result<Box<dyn GLContext>, GLContextError> {
-        let drm_path = context_id.path.as_str();
-        if !self
-            .gbm_devices
-            .read()
-            .map_err(|e| GLContextError::Sync(e.to_string()))?
-            .contains_key(drm_path)
-        {
-            self.gbm_devices.write().map_err(|e| GLContextError::Sync(e.to_string()))?.insert(
-                context_id.path.to_string(),
-                Arc::new(Mutex::new(DrmCard::open_as_gbm_device(drm_path)?)),
-            );
-        }
-        let gbm_device = Arc::clone(
-            self.gbm_devices
-                .read()
-                .map_err(|e| GLContextError::Sync(e.to_string()))?
-                .get(drm_path)
-                .ok_or_else(|| {
-                    GLContextError::NotFound(format!(
-                        "Unable to get GBM device for path {}",
-                        drm_path
-                    ))
-                })?,
-        );
+        let gbm_device = self.gbm_device(&context_id.path)?;
 
         // # Safety: The gbm_device provided to init_boxed is valid, otherwise
         // the above call to `DrmCard::open_as_gbm_device` would have failed.
@@ -96,6 +76,41 @@ impl Default for DefaultHarGlContextFactory {
 impl DefaultHarGlContextFactory {
     /// Creates a new `HarGlContextFactoryImpl`.
     pub fn new() -> Self {
-        DefaultHarGlContextFactory { gbm_devices: RwLock::new(HashMap::new()) }
+        DefaultHarGlContextFactory { gbm_devices: Mutex::new(HashMap::new()) }
+    }
+
+    /// The GBM device of the card at `path`, opened the first time it is asked for. Every KMS
+    /// context on the card uses this one device.
+    pub fn gbm_device(&self, path: &str) -> Result<SharedGbmDevice, HarGlError> {
+        let mut gbm_devices = self.gbm_devices.lock()?;
+        if let Some(gbm_device) = gbm_devices.get(path) {
+            return Ok(Arc::clone(gbm_device));
+        }
+        let gbm_device = Arc::new(Mutex::new(DrmCard::open_as_gbm_device(path)?));
+        gbm_devices.insert(path.to_string(), Arc::clone(&gbm_device));
+        Ok(gbm_device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_that_does_not_open_is_an_error_naming_it() {
+        let factory = DefaultHarGlContextFactory::new();
+        let Err(error) = factory.gbm_device("/dev/dri/no-such-card") else {
+            panic!("A missing card opened");
+        };
+        assert!(error.message.contains("/dev/dri/no-such-card"), "{}", error);
+
+        let context_id = HarDirectRenderingContextId {
+            path: "/dev/dri/no-such-card".to_string(),
+            ..Default::default()
+        };
+        let Err(error) = factory.create_direct_rendering_context(&context_id) else {
+            panic!("A context on a missing card");
+        };
+        assert!(error.to_string().contains("/dev/dri/no-such-card"), "{}", error);
     }
 }

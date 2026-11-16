@@ -47,6 +47,9 @@ pub use har_gl_error::*;
 pub use surfaceless_context::*;
 pub use window_surface::*;
 
+pub use direct_rendering::drm_card::DrmCard;
+pub use direct_rendering::drm_card::GbmDevice;
+pub use direct_rendering::drm_card::SharedGbmDevice;
 pub use direct_rendering::kms::DisplayInfo;
 
 /// Returns a list of all displays (connectors) and their available information
