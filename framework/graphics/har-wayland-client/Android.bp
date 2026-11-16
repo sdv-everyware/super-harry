@@ -65,6 +65,31 @@ cc_library_static {
     visibility: ["//packages/services/display_safety:__subpackages__"],
 }
 
+// The client shim against the server shim in one process, on the host.
+cc_test_host {
+    name: "har_wayland_client_tests",
+    srcs: ["tests/har_wayland_client_test.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    static_libs: [
+        "libhar_wayland_client",
+        "libhar_wayland_server",
+    ],
+    shared_libs: [
+        "libwayland_client",
+        "liblog",
+    ],
+    sanitize: {
+        address: true,
+    },
+    test_options: {
+        unit_test: true,
+    },
+}
+
 rust_bindgen {
     name: "libhar_wayland_client_bindgen",
     crate_name: "har_wayland_client_bindgen",
