@@ -41,6 +41,9 @@ pub use har_gl_context_manager::HarGlContextManager;
 pub use har_gl_error::*;
 pub use pbuffer_surface::*;
 
+pub use direct_rendering::drm_card::DrmCard;
+pub use direct_rendering::drm_card::GbmDevice;
+pub use direct_rendering::drm_card::SharedGbmDevice;
 pub use direct_rendering::kms::DisplayInfo;
 
 /// Returns a list of all displays (connectors) and their available information
