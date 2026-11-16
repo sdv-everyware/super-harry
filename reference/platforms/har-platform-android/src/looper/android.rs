@@ -542,12 +542,12 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
         // Default build: this process owns the display and renders straight to KMS.
         #[cfg(not(feature = "client"))]
         let context_id = {
+            // Without a path: the card that drives displays, card0 on most devices.
             let display_path = options
                 .display_params
                 .get("path")
                 .cloned()
-                .unwrap_or("/dev/dri/card0".to_string())
-                .clone();
+                .unwrap_or_else(har_gl_context::default_display_device);
 
             let display_interface_val = options.display_params.get("interface_type");
             let display_interface = if let Some(value) = display_interface_val {
