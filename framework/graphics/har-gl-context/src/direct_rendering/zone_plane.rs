@@ -208,6 +208,8 @@ pub(crate) enum Want {
 pub(crate) struct State {
     owner: Option<Owner>,
     enabled: bool,
+    /// The display's plane has no zpos above 0: no zone can go under it.
+    no_z_order: bool,
     zones: HashMap<String, Zone>,
     /// Out fence of the newest commit, until it signals.
     last_fence: Option<OwnedFd>,
@@ -216,7 +218,14 @@ pub(crate) struct State {
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
-    Mutex::new(State { owner: None, enabled: false, zones: HashMap::new(), last_fence: None, in_commit: Vec::new() })
+    Mutex::new(State {
+        owner: None,
+        enabled: false,
+        no_z_order: false,
+        zones: HashMap::new(),
+        last_fence: None,
+        in_commit: Vec::new(),
+    })
 });
 
 fn lock() -> MutexGuard<'static, State> {
@@ -243,6 +252,13 @@ impl ScanoutListener for ZonePlaneListener {
             out_fence_ptr: plane.out_fence_ptr,
             screen: (u32::from(plane.mode_size.0), u32::from(plane.mode_size.1)),
         });
+        // Zones go under the display's plane, at zpos 0. A plane without zpos (virtio-gpu
+        // has none), or one left at 0, keeps the driver's order, and a zone could cover it.
+        if plane.zpos.is_none_or(|zpos| zpos == 0) {
+            warn!("zone plane: the display's plane has no zpos above 0; zones stay textures");
+            state.no_z_order = true;
+            state.enabled = false;
+        }
     }
 
     fn begin_commit(&self) -> Box<dyn MergedCommit + '_> {
@@ -284,9 +300,14 @@ impl MergedCommit for DashboardFlip {
     }
 }
 
-/// Lets zones go on planes (`BridgeConfig::zone_plane`).
+/// Lets zones go on planes (`BridgeConfig::zone_plane`), unless the display's plane cannot be
+/// above them.
 pub(crate) fn enable() {
     let mut state = lock();
+    if state.no_z_order {
+        warn!("zone plane: off, the display's plane has no zpos above 0; zones are drawn as textures");
+        return;
+    }
     if state.owner.is_none() {
         warn!(
             "zone plane: off, no display plane is known (wayland_bridge::listen_for_zone_planes \
