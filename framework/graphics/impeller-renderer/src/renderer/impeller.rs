@@ -94,6 +94,8 @@ pub struct ImpellerRenderer {
     dpi: f32,
     display_rotation: DisplayRotation,
     screenshot: Option<Vec<u8>>,
+    /// The framebuffer object that the surface wraps (`set_size`).
+    framebuffer: gl::types::GLuint,
     /// The GL context. Boxed: Impeller holds a pointer to it (`get_gl_proc_address`), which
     /// must stay valid wherever the renderer moves.
     context: Box<RendererGLContext>,
@@ -211,6 +213,7 @@ impl Default for ImpellerRenderer {
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::default(),
             screenshot: None,
+            framebuffer: 0,
             context: Box::default(),
         }
     }
@@ -259,6 +262,7 @@ impl ImpellerRenderer {
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::CW0,
             screenshot: None,
+            framebuffer: 0,
             context: renderer_context,
         };
         Ok(impeller)
@@ -901,8 +905,10 @@ impl Renderer for ImpellerRenderer {
                     0,
                 );
 
-                // Blit from default framebuffer (0) to our new FBO to resolve MSAA if necessary
-                gl::BindFramebuffer(gl::READ_FRAMEBUFFER, 0);
+                // Blit from the framebuffer that was drawn into to our new FBO, to resolve MSAA
+                // if necessary. That is not framebuffer 0 when the context draws into a
+                // framebuffer object of its own.
+                gl::BindFramebuffer(gl::READ_FRAMEBUFFER, self.framebuffer);
                 gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo);
                 gl::BlitFramebuffer(
                     0,
@@ -929,8 +935,8 @@ impl Renderer for ImpellerRenderer {
                     buffer,
                 );
 
-                // Restore default framebuffer and cleanup
-                gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+                // Restore the framebuffer that is drawn into, and clean up.
+                gl::BindFramebuffer(gl::FRAMEBUFFER, self.framebuffer);
                 gl::DeleteTextures(1, &texture);
                 gl::DeleteFramebuffers(1, &fbo);
             }
@@ -989,6 +995,7 @@ impl Renderer for ImpellerRenderer {
 
         // Wrap a new Impeller surface around the current FBO.
         log::info!("Creating Impeller surface for FBO {} ({}x{})", fbo, self.width, self.height);
+        self.framebuffer = fbo as gl::types::GLuint;
 
         // # Safety:
         // The FBO handle is obtained from the current OpenGL context, and
