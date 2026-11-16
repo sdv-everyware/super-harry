@@ -18,6 +18,7 @@
 
 mod direct_rendering;
 mod egl;
+mod gl_loader;
 
 /// Provides OpenGL ES contexts intended for use by an external rendering
 /// engine.
@@ -30,6 +31,8 @@ mod har_gl_metrics;
 mod pbuffer_surface;
 mod to_gbm_format;
 
+pub use gl_loader::gl_entry_point_loads;
+pub use gl_loader::load_gl_entry_points;
 pub use har_gl_context::HarGlContext;
 pub use har_gl_context::HarGlContextId;
 pub use har_gl_context_factory::DefaultHarGlContextFactory;

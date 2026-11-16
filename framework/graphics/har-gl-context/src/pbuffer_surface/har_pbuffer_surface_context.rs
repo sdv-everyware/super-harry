@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use crate::egl::context::create_pbuffer_context;
 use crate::egl::display::Display;
-use crate::get_gl_proc_address;
 use crate::har_gl_error::HarGlError;
 
 use crate::HarGlContext;
@@ -84,7 +83,7 @@ impl HarPbufferSurfaceContext {
         EGL.make_current(display.as_egl_display(), Some(surface), Some(surface), Some(context))
             .map_err(HarGlError::prefixed_with("Failed to make context current"))?;
 
-        load_gl_fns();
+        crate::load_gl_entry_points()?;
 
         Ok(HarPbufferSurfaceContext {
             width: context_id.width as GLuint,
@@ -161,21 +160,6 @@ impl HarGlContext for HarPbufferSurfaceContext {
     fn height(&self) -> u32 {
         self.height
     }
-}
-
-fn load_gl_fns() {
-    gl::BindFramebuffer::load_with(get_gl_proc_address);
-    gl::BindTexture::load_with(get_gl_proc_address);
-    gl::CheckFramebufferStatus::load_with(get_gl_proc_address);
-    gl::Finish::load_with(get_gl_proc_address);
-    gl::FramebufferTexture2D::load_with(get_gl_proc_address);
-    gl::GenFramebuffers::load_with(get_gl_proc_address);
-    gl::GenTextures::load_with(get_gl_proc_address);
-    gl::Viewport::load_with(get_gl_proc_address);
-    gl::GenRenderbuffers::load_with(get_gl_proc_address);
-    gl::BindRenderbuffer::load_with(get_gl_proc_address);
-    gl::RenderbufferStorage::load_with(get_gl_proc_address);
-    gl::FramebufferRenderbuffer::load_with(get_gl_proc_address);
 }
 
 #[cfg(test)]

@@ -20,7 +20,6 @@ use crate::egl::error::gl_check_error;
 use crate::external_render_context::surface_pool::LocalSurface;
 use crate::external_render_context::surface_pool::SharedSurface;
 use crate::external_render_context::surface_pool::SurfacePool;
-use crate::get_gl_proc_address;
 use crate::ErrorKind;
 use crate::HarGlError;
 use crate::EGL;
@@ -200,7 +199,7 @@ impl HarExternalRenderContext {
         EGL.make_current(display.as_egl_display(), None, None, Some(context))
             .map_err(HarGlError::prefixed_with("Failed to make context current"))?;
 
-        load_gl_fns();
+        crate::load_gl_entry_points()?;
 
         Ok(HarExternalRenderContext { context_id, display, context, scenes: HashMap::new() })
     }
@@ -596,10 +595,6 @@ impl HarExternalRenderContext {
 
         Ok(fbo)
     }
-}
-
-fn load_gl_fns() {
-    gl::load_with(get_gl_proc_address);
 }
 
 #[cfg(test)]

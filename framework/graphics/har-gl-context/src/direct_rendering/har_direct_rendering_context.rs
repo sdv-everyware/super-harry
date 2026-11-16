@@ -21,7 +21,6 @@ use super::kms::PlaneProperties;
 use crate::direct_rendering::drm_card::GbmDevice;
 use crate::egl::context::create_surfaceless_context;
 use crate::egl::display::Display;
-use crate::get_gl_proc_address;
 use crate::har_gl_error::ErrorKind;
 use crate::har_gl_error::HarGlError;
 use crate::har_gl_metrics::{HarGlMetrics, HarGlStats};
@@ -190,7 +189,7 @@ impl HarDirectRenderingContext {
         let egl_context = create_surfaceless_context(&display)?;
         EGL.make_current(display.as_egl_display(), None, None, Some(egl_context))
             .map_err(HarGlError::prefixed_with("Failed to make OpenGL ES context current"))?;
-        load_gl_fns();
+        crate::load_gl_entry_points()?;
 
         let color_format = context_id.color_format.unwrap_or_default().to_gbm_format();
 
@@ -1039,27 +1038,6 @@ unsafe fn verify_framebuffer_complete() -> Result<(), HarGlError> {
         ));
     }
     Ok(())
-}
-
-// Loads and binds the OpenGL function pointers required by this context.
-fn load_gl_fns() {
-    gl::BindFramebuffer::load_with(get_gl_proc_address);
-    gl::BindRenderbuffer::load_with(get_gl_proc_address);
-    gl::BindTexture::load_with(get_gl_proc_address);
-    gl::BlitFramebuffer::load_with(get_gl_proc_address);
-    gl::CheckFramebufferStatus::load_with(get_gl_proc_address);
-    gl::Flush::load_with(get_gl_proc_address);
-    gl::Finish::load_with(get_gl_proc_address);
-    gl::FramebufferTexture2D::load_with(get_gl_proc_address);
-    gl::FramebufferRenderbuffer::load_with(get_gl_proc_address);
-    gl::GenFramebuffers::load_with(get_gl_proc_address);
-    gl::GenTextures::load_with(get_gl_proc_address);
-    gl::GetError::load_with(get_gl_proc_address);
-    gl::GetString::load_with(get_gl_proc_address);
-    gl::GenRenderbuffers::load_with(get_gl_proc_address);
-    gl::RenderbufferStorage::load_with(get_gl_proc_address);
-    gl::RenderbufferStorageMultisample::load_with(get_gl_proc_address);
-    gl::Viewport::load_with(get_gl_proc_address);
 }
 
 // GL_BGRA8_EXT is the sized internal format from GL_EXT_texture_format_BGRA8888.

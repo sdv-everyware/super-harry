@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::egl::context::create_surfaceless_context;
 use crate::egl::display::Display;
-use crate::get_gl_proc_address;
 use crate::EGL;
 
 pub struct TestEglGlobal {
@@ -68,7 +67,7 @@ pub fn setup<'a>() -> TestGlContext<'a> {
         let display = Display::create_surfaceless().expect("Failed to open Display");
         let context =
             create_surfaceless_context(&display).expect("Failed to create OpenGL ES context");
-        gl::load_with(get_gl_proc_address);
+        crate::load_gl_entry_points().expect("Failed to load the GL entry points");
         *guard = Some(TestEglGlobal { display, context });
     }
 
