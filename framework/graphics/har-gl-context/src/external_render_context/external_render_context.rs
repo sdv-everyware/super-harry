@@ -188,6 +188,7 @@ impl HarExternalRenderContext {
     ) -> Result<Self, HarGlError> {
         let context_id = HarExternalRenderContextId(context_id);
         let display = match display {
+            // Borrowed from the renderer: dropping this context never terminates it.
             Some(display) => Display::from_egl_display(display),
             None => Display::create_surfaceless()
                 .map_err(HarGlError::prefixed_with("Failed to open EGL display"))?,
