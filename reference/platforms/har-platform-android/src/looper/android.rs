@@ -395,7 +395,10 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
         for looper_messages in IterAvailable::from(looper_rx) {
             let size = looper_messages.len();
             let filtered_messages = filter_messages(looper_messages);
-            let reduced = size - filtered_messages.len();
+            // Filtering can also add a message: a Render that forces a redraw comes out with a
+            // RequestRedraw. A plain difference overflowed on a zone client's first frame and
+            // took the looper down.
+            let reduced = size.saturating_sub(filtered_messages.len());
             if reduced > 0 {
                 log::trace!(
                     "Reduced message count by {} messages. New size {}",
