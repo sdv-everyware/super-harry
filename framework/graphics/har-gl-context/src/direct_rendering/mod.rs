@@ -17,6 +17,8 @@
 pub(crate) mod har_direct_rendering_context;
 pub(crate) mod kms;
 pub(crate) mod scanout;
+#[cfg(feature = "wayland")]
+pub(crate) mod zone_plane;
 
 pub mod drm_card;
 

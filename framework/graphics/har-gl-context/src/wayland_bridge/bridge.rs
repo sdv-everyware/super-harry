@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -27,6 +27,7 @@ use har_wayland_server_bindgen as hws;
 use log::{debug, error, info, warn};
 
 use super::zone_image::{Backing, ImportedImage, ReleaseNote, ZoneImage};
+use crate::direct_rendering::zone_plane::{self, ClientBuffer, KmsFb, PlaneFrame, Want};
 use crate::egl::display::Display;
 
 /// Where the server listens.
@@ -63,6 +64,12 @@ pub struct BridgeConfig {
     /// Most frame callbacks a second a zone's client gets (the client renders at that rate,
     /// and the master redraws once per client frame). None: a callback after every redraw.
     pub zone_max_fps: Option<u32>,
+    /// Show zones with dmabuf clients on display planes of their own, under the dashboard
+    /// (the renderer draws a transparent hole there), when the display has a free plane that
+    /// takes the buffer: a client frame then costs one plane commit instead of a redraw of
+    /// the dashboard. The dashboard's plane must be above (display param `z_order` 1), and
+    /// `listen_for_zone_planes` must have come before the looper was created.
+    pub zone_plane: bool,
 }
 
 /// How long one server poll may block. Bounds the latency of looper and release messages,
@@ -107,6 +114,10 @@ struct Bridge {
     /// Tags already registered with the looper (a tag registers once per process).
     registered: HashSet<String>,
     release_tx: Sender<ReleaseNote>,
+    /// Shim buffer address -> the buffer as a KMS framebuffer (zones on planes).
+    fbs: HashMap<usize, Arc<KmsFb>>,
+    /// Releases held until their fence signals (ReleaseNote::defer).
+    deferred: Vec<(usize, OwnedFd)>,
 }
 
 /// Starts the bridge thread. `display` must be the looper's EGL display
@@ -210,6 +221,10 @@ fn run(
         }
     }
 
+    if config.zone_plane {
+        zone_plane::enable();
+    }
+
     let (sync_tx, sync_rx) = channel::<ExternalRendererMessage>();
     looper_tx
         .send(LooperMessage::RegisterExternalRenderer(
@@ -235,6 +250,8 @@ fn run(
         scenes: HashMap::new(),
         registered: HashSet::new(),
         release_tx,
+        fbs: HashMap::new(),
+        deferred: Vec::new(),
     };
     info!("wayland bridge: registered as '{}', serving clients", bridge.context_id);
 
@@ -265,6 +282,13 @@ impl Bridge {
                 return Ok(());
             }
             self.drain_releases(release_rx);
+            self.drain_deferred();
+            // Zones on planes: commit their new frames; a frame on screen counts as shown.
+            for tag in zone_plane::pump() {
+                for z in self.zones.values_mut().filter(|z| z.tag == tag && z.frame_pending.is_some()) {
+                    z.shown = true;
+                }
+            }
             self.answer_stale_frames();
             // SAFETY: `self.server` is live.
             unsafe { hws::hws_flush(self.server) };
@@ -289,6 +313,7 @@ impl Bridge {
                     self.on_zone_commit(ev.zone, ev.buffer, acquire, ev.frame_requested != 0);
                 }
                 hws::HWS_EVENT_BUFFER_DESTROYED => {
+                    self.fbs.remove(&(ev.buffer as usize));
                     if self.images.remove(&(ev.buffer as usize)).is_some() {
                         debug!("client buffer {:#x} destroyed", ev.buffer as usize);
                     }
@@ -319,8 +344,9 @@ impl Bridge {
     fn on_zone_unbound(&mut self, zone: *mut hws::hws_zone) {
         if let Some(z) = self.zones.remove(&(zone as usize)) {
             // The looper keeps showing the last frame of the tag until a new client binds;
-            // there is no message to unload an external image.
+            // there is no message to unload an external image. (On a plane: a hole.)
             info!("zone unbound: {}", z.tag);
+            zone_plane::hide(&z.tag);
         }
     }
 
@@ -387,9 +413,91 @@ impl Bridge {
             return;
         }
 
+        // A zone on its own display plane: the frame goes there, not to the looper.
+        let mut acquire = acquire;
+        match zone_plane::want(&tag) {
+            Want::Texture => {}
+            Want::Plane => {
+                if let Some(fb) = self.plane_fb(bkey, &info, &tag) {
+                    zone_plane::queue(&tag, self.plane_frame(fb, bkey, acquire.take()));
+                    return;
+                }
+            }
+            Want::Activate => {
+                if let Some(fb) = self.plane_fb(bkey, &info, &tag) {
+                    if zone_plane::activate(&tag, &fb) {
+                        zone_plane::queue(&tag, self.plane_frame(fb, bkey, acquire.take()));
+                        // One more redraw, which draws the hole: a frame of the same buffer
+                        // that releases nothing (the plane frame does).
+                        self.send_image_frame(&tag, &info, bkey, None, false);
+                        return;
+                    }
+                }
+            }
+        }
+
+        self.send_image_frame(&tag, &info, bkey, acquire, true);
+    }
+
+    /// The buffer `bkey` as a KMS framebuffer, imported once.
+    fn plane_fb(&mut self, bkey: usize, info: &hws::hws_buffer_info, tag: &str) -> Option<Arc<KmsFb>> {
+        if let Some(fb) = self.fbs.get(&bkey) {
+            return Some(fb.clone());
+        }
+        if info.num_planes != 1 {
+            return None;
+        }
+        let plane = &info.planes[0];
+        let buffer = ClientBuffer {
+            width: info.width,
+            height: info.height,
+            fourcc: info.fourcc,
+            modifier: (info.modifier != hws::HWS_MODIFIER_INVALID).then_some(info.modifier),
+            // SAFETY: the shim owns this fd and keeps it open until the buffer's
+            // HWS_EVENT_BUFFER_DESTROYED is drained; the import only reads it.
+            fd: unsafe { BorrowedFd::borrow_raw(plane.fd) },
+            offset: plane.offset,
+            stride: plane.stride,
+        };
+        match zone_plane::import(&buffer) {
+            Ok(fb) => {
+                self.fbs.insert(bkey, fb.clone());
+                Some(fb)
+            }
+            Err(e) => {
+                warn!("zone {tag}: client buffer not usable on a plane ({e}); drawn as a texture");
+                None
+            }
+        }
+    }
+
+    /// A plane frame of `bkey`: once replaced on screen, the buffer goes back to the client
+    /// when the replacing commit is on screen.
+    fn plane_frame(&self, fb: Arc<KmsFb>, bkey: usize, acquire: Option<OwnedFd>) -> PlaneFrame {
+        let release_tx = self.release_tx.clone();
+        PlaneFrame::new(
+            fb,
+            acquire,
+            Box::new(move |fence| {
+                let _ = release_tx.send(ReleaseNote { buffer: bkey, fence, defer: true });
+            }),
+        )
+    }
+
+    /// Sends the buffer `bkey` to the looper as the zone's texture. `release`: the looper
+    /// gives the buffer back when a newer frame replaces it (false: someone else does).
+    fn send_image_frame(
+        &mut self,
+        tag: &str,
+        info: &hws::hws_buffer_info,
+        bkey: usize,
+        acquire: Option<OwnedFd>,
+        release: bool,
+    ) {
+        let buffer = bkey as *mut hws::hws_buffer;
         let image = match self.images.get(&bkey) {
             Some(image) => image.clone(),
-            None => match ImportedImage::import(self.display.clone(), &info) {
+            None => match ImportedImage::import(self.display.clone(), info) {
                 Ok(image) => {
                     let image = Arc::new(image);
                     self.images.insert(bkey, image.clone());
@@ -398,20 +506,22 @@ impl Bridge {
                 Err(e) => {
                     error!("zone {tag}: cannot import client buffer: {e}");
                     drop(acquire);
-                    // SAFETY: `buffer` is live (see above); -1 means no release fence.
-                    unsafe { hws::hws_buffer_release(buffer, -1) };
+                    if release {
+                        // SAFETY: `buffer` is live (the caller's event); -1: no release fence.
+                        unsafe { hws::hws_buffer_release(buffer, -1) };
+                    }
                     return;
                 }
             },
         };
 
         let frame = ZoneImage::new(
-            tag.clone(),
+            tag.to_string(),
             info.width,
             info.height,
             Backing::Image(image),
             acquire,
-            bkey,
+            if release { bkey } else { 0 },
             self.release_tx.clone(),
         );
         // force_redraw: the node's texture object does not change, only its backing, so the
@@ -431,6 +541,11 @@ impl Bridge {
                     debug!("scene {tag}: visible={visible} {w}x{h}");
                     let state = SceneState { visible, width: w, height: h };
                     self.scenes.insert(tag.clone(), state);
+                    if visible {
+                        zone_plane::show(&tag);
+                    } else {
+                        zone_plane::hide(&tag);
+                    }
                     for z in self.zones.values().filter(|z| z.tag == tag) {
                         apply_scene_state(z.ptr, state);
                     }
@@ -465,14 +580,38 @@ impl Bridge {
 
     fn drain_releases(&mut self, release_rx: &Receiver<ReleaseNote>) {
         while let Ok(note) = release_rx.try_recv() {
-            if !self.images.contains_key(&note.buffer) {
+            if !self.images.contains_key(&note.buffer) && !self.fbs.contains_key(&note.buffer) {
                 // The client destroyed the buffer already; nothing to release.
                 continue;
+            }
+            if note.defer {
+                if let Some(fence) = note.fence {
+                    self.deferred.push((note.buffer, fence));
+                    continue;
+                }
             }
             let fd = note.fence.map_or(-1, |f| f.into_raw_fd()); // ownership to the shim
             // SAFETY: the buffer is live: its destroy event has not been drained (it is still
             // in `self.images`). The shim owns `fd` from here on.
             unsafe { hws::hws_buffer_release(note.buffer as *mut hws::hws_buffer, fd) };
+        }
+    }
+
+    /// Releases whose fence signaled (buffers that were on a plane, see ReleaseNote::defer).
+    fn drain_deferred(&mut self) {
+        let mut i = 0;
+        while i < self.deferred.len() {
+            if !zone_plane::fence_signaled(&self.deferred[i].1, Duration::ZERO) {
+                i += 1;
+                continue;
+            }
+            let (buffer, fence) = self.deferred.swap_remove(i);
+            if !self.images.contains_key(&buffer) && !self.fbs.contains_key(&buffer) {
+                continue; // destroyed meanwhile
+            }
+            // SAFETY: the buffer is live: its destroy event has not been drained (it is still
+            // in a map). The shim owns the (signaled) fence fd from here on.
+            unsafe { hws::hws_buffer_release(buffer as *mut hws::hws_buffer, fence.into_raw_fd()) };
         }
     }
 
