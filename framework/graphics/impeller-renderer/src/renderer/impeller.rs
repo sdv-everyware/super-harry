@@ -54,6 +54,8 @@ use impeller::ImpellerRect;
 use impeller::ImpellerTextureDescriptor;
 use impeller::ImpellerTextureSampling;
 use ktx_utils::is_ktx2;
+use squoosh::drawable::bounds::Rect;
+use squoosh::drawable::transform::Transform;
 use std::ffi::CStr;
 use std::sync::Arc;
 
@@ -545,20 +547,31 @@ impl Renderer for ImpellerRenderer {
             return;
         };
 
-        // External images that a display plane can show learn where they are drawn. The ones
-        // on a plane are drawn as holes.
+        // External images that a display plane can show learn where they are drawn on the
+        // screen: their rect under the transforms this frame applies to it (the nodes' own,
+        // the dpi scale). The ones on a plane are drawn as holes.
         let mut holes = HashSet::new();
+        let mut transforms = vec![screen_transform(self.dpi, self.display_rotation)];
         for entry in display_list {
-            let DisplayListAppearance::ExternalImage { tag, rect, .. } = &entry.appearance else {
-                continue;
-            };
-            let Some(backing) = self.resources.external_image_backing(tag.as_ref()) else {
-                continue;
-            };
-            let at = &entry.absolute_bounds;
-            backing.place(at.x, at.y, rect.width, rect.height);
-            if backing.on_plane() {
-                holes.insert(tag.to_string());
+            match &entry.appearance {
+                DisplayListAppearance::PushTransform3D { transform, .. } => {
+                    let outer = transforms.last().cloned().flatten();
+                    transforms.push(outer.map(|outer| transform.clone() * outer));
+                }
+                DisplayListAppearance::PopTransform3D { .. } if transforms.len() > 1 => {
+                    transforms.pop();
+                }
+                DisplayListAppearance::ExternalImage { tag, rect, .. } => {
+                    let Some(backing) = self.resources.external_image_backing(tag.as_ref()) else {
+                        continue;
+                    };
+                    let on_screen = transforms.last().cloned().flatten();
+                    backing.place(on_screen.and_then(|m| screen_rect(&m, rect)));
+                    if backing.on_plane() {
+                        holes.insert(tag.to_string());
+                    }
+                }
+                _ => {}
             }
         }
         if holes != self.holes {
@@ -1329,6 +1342,41 @@ impl Renderer for ImpellerRenderer {
     }
 }
 
+/// The transform from the display list's coordinates to screen pixels that a display plane can
+/// follow: the dpi scale. None for a rotated display: a plane does not turn its buffer. The
+/// canvas flip of GL targets (`flip_canvas`) is left out: it only turns the frame for GL's row
+/// order, and the screen shows the frame upright.
+fn screen_transform(dpi: f32, rotation: DisplayRotation) -> Option<Transform> {
+    match rotation {
+        DisplayRotation::CW0 => {
+            let scale = dpi / DEFAULT_DPI;
+            Some(Transform::make_scale(scale, scale, 1.0))
+        }
+        _ => None,
+    }
+}
+
+/// Where `rect`, in the coordinates of its node, is on the screen under `m` (the node's
+/// transforms and `screen_transform`): x, y, width and height in pixels. Transforms take row
+/// vectors: a point goes to `p * m`. None when `m` is more than a move and a positive scale
+/// (a rotation, a skew, a flip, a perspective), which a display plane cannot show.
+fn screen_rect(m: &Transform, rect: &Rect) -> Option<(f32, f32, f32, f32)> {
+    const EPSILON: f32 = 1e-4;
+    let plain = m.m12.abs() < EPSILON
+        && m.m21.abs() < EPSILON
+        && m.m14.abs() < EPSILON
+        && m.m24.abs() < EPSILON
+        && (m.m44 - 1.0).abs() < EPSILON
+        && m.m11 > EPSILON
+        && m.m22 > EPSILON;
+    plain.then_some((
+        rect.x * m.m11 + m.m41,
+        rect.y * m.m22 + m.m42,
+        rect.width * m.m11,
+        rect.height * m.m22,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1525,5 +1573,56 @@ mod tests {
             &vector_image,
             1.0,
         );
+    }
+}
+
+#[cfg(test)]
+mod screen_rect_tests {
+    use super::*;
+
+    /// The rect under `transforms`, the outermost first, on a screen of `dpi`.
+    fn placed(dpi: f32, transforms: &[Transform], rect: Rect) -> Option<(f32, f32, f32, f32)> {
+        let mut m = screen_transform(dpi, DisplayRotation::CW0)?;
+        for t in transforms {
+            m = t.clone() * m;
+        }
+        screen_rect(&m, &rect)
+    }
+
+    fn translate(x: f32, y: f32) -> Transform {
+        Transform::make_translate(x, y, 0.0)
+    }
+
+    #[test]
+    fn nested_nodes_add_up_their_positions() {
+        let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let at = placed(DEFAULT_DPI, &[translate(100.0, 50.0), translate(20.0, 10.0)], rect);
+        assert_eq!(at, Some((120.0, 60.0, 300.0, 200.0)));
+    }
+
+    #[test]
+    fn the_dpi_scale_is_in_screen_pixels() {
+        let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let at = placed(2.0 * DEFAULT_DPI, &[translate(100.0, 50.0)], rect);
+        assert_eq!(at, Some((200.0, 100.0, 600.0, 400.0)));
+    }
+
+    #[test]
+    fn a_scaled_node_is_placed_where_it_is_drawn() {
+        // A press scale of a tile: half size around its top left corner, then moved.
+        let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let pressed = Transform::make_scale(0.5, 0.5, 1.0) * translate(100.0, 50.0);
+        let at = placed(DEFAULT_DPI, &[pressed], rect);
+        assert_eq!(at, Some((100.0, 50.0, 150.0, 100.0)));
+    }
+
+    #[test]
+    fn what_a_plane_cannot_show_is_not_placed() {
+        let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let rotated = Transform::make_rotate_z(0.1) * translate(100.0, 50.0);
+        assert_eq!(placed(DEFAULT_DPI, &[rotated], rect), None);
+        let flipped = Transform::make_scale(1.0, -1.0, 1.0);
+        assert_eq!(placed(DEFAULT_DPI, &[flipped], rect), None);
+        assert!(screen_transform(DEFAULT_DPI, DisplayRotation::CW90).is_none());
     }
 }

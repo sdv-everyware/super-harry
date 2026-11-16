@@ -301,15 +301,15 @@ impl ExternalImage for ZoneImage {
         true
     }
 
-    fn place(&self, x: f32, y: f32, width: f32, height: f32) {
+    fn place(&self, at: Option<(f32, f32, f32, f32)>) {
         zone_plane::place(
             &self.tag,
-            ScreenRect {
+            at.map(|(x, y, width, height)| ScreenRect {
                 x: x.round() as i32,
                 y: y.round() as i32,
                 width: width.round().max(0.0) as u32,
                 height: height.round().max(0.0) as u32,
-            },
+            }),
         );
     }
 
