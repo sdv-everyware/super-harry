@@ -41,6 +41,8 @@ cc_library_static {
         "libffi",
     ],
     shared_libs: ["liblog"],
+    // The host build is for the tests below.
+    host_supported: true,
     vendor_available: true,
     product_available: true,
     apex_available: [
@@ -49,6 +51,32 @@ cc_library_static {
     ],
     min_sdk_version: "29",
     visibility: ["//packages/services/display_safety:__subpackages__"],
+}
+
+// The shim with real libwayland clients in the test's process, on the host.
+cc_test_host {
+    name: "har_wayland_server_tests",
+    srcs: ["tests/har_wayland_server_test.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    static_libs: ["libhar_wayland_server"],
+    shared_libs: [
+        "libwayland_client",
+        "liblog",
+    ],
+    generated_headers: [
+        "har_zone_client_protocol_headers",
+        "wayland_extension_client_protocol_headers",
+    ],
+    sanitize: {
+        address: true,
+    },
+    test_options: {
+        unit_test: true,
+    },
 }
 
 rust_bindgen {

@@ -28,6 +28,7 @@ genrule {
 
 cc_library_static {
     name: "libwl_drm_server_protocol",
+    host_supported: true,
     vendor_available: true,
     product_available: true,
     cflags: [
