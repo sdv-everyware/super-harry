@@ -850,8 +850,9 @@ fn test_a_spent_layout_is_computed_anew() {
     assert_eq!(in_place, again.frame(&forced, 16).0, "drawn as a tree built again");
 }
 
-/// Panel2 hidden, then shown with another variant and a transition, the way the review found
-/// the kept tree drawing what a tree built again does not.
+/// Panel2 hidden, then shown with another variant and a transition. A kept tree that started
+/// the transition from the view's last drawn state or place drew what a tree built again does
+/// not.
 fn hidden_panel2(
     step: &str,
     rows: &[(&str, &str, &str)],
@@ -871,7 +872,7 @@ fn hidden_panel2(
 fn test_a_hidden_view_moved_by_an_update_starts_its_transition_where_it_was_laid_out() {
     // Panel grows while Panel2 is hidden: the layout moves Panel2 down; shown again, Panel2's
     // transition starts at its new place, as on a tree built again.
-    assert_draws_as_a_tree_built_again(&[
+    let run = assert_draws_as_a_tree_built_again(&[
         (hidden_panel2("a", &TWO_ROWS, None, true), 0),
         (hidden_panel2("a", &TWO_ROWS, None, false), 16),
         (hidden_panel2("b", &TWO_ROWS, None, false), 32),
@@ -879,6 +880,7 @@ fn test_a_hidden_view_moved_by_an_update_starts_its_transition_where_it_was_laid
         (hidden_panel2("a", &TWO_ROWS, Some("b"), true), 98),
         (hidden_panel2("a", &TWO_ROWS, Some("b"), true), 200),
     ]);
+    assert_eq!(run.cache.trees_built, 1);
 }
 
 #[test]
@@ -886,7 +888,7 @@ fn test_a_view_hidden_during_an_unrelated_update_fades_in_as_a_new_view() {
     // The rows change while Panel2 is hidden; shown with another variant, it fades in from the
     // opacity of a new view, not from the opacity it was last drawn with.
     let three = [TWO_ROWS[0], TWO_ROWS[1], ("3", "default", "three")];
-    assert_draws_as_a_tree_built_again(&[
+    let run = assert_draws_as_a_tree_built_again(&[
         (hidden_panel2("a", &TWO_ROWS, None, true), 0),
         (hidden_panel2("a", &TWO_ROWS, None, false), 16),
         (hidden_panel2("a", &three, None, false), 32),
@@ -894,6 +896,7 @@ fn test_a_view_hidden_during_an_unrelated_update_fades_in_as_a_new_view() {
         (hidden_panel2("a", &three, Some("b"), true), 98),
         (hidden_panel2("a", &three, Some("b"), true), 200),
     ]);
+    assert_eq!(run.cache.trees_built, 1);
 }
 
 #[test]
@@ -905,7 +908,7 @@ fn test_a_change_that_finds_no_view_still_gives_hidden_views_a_new_view_s_state(
         customizations.set_override("Mark", format!("on={on}"));
         customizations
     };
-    assert_draws_as_a_tree_built_again(&[
+    let run = assert_draws_as_a_tree_built_again(&[
         (frame(false, None, true), 0),
         (frame(false, None, false), 16),
         (frame(true, None, false), 32),
@@ -913,4 +916,40 @@ fn test_a_change_that_finds_no_view_still_gives_hidden_views_a_new_view_s_state(
         (frame(true, Some("b"), true), 98),
         (frame(true, Some("b"), true), 200),
     ]);
+    assert_eq!(run.cache.trees_built, 1);
+}
+
+#[test]
+fn test_a_view_hidden_while_it_animates_shows_what_changed_meanwhile() {
+    // A's transition runs when Panel is hidden, A's opacity changes while Panel is hidden, and
+    // Panel is shown again after the transition's duration in a frame that changes nothing else.
+    // A is drawn as a fresh run draws it: with its new opacity, not with the transition's end.
+    let frame = |step: &str, panel: f32, a: Option<f32>| {
+        let mut customizations = screen(step, &TWO_ROWS);
+        customizations.set_animation_override("Panel", animated(100));
+        customizations.set_animation_override("A", animated(100));
+        customizations.set_opacity("Panel", panel);
+        if let Some(a) = a {
+            customizations.set_opacity("A", a);
+        }
+        customizations
+    };
+    let start = Instant::now();
+    let mut run = Run::new(start);
+    run.frame(&frame("a", 1.0, None), 0);
+    run.frame(&frame("b", 1.0, None), 16); // the transition starts
+    run.frame(&frame("b", 0.0, None), 34); // Panel is hidden 18 ms into it
+    run.frame(&frame("b", 0.0, Some(0.5)), 50); // A changes while Panel is hidden
+    let (shown, shown_next) = run.frame(&frame("b", 1.0, Some(0.5)), 300);
+
+    let mut fresh = Run::new(start);
+    let (expected, expected_next) = fresh.frame(&frame("b", 1.0, Some(0.5)), 300);
+    let difference = shown.iter().zip(&expected).position(|(a, b)| a != b);
+    assert!(
+        difference.is_none() && shown.len() == expected.len(),
+        "the first difference at {difference:?}:\n shown:      {}\n fresh run: {}",
+        difference.map(|at| shown[at].as_str()).unwrap_or("-"),
+        difference.map(|at| expected[at].as_str()).unwrap_or("-"),
+    );
+    assert!(shown_next == expected_next, "the next frame asked for differs from a fresh run's");
 }

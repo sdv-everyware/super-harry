@@ -408,10 +408,15 @@ impl SquooshView {
         // The tree is reused from frame to frame: what the last frame decided for the children
         // does not carry over.
         self.should_animate_children = false;
-        // An animation that ended in the last frame is not taken into this one: a view kept
-        // from the last frame drops its own, as an ended one is not moved from a previous view
-        // below. Kept, its last value would stand in for the layout and the customizations of
-        // every later frame.
+        // An animation that ended is not taken into this frame: a view kept from the last
+        // frame drops its own, as an ended one is not moved from a previous view below. Kept,
+        // its last value would stand in for the layout and the customizations of every later
+        // frame. It is brought to `now` first: while its view was not drawn (a hidden subtree
+        // is not animated) it kept the time of its last update, and one that ended meanwhile
+        // would count as running and end in this frame with the target it had when it started.
+        if let Some(animation) = self.running_animation.as_mut() {
+            animation.update(now);
+        }
         if self.running_animation.as_ref().is_some_and(|animation| !animation.is_animating()) {
             log::trace!("Dropping the ended animation of {}.", &self.node_name);
             self.running_animation = None;
@@ -421,7 +426,8 @@ impl SquooshView {
             // animations live in the previous frame's tree).
             // Move the animations from the last frame to the current animations map, so they will
             // be updated. These animations might be overwritten by newer ones.
-            if let Some(animation) = previous_view.take_running_animation() {
+            if let Some(mut animation) = previous_view.take_running_animation() {
+                animation.update(now);
                 if animation.is_animating() {
                     log::trace!("Copied over animation for {} to the next frame.", &self.node_name);
                     self.running_animation.replace(animation);
@@ -1521,12 +1527,28 @@ mod tests {
         let x = animate_kept(&mut view, start + Duration::from_millis(50), &layout_bounds);
         assert_eq!(x, 50.0, "half way");
 
+        // The animation ended between two frames: its end value would stand in for what
+        // changed since it started (here the layout), and no later frame would correct it.
         let x = animate_kept(&mut view, start + Duration::from_millis(200), &layout_bounds);
-        assert_eq!(x, 100.0, "the frame the animation ends in is drawn with its last value");
+        assert!(view.running_animation.is_none(), "the ended animation is gone");
+        assert_eq!(x, 300.0, "drawn where the layout puts the view");
 
         let x = animate_kept(&mut view, start + Duration::from_millis(300), &layout_bounds);
-        assert!(view.running_animation.is_none(), "the ended animation is gone");
-        assert_eq!(x, 300.0, "the next frame is drawn where the layout puts the view");
+        assert_eq!(x, 300.0, "and so is the next frame");
+    }
+
+    #[test]
+    fn test_an_animation_not_updated_for_a_while_is_judged_at_the_frame_s_time() {
+        // A view that was not drawn (a hidden subtree is not animated) kept the time of its
+        // animation's last update.
+        let start = Instant::now();
+        let mut view = moving_view(start);
+        let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
+        animate_kept(&mut view, start + Duration::from_millis(10), &layout_bounds);
+        let x = animate_kept(&mut view, start + Duration::from_millis(5000), &layout_bounds);
+        assert!(view.running_animation.is_none());
+        assert_eq!(x, 300.0);
+        assert!(matches!(view.update_request(), UpdateRequest::None), "no frame asked for");
     }
 
     #[test]
