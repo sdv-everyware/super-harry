@@ -887,8 +887,9 @@ impl Renderer for ImpellerRenderer {
                         buffer,
                     );
 
-                    // Restore default framebuffer and cleanup
-                    gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+                    // Restore the framebuffer that is drawn into, and clean up. That is not
+                    // framebuffer 0 when the context draws into a framebuffer object of its own.
+                    gl::BindFramebuffer(gl::FRAMEBUFFER, source_fbo as gl::types::GLuint);
                     gl::DeleteTextures(1, &texture);
                     gl::DeleteFramebuffers(1, &fbo);
                 }
