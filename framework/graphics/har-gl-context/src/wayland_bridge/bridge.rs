@@ -432,18 +432,7 @@ impl Bridge {
             // CPU path: copy the pixels out now and hand the buffer straight back; the looper
             // uploads the copy into the node's texture.
             let stride = info.planes[0].stride;
-            // The compositor library checks only stride >= width. The upload reads 4 bytes a
-            // pixel from rows of `stride` bytes, and the copy is made for every commit: a
-            // client's numbers must not make that read past the copy or the copy huge.
-            let row = info.width as u64 * 4;
-            if info.width == 0
-                || info.height == 0
-                || info.width > MAX_SHM_SIDE
-                || info.height > MAX_SHM_SIDE
-                || (stride as u64) < row
-                || stride as u64 > row + MAX_SHM_ROW_PADDING
-                || stride % 4 != 0
-            {
+            if !shm_buffer_usable(info.width, info.height, stride) {
                 // once: a client that keeps committing such a buffer does so at its frame rate
                 static LOGGED: std::sync::Once = std::sync::Once::new();
                 LOGGED.call_once(|| {
@@ -759,6 +748,21 @@ impl Bridge {
     }
 }
 
+/// Whether a wl_shm buffer of `width` x `height` with rows of `stride` bytes may be copied and
+/// uploaded. The compositor library checks only stride >= width. The upload reads 4 bytes a
+/// pixel from rows of `stride` bytes, and the copy is made for every commit: a client's numbers
+/// must not make that read past the copy or the copy huge.
+fn shm_buffer_usable(width: u32, height: u32, stride: u32) -> bool {
+    let row = u64::from(width) * 4;
+    width > 0
+        && height > 0
+        && width <= MAX_SHM_SIDE
+        && height <= MAX_SHM_SIDE
+        && u64::from(stride) >= row
+        && u64::from(stride) <= row + MAX_SHM_ROW_PADDING
+        && stride.is_multiple_of(4)
+}
+
 /// The live buffer a release note of `serial` is for, None when that buffer is gone. A new
 /// buffer at the address of the gone one has another serial and is not found.
 fn live_buffer(
@@ -800,6 +804,25 @@ mod tests {
 
     const NOW: Duration = Duration::ZERO;
     const MS_10: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn a_wl_shm_buffer_of_whole_pixels_and_little_padding_is_usable() {
+        assert!(shm_buffer_usable(640, 480, 640 * 4));
+        assert!(shm_buffer_usable(641, 480, 641 * 4 + 252), "padded to an alignment");
+        assert!(shm_buffer_usable(MAX_SHM_SIDE, 1, MAX_SHM_SIDE * 4));
+    }
+
+    #[test]
+    fn a_wl_shm_buffer_the_upload_would_read_past_or_copy_huge_is_refused() {
+        assert!(!shm_buffer_usable(640, 480, 640), "one byte a pixel: read past the copy");
+        assert!(!shm_buffer_usable(640, 480, 640 * 4 - 4), "one pixel short");
+        assert!(!shm_buffer_usable(640, 480, 640 * 4 + 2), "not whole pixels");
+        assert!(!shm_buffer_usable(640, 480, 640 * 4 + 260), "more padding than alignment");
+        assert!(!shm_buffer_usable(0, 480, 0));
+        assert!(!shm_buffer_usable(640, 0, 640 * 4));
+        assert!(!shm_buffer_usable(MAX_SHM_SIDE + 1, 1, (MAX_SHM_SIDE + 1) * 4), "too wide");
+        assert!(!shm_buffer_usable(1, MAX_SHM_SIDE + 1, 4), "too high");
+    }
 
     #[test]
     fn a_late_release_does_not_reach_a_new_buffer_at_the_old_address() {
