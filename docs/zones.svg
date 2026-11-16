@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="450" viewBox="0 0 1200 450" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title>Several processes, several zones: each app names the zone it is shown in</title>
+<defs><marker id="zn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a93a3"/></marker>
+<style>.t{fill:#ffffff}.h{font-size:20px;font-weight:600}.s{font-size:14px;opacity:.9}.g{fill:#8a93a3}.gh{font-size:17px;font-weight:600}.gs{font-size:14px}.lbl{font-size:13px;font-weight:600;letter-spacing:1px;fill:#8a93a3}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}</style></defs>
+<text x="300" y="34" text-anchor="middle" class="lbl">THE MAIN HARRY APP: A FRAME PER ZONE</text>
+<text x="1000" y="34" text-anchor="middle" class="lbl">OTHER PROCESSES: EACH NAMES ITS ZONE</text>
+<rect x="40" y="52" width="520" height="92" rx="12" fill="#7C3AED"/>
+<text x="300.0" y="94.0" text-anchor="middle" class="t h m">#main/zone-a</text>
+<text x="300.0" y="118.0" text-anchor="middle" class="t s m">tag #zone/a</text>
+<rect x="840" y="52" width="320" height="92" rx="12" fill="#0D9488"/>
+<text x="1000.0" y="94.0" text-anchor="middle" class="t h">harry app A</text>
+<text x="1000.0" y="118.0" text-anchor="middle" class="t s">zone_tag = #zone/a</text>
+<line x1="836" y1="98" x2="564" y2="98" stroke="#8a93a3" stroke-width="2" marker-end="url(#zn)"/>
+<text x="700.0" y="90" text-anchor="middle" class="g gs m">har_zone.bind(#zone/a)</text>
+<rect x="40" y="162" width="520" height="92" rx="12" fill="#7C3AED"/>
+<text x="300.0" y="204.0" text-anchor="middle" class="t h m">#main/zone-b</text>
+<text x="300.0" y="228.0" text-anchor="middle" class="t s m">tag #zone/b</text>
+<rect x="840" y="162" width="320" height="92" rx="12" fill="#0D9488"/>
+<text x="1000.0" y="204.0" text-anchor="middle" class="t h">harry app B</text>
+<text x="1000.0" y="228.0" text-anchor="middle" class="t s">zone_tag = #zone/b</text>
+<line x1="836" y1="208" x2="564" y2="208" stroke="#8a93a3" stroke-width="2" marker-end="url(#zn)"/>
+<text x="700.0" y="200" text-anchor="middle" class="g gs m">har_zone.bind(#zone/b)</text>
+<rect x="40" y="272" width="520" height="92" rx="12" fill="#7C3AED"/>
+<text x="300.0" y="314.0" text-anchor="middle" class="t h m">#panel/browser</text>
+<text x="300.0" y="338.0" text-anchor="middle" class="t s m">tag #zone/browser, the default</text>
+<rect x="840" y="272" width="320" height="92" rx="12" fill="#0D9488"/>
+<text x="1000.0" y="314.0" text-anchor="middle" class="t h">A browser</text>
+<text x="1000.0" y="338.0" text-anchor="middle" class="t s">experimental, xdg-shell</text>
+<line x1="836" y1="318" x2="564" y2="318" stroke="#8a93a3" stroke-width="2" marker-end="url(#zn)"/>
+<text x="700.0" y="310" text-anchor="middle" class="g gs m">no tag: the default</text>
+<text x="40" y="410" class="g gs">Every process connects to the main app's Wayland socket (har-wayland-server) and tells it there which zone it wants.</text>
+</svg>
