@@ -168,8 +168,8 @@ impl FrameTimer {
 /// The reducer's phases of a frame, around `PreRenderer::render` (reducer.rs), in order.
 #[derive(Clone, Copy)]
 pub(crate) enum Phase {
-    /// `Presenter::present`: the state onto the UI model. Runs per batch of actions, so it
-    /// may run more than once per frame (the report says how often).
+    /// `Presenter::present`: the state onto the UI model. Runs once per frame, for the frame
+    /// that is rendered; the batches of actions that render nothing only change the state.
     Present,
     /// `DesignDocument::apply`: the model's fields through their customizers into the table.
     Apply,

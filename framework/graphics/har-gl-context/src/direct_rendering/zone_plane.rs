@@ -504,7 +504,9 @@ pub(crate) fn import(buffer: &ClientBuffer<'_>) -> Result<Arc<KmsFb>, String> {
     };
     let flags = if modifier.is_some() { FbCmd2Flags::MODIFIERS } else { FbCmd2Flags::empty() };
     let fb = device.add_planar_framebuffer(&planar, flags);
-    // The framebuffer holds its own reference to the buffer object.
+    // The framebuffer holds its own reference to the buffer object. The handle is this device
+    // fd's alone as long as EGL opens a DRM fd of its own (the Android platform display does):
+    // an EGL on this very fd (a GBM platform display) would share it, and lose it here.
     if let Err(e) = device.close_buffer(handle) {
         warn!("zone plane: cannot close the imported handle: {e}");
     }
