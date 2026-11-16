@@ -138,6 +138,28 @@ unsafe extern "C" fn get_gl_proc_address(
     context.gl_context.resolve_symbol(name_str) as *mut std::ffi::c_void
 }
 
+/// Loads the entry points of the `gl` crate through `gl_context`, unless they are loaded.
+///
+/// The `gl` crate keeps them in process-wide statics. The platform's GL layer usually loads
+/// them before it creates the first context; then this does nothing. Otherwise the first
+/// renderer of the process loads them. They are never loaded again: a renderer created later,
+/// for a display added at run time, would rewrite pointers that the other displays and
+/// threads call through.
+///
+/// Returns whether this call loaded them.
+fn load_gl_entry_points(gl_context: &dyn GLContext) -> bool {
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    let mut loaded_now = false;
+    LOADED.call_once(|| {
+        // An entry point the renderer calls and every loader covers.
+        if !gl::GetIntegerv::is_loaded() {
+            gl::load_with(|name: &str| gl_context.resolve_symbol(name));
+            loaded_now = true;
+        }
+    });
+    loaded_now
+}
+
 struct RendererGLContext {
     gl_context: Box<dyn GLContext>,
 }
@@ -206,8 +228,7 @@ impl ImpellerRenderer {
     /// Build a new Impeller renderer instance.
     /// Requires a `GLContext` implementation which conforms to Impeller usage.
     pub fn new(gl_context: impl GLContext + 'static) -> Result<Self, Error> {
-        let gl_context_ref = &gl_context;
-        gl::load_with(|name: &str| gl_context_ref.resolve_symbol(name));
+        load_gl_entry_points(&gl_context);
 
         // On the heap, so that the pointer Impeller keeps stays valid when the renderer moves.
         let renderer_context = Box::new(RendererGLContext { gl_context: Box::new(gl_context) });
@@ -1372,6 +1393,16 @@ mod tests {
         unsafe { get_gl_proc_address(name.as_ptr(), user_data) };
         assert_eq!(resolved.load(std::sync::atomic::Ordering::Relaxed), 1);
         drop(moved);
+    }
+
+    #[test]
+    fn test_a_second_renderer_does_not_load_the_gl_entry_points() {
+        // Whatever ran first in this process, the entry points are settled after this call.
+        load_gl_entry_points(&MockGLContext);
+        let counting = CountingGLContext::new();
+        let resolved = counting.resolved.clone();
+        assert!(!load_gl_entry_points(&counting));
+        assert_eq!(resolved.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]
