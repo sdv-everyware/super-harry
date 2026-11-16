@@ -819,6 +819,11 @@ unsafe impl GLContext for HarDirectRenderingContext {
             har_platform_api::looper::HarGlDisplay::from_ptr(self.display.as_egl_display().as_ptr())
         })
     }
+
+    /// The size of the display mode.
+    fn size(&self) -> Option<(u32, u32)> {
+        Some((self.width(), self.height()))
+    }
 }
 
 impl HarGlContext for HarDirectRenderingContext {

@@ -75,6 +75,13 @@ pub unsafe trait GLContext {
     /// Implementors must ensure that the returned HarGlDisplay is a valid EGL Display
     /// pointer that will be valid for the lifetime of the context.
     fn get_egl_display(&self) -> Option<HarGlDisplay>;
+
+    /// The size in pixels of what the context draws into, if the context knows it. It may
+    /// differ from the size a looper asked for: a display mode, or a compositor that chose
+    /// the size.
+    fn size(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// Represents an error that can occur within an `GLContext`.

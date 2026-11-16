@@ -718,6 +718,21 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
                 return Err(Error::Msg(format!("Invalid DisplayRotation: {}", rotation)))
             }
         };
+        // The renderer draws into what the context has: a display mode or a size that a
+        // compositor chose may differ from the size asked for.
+        let (width, height) = match impeller_gl_context.size() {
+            Some(size) if size != (options.width, options.height) => {
+                log::info!(
+                    "The display is {}x{}, not {}x{} as asked: sizing the renderer to it",
+                    size.0,
+                    size.1,
+                    options.width,
+                    options.height
+                );
+                size
+            }
+            _ => (options.width, options.height),
+        };
         let mut renderer = Box::new(
             ImpellerRenderer::new(impeller_gl_context)
                 .map_err(|e| Error::Msg(format!("{:?}", e)))?,
@@ -729,14 +744,9 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
         // # Safety: The looper thread owns every context. set_size wraps the framebuffer that
         // is bound, so the display's context is made current again first.
         unsafe {
-            log::info!(
-                "Setting surface size to {}x{} at {} dpi...",
-                options.width,
-                options.height,
-                options.dpi
-            );
+            log::info!("Setting surface size to {}x{} at {} dpi...", width, height, options.dpi);
             renderer.make_current()?;
-            renderer.set_size(options.width, options.height, options.dpi);
+            renderer.set_size(width, height, options.dpi);
         }
         if let Some(rotation) = rotation {
             renderer.set_display_rotation(rotation);
@@ -851,5 +861,9 @@ unsafe impl GLContext for ImpellerGLContext {
             Ok(context) => context.get_egl_display(),
             Err(_) => None,
         }
+    }
+
+    fn size(&self) -> Option<(u32, u32)> {
+        self.context_manager.borrow_mut().get_context(&self.context_id).ok()?.size()
     }
 }
