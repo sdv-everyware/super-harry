@@ -93,6 +93,7 @@ struct hws_server {
     struct wl_global* zone_manager_global;
     struct wl_global* seat_global;
     struct wl_list touches;  /* wl_touch resources, via wl_resource_get_link */
+    struct wl_list touch_clients; /* hws_touch_client.link */
     struct wl_global* xdg_global;
     struct wl_global* output_global;
     /* xdg_toplevel app_id -> zone tag; unmapped app_ids go to xdg_default_tag (or nowhere). */
@@ -139,11 +140,6 @@ struct hws_zone {
     char tag[HWS_MAX_TAG];
     struct wl_list frame_callbacks; /* wl_callback resources, via wl_resource_get_link */
     struct hws_xdg* xdg;           /* owner when the zone came from an xdg_toplevel */
-    /* The touches sent to this zone: slot i (the wl_touch id) carries the master's pointer id
-     * touch_ids[i] while touch_used[i]. Per zone: the bridge sends every event of a tag to
-     * each of its zones, and each zone frees its own slot on up. */
-    int32_t touch_ids[TOUCH_SLOTS];
-    bool touch_used[TOUCH_SLOTS];
     int unbound_queued;
     int unbound_drained;
     void* user_data;
@@ -301,11 +297,14 @@ static void zone_drop_callbacks(struct hws_zone* zone) {
     }
 }
 
+static void touch_zone_gone(struct hws_zone* zone);
+
 static void zone_unbind(struct hws_zone* zone) {
     if (zone->unbound_queued) {
         return;
     }
     zone->unbound_queued = 1;
+    touch_zone_gone(zone);
     if (zone->surface != NULL) {
         /* The surface lives on without a zone: its callbacks are answered as an idle one's,
          * not dropped unanswered (its client would wait for them for ever). */
@@ -1361,14 +1360,90 @@ static void bind_seat(struct wl_client* client, void* data, uint32_t version, ui
     }
 }
 
-/* The zone's slot that carries the master's pointer id, or -1. */
-static int touch_slot_find(const struct hws_zone* zone, int32_t id) {
+/* The touches the master sends to one client. wl_touch ids name the touch points of the seat
+ * for a client, across its surfaces: slot i (the id) carries the master's pointer id ids[i] on
+ * the zone zones[i] while zones[i] is set. */
+struct hws_touch_client {
+    struct wl_list link; /* hws_server.touch_clients */
+    struct wl_client* client;
+    struct wl_listener destroyed;
+    int32_t ids[TOUCH_SLOTS];
+    struct hws_zone* zones[TOUCH_SLOTS];
+};
+
+static void touch_client_destroyed(struct wl_listener* listener, void* data) {
+    (void)data;
+    struct hws_touch_client* tc = wl_container_of(listener, tc, destroyed);
+    wl_list_remove(&tc->destroyed.link);
+    wl_list_remove(&tc->link);
+    free(tc);
+}
+
+/* The touch slots of `client`, made when `create`. NULL when it has none. */
+static struct hws_touch_client* touch_client(hws_server* server, struct wl_client* client,
+                                             bool create) {
+    struct hws_touch_client* tc;
+    wl_list_for_each(tc, &server->touch_clients, link) {
+        if (tc->client == client) {
+            return tc;
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    tc = calloc(1, sizeof(*tc));
+    if (tc == NULL) {
+        ALOGE("out of memory for the touches of a client");
+        return NULL;
+    }
+    tc->client = client;
+    tc->destroyed.notify = touch_client_destroyed;
+    wl_client_add_destroy_listener(client, &tc->destroyed);
+    wl_list_insert(&server->touch_clients, &tc->link);
+    return tc;
+}
+
+/* The client's slot that carries the master's pointer id, or -1. */
+static int touch_slot_find(const struct hws_touch_client* tc, int32_t id) {
     for (int i = 0; i < TOUCH_SLOTS; i++) {
-        if (zone->touch_used[i] && zone->touch_ids[i] == id) {
+        if (tc->zones[i] != NULL && tc->ids[i] == id) {
             return i;
         }
     }
     return -1;
+}
+
+/* Ends every touch of the client, when it has any: wl_touch.cancel is for all of a client's
+ * touch points, on all its surfaces. Not followed by frame. */
+static void touch_client_cancel(hws_server* server, struct hws_touch_client* tc) {
+    bool busy = false;
+    for (int i = 0; i < TOUCH_SLOTS; i++) {
+        busy |= tc->zones[i] != NULL;
+        tc->zones[i] = NULL;
+    }
+    if (!busy) {
+        return;
+    }
+    struct wl_resource* touch;
+    wl_resource_for_each(touch, &server->touches) {
+        if (wl_resource_get_client(touch) == tc->client) {
+            wl_touch_send_cancel(touch);
+        }
+    }
+}
+
+/* A zone that goes away mid-touch: its client is told that its touches ended, as no up will
+ * come for the surface. */
+static void touch_zone_gone(struct hws_zone* zone) {
+    struct hws_touch_client* tc;
+    wl_list_for_each(tc, &zone->server->touch_clients, link) {
+        for (int i = 0; i < TOUCH_SLOTS; i++) {
+            if (tc->zones[i] == zone) {
+                touch_client_cancel(zone->server, tc);
+                break;
+            }
+        }
+    }
 }
 
 /* Sends one touch event to every wl_touch of the zone's client: id < 0 is a cancel. */
@@ -1408,47 +1483,55 @@ static void touch_send(struct hws_zone* zone, uint32_t phase, int32_t id, double
 }
 
 /* The master's pointer ids are evdev tracking ids: they grow with every touch (295, 296,
- * ...), and a client that keeps 10 slots ignores them. A down takes the zone's lowest free
- * slot, an up gives it back, a cancel gives back all of the zone's. */
+ * ...), and a client that keeps 10 slots ignores them. A down takes the lowest slot free among
+ * the client's touches, an up gives it back, a cancel gives back all of the client's. The
+ * bridge sends every touch of a tag to each zone of the tag: a finger that is down on one zone
+ * of a client already does not go to its other zones. */
 void hws_zone_touch(hws_zone* zone, uint32_t phase, int32_t pointer_id, double x, double y,
                     uint32_t time_ms) {
-    if (zone == NULL) {
+    if (zone == NULL || zone->surface == NULL || zone->surface->resource == NULL) {
+        return;
+    }
+    hws_server* server = zone->server;
+    struct wl_client* client = wl_resource_get_client(zone->surface->resource);
+    struct hws_touch_client* tc = touch_client(server, client, phase == HWS_TOUCH_DOWN);
+    if (tc == NULL) {
         return;
     }
     if (phase == HWS_TOUCH_CANCEL) {
-        memset(zone->touch_used, 0, sizeof(zone->touch_used));
-        touch_send(zone, phase, -1, 0.0, 0.0, time_ms);
-        wl_display_flush_clients(zone->server->display);
+        touch_client_cancel(server, tc);
+        wl_display_flush_clients(server->display);
         return;
     }
-    int slot = touch_slot_find(zone, pointer_id);
-    if (phase == HWS_TOUCH_DOWN && slot < 0) {
+    int slot = touch_slot_find(tc, pointer_id);
+    if (phase == HWS_TOUCH_DOWN) {
+        if (slot >= 0) {
+            return; /* down on another zone of this client already */
+        }
         for (int i = 0; i < TOUCH_SLOTS && slot < 0; i++) {
-            if (!zone->touch_used[i]) {
+            if (tc->zones[i] == NULL) {
                 slot = i;
             }
         }
         if (slot < 0) {
-            /* More fingers than slots, or ups that never came: the client is told that its
-             * touches ended before the slots start over. */
+            /* More fingers than slots: the client is told that its touches ended before the
+             * slots start over. */
             ALOGW("wl_touch: no free slot for touch %d on zone %s, cancelling the others",
                   pointer_id, zone->tag);
-            memset(zone->touch_used, 0, sizeof(zone->touch_used));
-            touch_send(zone, HWS_TOUCH_CANCEL, -1, 0.0, 0.0, time_ms);
+            touch_client_cancel(server, tc);
             slot = 0;
         }
-        zone->touch_ids[slot] = pointer_id;
-        zone->touch_used[slot] = true;
-    }
-    if (slot < 0) {
-        return; /* a motion or an up of a touch this zone did not get the down of */
+        tc->ids[slot] = pointer_id;
+        tc->zones[slot] = zone;
+    } else if (slot < 0 || tc->zones[slot] != zone) {
+        return; /* a touch this zone did not get the down of */
     }
     if (phase == HWS_TOUCH_UP) {
-        zone->touch_used[slot] = false;
+        tc->zones[slot] = NULL;
     }
     touch_send(zone, phase, slot, x, y, time_ms);
     /* Input is latency bound: do not wait for the next pass of the event loop. */
-    wl_display_flush_clients(zone->server->display);
+    wl_display_flush_clients(server->display);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2003,6 +2086,7 @@ static hws_server* server_alloc(void) {
     wl_list_init(&server->zones);
     wl_list_init(&server->buffers);
     wl_list_init(&server->touches);
+    wl_list_init(&server->touch_clients);
     server->next_buffer_serial = 1;
     server->output_width = 1920;
     server->output_height = 1080;

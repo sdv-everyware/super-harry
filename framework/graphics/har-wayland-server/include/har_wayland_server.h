@@ -223,10 +223,11 @@ void hws_set_output_size(hws_server* server, int32_t width, int32_t height);
  * Sends one touch point to the zone's client over wl_seat/wl_touch (down,
  * motion or up, each followed by frame, or cancel). x and y are in the zone's
  * own pixels (0,0 = top left of the node). id names the finger across a
- * down..up sequence (any int: the client sees the zone's lowest free slot
- * 0..9 instead). Cancel ends every touch of the zone. No-op when the zone has
- * no surface or its client did not ask for wl_touch. Flushes the clients
- * right away.
+ * down..up sequence (any int: the client sees the lowest slot 0..9 free among
+ * its touches instead). A finger down on one zone of a client already does
+ * not go to its other zones. Cancel ends every touch of the zone's client, and
+ * so does a zone that goes away mid-touch. No-op when the zone has no surface
+ * or its client did not ask for wl_touch. Flushes the clients right away.
  */
 void hws_zone_touch(hws_zone* zone, uint32_t phase, int32_t id, double x, double y,
                     uint32_t time_ms);
