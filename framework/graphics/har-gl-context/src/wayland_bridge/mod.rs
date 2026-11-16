@@ -39,3 +39,10 @@ mod zone_image;
 
 pub use bridge::{start, BridgeConfig, SocketSource};
 pub use zone_image::ZoneImage;
+
+/// Lets zones go on display planes of the first KMS context that comes up after the call
+/// (`BridgeConfig::zone_plane`). Call it before the looper is created: the context learns of
+/// the zone planes when its display is set up.
+pub fn listen_for_zone_planes() {
+    crate::direct_rendering::zone_plane::listen();
+}

@@ -23,6 +23,7 @@ use external_image::{Error as ImageError, ExternalImage};
 use har_wayland_server_bindgen as hws;
 use log::{debug, warn};
 
+use crate::direct_rendering::zone_plane::{self, ScreenRect};
 use crate::egl::display::Display;
 use crate::har_gl_error::{ErrorKind, HarGlError};
 use crate::{EGL, EGLEXT, GLEXT};
@@ -127,6 +128,10 @@ pub(crate) struct ReleaseNote {
     /// checking it is still alive.
     pub buffer: usize,
     pub fence: Option<OwnedFd>,
+    /// Hold the release until `fence` signals. A buffer that was on a display plane: a client
+    /// without explicit sync gets a plain wl_buffer.release (the fence is dropped) and would
+    /// draw into it while it is still scanned out.
+    pub defer: bool,
 }
 
 /// What backs a presented frame.
@@ -265,6 +270,22 @@ impl ExternalImage for ZoneImage {
         true
     }
 
+    fn place(&self, x: f32, y: f32, width: f32, height: f32) {
+        zone_plane::place(
+            &self.tag,
+            ScreenRect {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                width: width.round().max(0.0) as u32,
+                height: height.round().max(0.0) as u32,
+            },
+        );
+    }
+
+    fn on_plane(&self) -> bool {
+        zone_plane::on_plane(&self.tag)
+    }
+
     unsafe fn bind_texture_backing(&self) -> Result<(), ImageError> {
         match &self.backing {
             Backing::Image(image) => {
@@ -358,7 +379,7 @@ impl Drop for ZoneImage {
         if let Some(fd) = &fence {
             debug!("release fence {} for buffer {:#x}", fd.as_raw_fd(), self.buffer);
         }
-        if self.release_tx.send(ReleaseNote { buffer: self.buffer, fence }).is_err() {
+        if self.release_tx.send(ReleaseNote { buffer: self.buffer, fence, defer: false }).is_err() {
             debug!("bridge gone, release of buffer {:#x} dropped", self.buffer);
         }
     }
