@@ -1,13 +1,34 @@
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 // wl_drm: Mesa's own Wayland protocol, here only for device discovery. A Mesa EGL client
 // (WPE/Cog in the glibc layer) learns from its `device` event which render node to open;
 // without it and without zwp_linux_dmabuf v4 feedback (the tree's linux-dmabuf is v3) Mesa
 // falls back to software rendering. Buffers still come through zwp_linux_dmabuf_v1.
-// wayland-drm.xml is external/mesa3d/src/egl/wayland/wayland-drm/wayland-drm.xml, unchanged
-// (HPND-style licence in its header).
+//
+// wayland-drm.xml is Mesa's (external/mesa3d/src/egl/wayland/wayland-drm/wayland-drm.xml),
+// byte for byte, under the MIT licence in its header. The modules made from it carry that
+// licence.
 
 package {
-    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_applicable_licenses: ["display_safety_wl_drm_protocol_license"],
     default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+license {
+    name: "display_safety_wl_drm_protocol_license",
+    visibility: [":__subpackages__"],
+    license_kinds: ["SPDX-license-identifier-MIT"],
+    license_text: ["wayland-drm.xml"],
 }
 
 genrule {
