@@ -749,7 +749,7 @@ TEST_F(ServerTest, AnEleventhFingerCancelsTheOthersFirst) {
     EXPECT_EQ(log.events[11], "down 0");
 }
 
-TEST_F(ServerTest, ACancelEndsTheTouchesOfItsZoneOnly) {
+TEST_F(ServerTest, ACancelEndsTheTouchesOfItsZonesClientOnly) {
     Client* first = Connect();
     Client* second = Connect();
     TouchLog first_log, second_log;
@@ -773,7 +773,7 @@ TEST_F(ServerTest, ACancelEndsTheTouchesOfItsZoneOnly) {
     EXPECT_EQ(second_log.events, (std::vector<std::string>{"down 0", "up 0"}));
 }
 
-TEST_F(ServerTest, AZoneThatGoesAwayMidTouchLeavesNoSlotTaken) {
+TEST_F(ServerTest, AZoneThatGoesAwayMidTouchCancelsItsTouches) {
     Client* c = Connect();
     TouchLog log;
     ListenForTouch(c, &log);
@@ -784,7 +784,7 @@ TEST_F(ServerTest, AZoneThatGoesAwayMidTouchLeavesNoSlotTaken) {
     hws_zone_touch(zones[0], HWS_TOUCH_DOWN, 5, 0, 0, 0);
     wl_surface_destroy(gone);
     ASSERT_TRUE(Roundtrip(c));
-    TakeEvents();  // UNBOUND: the zone is gone with its slots
+    TakeEvents();  // UNBOUND: no up will come for the surface
 
     ZoneSurface(c, "#zone/a");
     ASSERT_TRUE(Roundtrip(c));
@@ -792,7 +792,46 @@ TEST_F(ServerTest, AZoneThatGoesAwayMidTouchLeavesNoSlotTaken) {
     ASSERT_EQ(zones.size(), 1u);
     hws_zone_touch(zones[0], HWS_TOUCH_DOWN, 6, 0, 0, 0);
     Exchange();
-    EXPECT_EQ(log.events, (std::vector<std::string>{"down 0", "down 0"}));
+    EXPECT_EQ(log.events, (std::vector<std::string>{"down 0", "cancel", "down 0"}));
+}
+
+TEST_F(ServerTest, OneClientWithTwoZonesOfATagGetsEachFingerOnce) {
+    // xdg_default_tag puts every window of a browser on one tag.
+    Client* c = Connect();
+    TouchLog log;
+    ListenForTouch(c, &log);
+    ZoneSurface(c, "#zone/a");
+    ZoneSurface(c, "#zone/a");
+    ASSERT_TRUE(Roundtrip(c));
+    std::vector<hws_zone*> zones = BoundZones(TakeEvents());
+    ASSERT_EQ(zones.size(), 2u);
+    for (uint32_t phase : {HWS_TOUCH_DOWN, HWS_TOUCH_MOTION, HWS_TOUCH_UP}) {
+        for (hws_zone* zone : zones) {
+            hws_zone_touch(zone, phase, 295, 1.0, 2.0, 0);
+        }
+    }
+    Exchange();
+    EXPECT_EQ(log.events, (std::vector<std::string>{"down 0", "motion 0", "up 0"}));
+}
+
+TEST_F(ServerTest, TwoFingersOnTwoZonesOfOneClientHaveTwoIds) {
+    Client* c = Connect();
+    TouchLog log;
+    ListenForTouch(c, &log);
+    ZoneSurface(c, "#zone/a");
+    ZoneSurface(c, "#zone/b");
+    ASSERT_TRUE(Roundtrip(c));
+    std::vector<hws_event> events = TakeEvents();
+    hws_zone* a = BoundZone(events, "#zone/a");
+    hws_zone* b = BoundZone(events, "#zone/b");
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    hws_zone_touch(a, HWS_TOUCH_DOWN, 10, 0, 0, 0);
+    hws_zone_touch(b, HWS_TOUCH_DOWN, 11, 0, 0, 0);
+    hws_zone_touch(a, HWS_TOUCH_UP, 10, 0, 0, 0);
+    hws_zone_touch(b, HWS_TOUCH_UP, 11, 0, 0, 0);
+    Exchange();
+    EXPECT_EQ(log.events, (std::vector<std::string>{"down 0", "down 1", "up 0", "up 1"}));
 }
 
 }  // namespace
