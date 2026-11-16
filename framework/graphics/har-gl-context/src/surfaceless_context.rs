@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use crate::egl::context::create_surfaceless_context;
 use crate::egl::display::Display;
-use crate::get_gl_proc_address;
 use crate::har_gl_error::HarGlError;
 
 use crate::HarGlContext;
@@ -89,7 +88,7 @@ impl HarSurfacelessContext {
         EGL.make_current(display.as_egl_display(), None, None, Some(context))
             .map_err(HarGlError::prefixed_with("Failed to make surfaceless context current"))?;
 
-        load_gl_fns();
+        crate::load_gl_entry_points()?;
 
         let width = context_id.width;
         let height = context_id.height;
@@ -236,20 +235,6 @@ impl HarGlContext for HarSurfacelessContext {
     fn height(&self) -> u32 {
         self.height
     }
-}
-
-fn load_gl_fns() {
-    gl::BindFramebuffer::load_with(get_gl_proc_address);
-    gl::BindRenderbuffer::load_with(get_gl_proc_address);
-    gl::CheckFramebufferStatus::load_with(get_gl_proc_address);
-    gl::DeleteFramebuffers::load_with(get_gl_proc_address);
-    gl::DeleteRenderbuffers::load_with(get_gl_proc_address);
-    gl::Finish::load_with(get_gl_proc_address);
-    gl::FramebufferRenderbuffer::load_with(get_gl_proc_address);
-    gl::GenFramebuffers::load_with(get_gl_proc_address);
-    gl::GenRenderbuffers::load_with(get_gl_proc_address);
-    gl::RenderbufferStorageMultisample::load_with(get_gl_proc_address);
-    gl::Viewport::load_with(get_gl_proc_address);
 }
 
 #[cfg(test)]

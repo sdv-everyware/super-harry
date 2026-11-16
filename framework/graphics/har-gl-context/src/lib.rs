@@ -18,6 +18,7 @@
 
 mod direct_rendering;
 mod egl;
+mod gl_loader;
 
 /// Provides OpenGL ES contexts intended for use by an external rendering
 /// engine.
@@ -35,6 +36,8 @@ mod window_surface;
 // with modern APIs and avoid naming collisions with std::fmt::Display. Remove
 // this type alias when done.
 pub use egl::display::Display as DisplayConnection;
+pub use gl_loader::gl_entry_point_loads;
+pub use gl_loader::load_gl_entry_points;
 pub use har_gl_context::HarGlContext;
 pub use har_gl_context::HarGlContextId;
 pub use har_gl_context_factory::DefaultHarGlContextFactory;
