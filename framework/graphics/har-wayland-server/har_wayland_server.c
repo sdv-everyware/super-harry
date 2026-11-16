@@ -162,12 +162,23 @@ struct hws_params {
     int used;
 };
 
-/* xdg_surface role of a wl_surface (xdg-shell): the toplevel becomes a zone. */
+/* The role object an xdg_surface took. */
+enum hws_xdg_role {
+    HWS_XDG_ROLE_NONE,
+    HWS_XDG_ROLE_TOPLEVEL,
+    HWS_XDG_ROLE_POPUP,
+};
+
+/* xdg_surface role of a wl_surface (xdg-shell): the toplevel becomes a zone. The xdg_surface
+ * has one role object at a time (get_toplevel or get_popup); a second one is a protocol
+ * error. Its role object points back at it until either of them is destroyed, in any order. */
 struct hws_xdg {
     hws_server* server;
     struct hws_surface* surface;  /* NULL once the wl_surface is gone */
     struct wl_resource* resource; /* xdg_surface */
-    struct wl_resource* toplevel; /* xdg_toplevel, or NULL */
+    enum hws_xdg_role role;       /* the type of the role object, kept after it is destroyed */
+    struct wl_resource* toplevel; /* xdg_toplevel while it lives, or NULL */
+    struct wl_resource* popup;    /* xdg_popup while it lives, or NULL */
     char app_id[HWS_MAX_TAG];
     int bound_once;               /* a zone was made (or refused) at the first commit */
 };
@@ -283,6 +294,11 @@ static void zone_manager_bind_request(struct wl_client* client, struct wl_resour
     if (surface == NULL) {
         wl_resource_post_error(resource, HAR_ZONE_MANAGER_ERROR_ALREADY_BOUND,
                                "surface is not a har surface");
+        return;
+    }
+    if (surface->xdg != NULL) {
+        wl_resource_post_error(resource, HAR_ZONE_MANAGER_ERROR_ALREADY_BOUND,
+                               "surface has an xdg_surface role");
         return;
     }
     if (surface->zone != NULL) {
@@ -1377,6 +1393,13 @@ static const struct xdg_popup_interface popup_implementation = {
         .reposition = popup_reposition,
 };
 
+static void popup_resource_destroy(struct wl_resource* resource) {
+    struct hws_xdg* xdg = wl_resource_get_user_data(resource);
+    if (xdg != NULL && xdg->popup == resource) {
+        xdg->popup = NULL;
+    }
+}
+
 /* -- xdg_toplevel -- */
 static void toplevel_set_parent(struct wl_client* c, struct wl_resource* r,
                                 struct wl_resource* parent) {
@@ -1447,6 +1470,9 @@ static void toplevel_resource_destroy(struct wl_resource* resource) {
         return;
     }
     xdg->toplevel = NULL;
+    /* A new xdg_toplevel of this xdg_surface becomes a zone at its own first commit. */
+    xdg->bound_once = 0;
+    xdg->app_id[0] = '\0';
     struct hws_zone* zone = xdg_zone(xdg);
     if (zone != NULL && zone->xdg == xdg) {
         zone->xdg = NULL;
@@ -1521,9 +1547,25 @@ static void xdg_bind_zone(struct hws_xdg* xdg) {
 }
 
 /* -- xdg_surface -- */
+
+/* True when `xdg` may take a role object of type `role`. Otherwise the error is posted: an
+ * xdg_surface has one role object at a time, and keeps the type of its first one. */
+static bool xdg_take_role(struct hws_xdg* xdg, enum hws_xdg_role role) {
+    if (xdg->toplevel != NULL || xdg->popup != NULL ||
+        (xdg->role != HWS_XDG_ROLE_NONE && xdg->role != role)) {
+        wl_resource_post_error(xdg->resource, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED,
+                               "xdg_surface already has a role object");
+        return false;
+    }
+    return true;
+}
+
 static void xdg_surface_get_toplevel(struct wl_client* client, struct wl_resource* resource,
                                      uint32_t id) {
     struct hws_xdg* xdg = wl_resource_get_user_data(resource);
+    if (!xdg_take_role(xdg, HWS_XDG_ROLE_TOPLEVEL)) {
+        return;
+    }
     struct wl_resource* toplevel = wl_resource_create(client, &xdg_toplevel_interface,
                                                       wl_resource_get_version(resource), id);
     if (toplevel == NULL) {
@@ -1532,9 +1574,8 @@ static void xdg_surface_get_toplevel(struct wl_client* client, struct wl_resourc
     }
     wl_resource_set_implementation(toplevel, &toplevel_implementation, xdg,
                                    toplevel_resource_destroy);
-    if (xdg != NULL) {
-        xdg->toplevel = toplevel;
-    }
+    xdg->role = HWS_XDG_ROLE_TOPLEVEL;
+    xdg->toplevel = toplevel;
 }
 
 static void xdg_surface_get_popup(struct wl_client* client, struct wl_resource* resource,
@@ -1542,13 +1583,19 @@ static void xdg_surface_get_popup(struct wl_client* client, struct wl_resource* 
                                   struct wl_resource* positioner) {
     (void)parent;
     (void)positioner;
+    struct hws_xdg* xdg = wl_resource_get_user_data(resource);
+    if (!xdg_take_role(xdg, HWS_XDG_ROLE_POPUP)) {
+        return;
+    }
     struct wl_resource* popup = wl_resource_create(client, &xdg_popup_interface,
                                                    wl_resource_get_version(resource), id);
     if (popup == NULL) {
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(popup, &popup_implementation, NULL, NULL);
+    wl_resource_set_implementation(popup, &popup_implementation, xdg, popup_resource_destroy);
+    xdg->role = HWS_XDG_ROLE_POPUP;
+    xdg->popup = popup;
     /* Not shown: tell the client the popup is gone. */
     xdg_popup_send_popup_done(popup);
 }
@@ -1576,14 +1623,18 @@ static void xdg_surface_resource_destroy(struct wl_resource* resource) {
     if (xdg == NULL) {
         return;
     }
+    /* The role object must go first, but a disconnecting client destroys its objects in any
+     * order: release the zone now and detach the role object, so that its requests and its
+     * destructor later find no xdg_surface instead of freed memory. (The destructor clears
+     * xdg->toplevel, hence the copy.) */
     if (xdg->toplevel != NULL) {
-        /* The toplevel must go first, but a disconnecting client destroys its
-         * objects in any order: release the zone now and detach the toplevel so
-         * its own destructor later does not touch freed memory. (The destructor
-         * clears xdg->toplevel, hence the copy.) */
         struct wl_resource* toplevel = xdg->toplevel;
         toplevel_resource_destroy(toplevel);
         wl_resource_set_user_data(toplevel, NULL);
+    }
+    if (xdg->popup != NULL) {
+        wl_resource_set_user_data(xdg->popup, NULL);
+        xdg->popup = NULL;
     }
     if (xdg->surface != NULL) {
         xdg->surface->xdg = NULL;

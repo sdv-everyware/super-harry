@@ -73,6 +73,7 @@ cc_library_static {
 cc_library_static {
     name: "libhar_zone_server_protocol",
     defaults: ["har_zone_protocol_defaults"],
+    host_supported: true,
     static_libs: ["libwayland_server"],
     generated_headers: ["har_zone_server_protocol_headers"],
     export_generated_headers: ["har_zone_server_protocol_headers"],
