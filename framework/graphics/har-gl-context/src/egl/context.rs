@@ -16,14 +16,19 @@
 
 use crate::egl::display::find_config;
 use crate::egl::display::Display;
+use crate::har_gl_error::ErrorKind;
 use crate::har_gl_error::HarGlError;
 use crate::EGL;
+use std::sync::Arc;
 
 #[rustfmt::skip]
 const EGL_CONTEXT_ATTRS: [khronos_egl::Int; 3] = [
     khronos_egl::CONTEXT_MAJOR_VERSION, 3,
     khronos_egl::NONE,
 ];
+
+/// The EGL extension that lets a context be current without a surface.
+const SURFACELESS_CONTEXT_EXTENSION: &str = "EGL_KHR_surfaceless_context";
 
 /// Creates an OpenGL ES context on the given display, with no native surface.
 ///
@@ -40,6 +45,87 @@ pub fn create_surfaceless_context(display: &Display) -> Result<khronos_egl::Cont
         .map_err(HarGlError::prefixed_with("Error creating OpenGL ES context"))?;
 
     Ok(egl_context)
+}
+
+/// A GLES 3 context with no EGL surface, owning its EGLContext.
+///
+/// This is the building block of every context kind of this crate: it draws into
+/// framebuffer objects that the owner makes. It keeps its display alive, and it destroys its
+/// EGLContext when dropped, releasing it first if it is current on the calling thread.
+pub struct SurfacelessContext {
+    display: Arc<Display>,
+    context: khronos_egl::Context,
+}
+
+impl SurfacelessContext {
+    /// Creates the context on `display` and makes it current on the calling thread.
+    ///
+    /// Also loads the GL entry points if this is the first context of the process.
+    pub fn new(display: Arc<Display>) -> Result<Self, HarGlError> {
+        let context = create_surfaceless_context(&display)?;
+        let surfaceless = SurfacelessContext { display, context };
+        // SAFETY: The context was just created, no other thread knows it.
+        unsafe { surfaceless.make_current()? };
+        crate::load_gl_entry_points()?;
+        Ok(surfaceless)
+    }
+
+    /// Makes the context current on the calling thread, with no draw or read surface.
+    ///
+    /// # Safety
+    ///
+    /// The context must not be current on another thread.
+    pub unsafe fn make_current(&self) -> Result<(), HarGlError> {
+        EGL.make_current(self.display.as_egl_display(), None, None, Some(self.context)).map_err(
+            |error| {
+                if self.display.has_extension(SURFACELESS_CONTEXT_EXTENSION) {
+                    HarGlError::new(
+                        ErrorKind::Egl,
+                        format!("Failed to make OpenGL ES context current: {}", error),
+                    )
+                } else {
+                    HarGlError::new(
+                        ErrorKind::NotFound,
+                        format!(
+                            "Failed to make a context current without a surface ({}), the \
+                            display does not support {}",
+                            error, SURFACELESS_CONTEXT_EXTENSION
+                        ),
+                    )
+                }
+            },
+        )
+    }
+
+    /// Whether the context is current on the calling thread.
+    pub fn is_current(&self) -> bool {
+        EGL.get_current_context() == Some(self.context)
+    }
+
+    /// The display the context is made on.
+    pub fn display(&self) -> &Arc<Display> {
+        &self.display
+    }
+
+    /// The EGLContext handle.
+    pub fn egl_context(&self) -> khronos_egl::Context {
+        self.context
+    }
+}
+
+impl Drop for SurfacelessContext {
+    fn drop(&mut self) {
+        let egl_display = self.display.as_egl_display();
+        // Releasing only this context leaves another display's context current, if it is.
+        if self.is_current() {
+            if let Err(error) = EGL.make_current(egl_display, None, None, None) {
+                log::error!("Failed to release the OpenGL ES context: {}", error);
+            }
+        }
+        if let Err(error) = EGL.destroy_context(egl_display, self.context) {
+            log::error!("Failed to destroy the OpenGL ES context: {}", error);
+        }
+    }
 }
 
 /// Attributes for a framebuffer config that requires support for a Pbuffer surface, along with
@@ -108,4 +194,39 @@ pub fn create_pbuffer_context(
         .map_err(HarGlError::prefixed_with("Error creating EGL Context"))?;
 
     Ok((egl_context, surface))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egl::test_utils::setup;
+
+    #[test]
+    fn a_surfaceless_context_is_current_after_creation() {
+        let _gl = setup();
+        let display = Display::create_surfaceless().expect("Failed to open display");
+        let context = SurfacelessContext::new(display.clone()).expect("Failed to create context");
+        assert!(context.is_current());
+        assert!(Arc::ptr_eq(context.display(), &display));
+    }
+
+    #[test]
+    fn dropping_a_current_context_releases_it() {
+        let _gl = setup();
+        let display = Display::create_surfaceless().expect("Failed to open display");
+        let context = SurfacelessContext::new(display).expect("Failed to create context");
+        let handle = context.egl_context();
+        drop(context);
+        assert_ne!(EGL.get_current_context(), Some(handle));
+    }
+
+    #[test]
+    fn dropping_a_context_leaves_another_one_current() {
+        let _gl = setup();
+        let display = Display::create_surfaceless().expect("Failed to open display");
+        let first = SurfacelessContext::new(display.clone()).expect("Failed to create context");
+        let second = SurfacelessContext::new(display).expect("Failed to create context");
+        drop(first);
+        assert!(second.is_current());
+    }
 }
