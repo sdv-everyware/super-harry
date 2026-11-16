@@ -19,3 +19,5 @@ mod api;
 pub use api::*;
 /// Observer module - observes and captures frame renders
 pub mod observer;
+/// Which external scene a touch goes to.
+pub mod scene_area;
