@@ -174,6 +174,11 @@ impl Resources {
         self.external_images.get(image_key).is_some_and(|e| e._backing.top_down())
     }
 
+    /// The backing of the external image with this key, if any.
+    pub fn external_image_backing(&self, image_key: &str) -> Option<&Arc<dyn ExternalImage>> {
+        self.external_images.get(image_key).map(|e| &e._backing)
+    }
+
     /// Replaces the backing data of an existing externally backed image.
     ///
     /// This enables updating of the texture image without copying pixel data.

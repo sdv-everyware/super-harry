@@ -88,6 +88,9 @@ pub struct ImpellerRenderer {
     display_rotation: DisplayRotation,
     screenshot: Option<Vec<u8>>,
     debug_actions: DebugActions,
+    /// The external images that a display plane shows this frame (`ExternalImage::on_plane`):
+    /// drawn as transparent holes.
+    holes: HashSet<String>,
 }
 
 static_assertions::assert_not_impl_any!(ImpellerRenderer: Send);
@@ -167,6 +170,7 @@ impl Default for ImpellerRenderer {
             display_rotation: DisplayRotation::default(),
             screenshot: None,
             debug_actions: DebugActions::default(),
+            holes: HashSet::new(),
         }
     }
 }
@@ -257,6 +261,7 @@ impl ImpellerRenderer {
             display_rotation: DisplayRotation::CW0,
             screenshot: None,
             debug_actions: DebugActions::new(),
+            holes: HashSet::new(),
         };
         Ok(impeller)
     }
@@ -540,6 +545,27 @@ impl Renderer for ImpellerRenderer {
             return;
         };
 
+        // External images that a display plane can show learn where they are drawn. The ones
+        // on a plane are drawn as holes.
+        let mut holes = HashSet::new();
+        for entry in display_list {
+            let DisplayListAppearance::ExternalImage { tag, rect, .. } = &entry.appearance else {
+                continue;
+            };
+            let Some(backing) = self.resources.external_image_backing(tag.as_ref()) else {
+                continue;
+            };
+            let at = &entry.absolute_bounds;
+            backing.place(at.x, at.y, rect.width, rect.height);
+            if backing.on_plane() {
+                holes.insert(tag.to_string());
+            }
+        }
+        if holes != self.holes {
+            log::info!("External images on display planes: {holes:?}");
+            self.holes = holes;
+        }
+
         let mut dlb = DisplayListBuilder::new(None);
 
         // Clear the surface.
@@ -775,6 +801,15 @@ impl Renderer for ImpellerRenderer {
                     }
                 }
                 DisplayListAppearance::ExternalImage { tag, rect, opacity } => {
+                    if self.holes.contains(tag.as_ref()) {
+                        // A plane under this one shows the image. The hole that lets it through
+                        // is drawn inside the node's clip, so rounded corners stay.
+                        let mut hole = Paint::new();
+                        hole.set_color(&ImpellerColor::from_rgba(0.0, 0.0, 0.0, 0.0));
+                        hole.set_blend_mode(ImpellerBlendMode::kImpellerBlendModeSource);
+                        dlb.draw_rect(&squoosh_rect_2_impeller(rect), &hole);
+                        continue;
+                    }
                     match self.resources.get_image(tag.as_ref()) {
                         Some(ref img) => {
                             log::trace!("Rendering external image: {:?}", tag);
