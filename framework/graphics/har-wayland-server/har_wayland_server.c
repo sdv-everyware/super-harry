@@ -1182,8 +1182,22 @@ static const struct wl_touch_interface touch_implementation = {
         .release = resource_destroy_request,
 };
 
+/* No pointer is ever over a surface: there is no cursor to set. */
+static void pointer_set_cursor(struct wl_client* client, struct wl_resource* resource,
+                               uint32_t serial, struct wl_resource* surface, int32_t hotspot_x,
+                               int32_t hotspot_y) {
+    (void)client;
+    (void)resource;
+    (void)serial;
+    (void)surface;
+    (void)hotspot_x;
+    (void)hotspot_y;
+}
+
+/* Every request of every object a client can reach at the versions served has a handler:
+ * libwayland aborts the whole process on a request whose handler is NULL. */
 static const struct wl_pointer_interface pointer_implementation = {
-        .set_cursor = NULL,
+        .set_cursor = pointer_set_cursor,
         .release = resource_destroy_request,
 };
 
