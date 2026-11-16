@@ -128,9 +128,10 @@ unsafe impl Sync for ImportedImage {}
 /// Sent to the bridge thread when the looper dropped a frame: the client may reuse the
 /// buffer once `fence` (if any) signals.
 pub(crate) struct ReleaseNote {
-    /// Address of the shim buffer, used as a key; never dereferenced by the receiver before
-    /// checking it is still alive.
-    pub buffer: usize,
+    /// The buffer's serial (`hws_buffer_info::serial`). Not its address: a buffer the client
+    /// creates after destroying this one may get the same address, and a late note must not
+    /// release it.
+    pub serial: u64,
     pub fence: Option<OwnedFd>,
     /// Hold the release until `fence` signals. A buffer that was on a display plane: a client
     /// without explicit sync gets a plain wl_buffer.release (the fence is dropped) and would
@@ -167,8 +168,8 @@ pub struct ZoneImage {
     /// The client's acquire fence. Kept for the frame's life: every context that binds the
     /// frame waits for it (the looper binds it once per display of the bridge).
     acquire: Option<OwnedFd>,
-    /// Shim buffer address for the release note; 0 when nothing is to be released.
-    buffer: usize,
+    /// Serial of the buffer for the release note; 0 when nothing is to be released.
+    serial: u64,
     release_tx: Sender<ReleaseNote>,
 }
 
@@ -182,7 +183,7 @@ impl std::fmt::Debug for ZoneImage {
                 d.field("pixels", &data.len()).field("stride", stride)
             }
         };
-        d.field("buffer", &format_args!("{:#x}", self.buffer)).finish()
+        d.field("serial", &self.serial).finish()
     }
 }
 
@@ -193,10 +194,10 @@ impl ZoneImage {
         height: u32,
         backing: Backing,
         acquire: Option<OwnedFd>,
-        buffer: usize,
+        serial: u64,
         release_tx: Sender<ReleaseNote>,
     ) -> ZoneImage {
-        ZoneImage { tag, width, height, backing, acquire, buffer, release_tx }
+        ZoneImage { tag, width, height, backing, acquire, serial, release_tx }
     }
 
     /// A copy of the acquire fence for one wait. A wait is queued in the command stream of
@@ -414,7 +415,7 @@ impl ExternalImage for ZoneImage {
 
 impl Drop for ZoneImage {
     fn drop(&mut self) {
-        if self.buffer == 0 {
+        if self.serial == 0 {
             return; // shm frames were released when copied
         }
         // Dropped on the looper thread when a newer frame replaced this one (context current:
@@ -422,10 +423,10 @@ impl Drop for ZoneImage {
         // the send failed (no context: no fence, the client gets an immediate release).
         let fence = self.export_release_fence();
         if let Some(fd) = &fence {
-            debug!("release fence {} for buffer {:#x}", fd.as_raw_fd(), self.buffer);
+            debug!("release fence {} for buffer {}", fd.as_raw_fd(), self.serial);
         }
-        if self.release_tx.send(ReleaseNote { buffer: self.buffer, fence, defer: false }).is_err() {
-            debug!("bridge gone, release of buffer {:#x} dropped", self.buffer);
+        if self.release_tx.send(ReleaseNote { serial: self.serial, fence, defer: false }).is_err() {
+            debug!("bridge gone, release of buffer {} dropped", self.serial);
         }
     }
 }
