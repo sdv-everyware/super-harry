@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use crate::pre_renderer::pass_timing::{self, Phase};
 use crate::pre_renderer::PreRenderer;
 use crate::presentation::{Presenter, UiUpdateRequestTimer};
 use crate::side_effects::SideEffects;
@@ -396,9 +397,6 @@ where
                 }
             }
 
-            // Present the application state on the UI model
-            PresenterType::present(&mut self.model, &self.state);
-
             // One frame per frame drawn: while the last one is being drawn, the changes wait
             // for the looper's report (FramePresented) and go out together. A report with
             // nothing pending is the end of a frame, not the start of one.
@@ -409,6 +407,14 @@ where
                 self.pacing.skipped();
                 continue;
             }
+
+            // Present the application state on the UI model: once per frame, for the frame
+            // that is rendered now. The batches that render nothing (a report of the looper,
+            // actions while two frames are in flight) only change the state; presenting them
+            // too ran the presenter about twice per frame.
+            let presenting = pass_timing::clock();
+            PresenterType::present(&mut self.model, &self.state);
+            pass_timing::phase(Phase::Present, presenting);
 
             // We can only render if there is a document available. Skip otherwise, but keep
             // going.
@@ -425,8 +431,12 @@ where
                 );
 
                 // Notify the looper about a new frame available.
+                let entries = view_descriptors.iter().map(|view| view.display_list.len()).sum();
+                let sending = pass_timing::clock();
                 let result =
                     self.broadcast_frame(doc, view_descriptors, &looper_tx, new_doc_available);
+                pass_timing::phase(Phase::Send, sending);
+                pass_timing::frame_sent(entries);
 
                 if result.is_ok() {
                     new_doc_available = false;
@@ -664,6 +674,7 @@ where
 
                 // Gather the set of customizations from the UiModel for this frame,
                 // based on the current app state.
+                let applying = pass_timing::clock();
                 let mut customizations = RenderCustomizations::new();
                 let requested_updates = self.model.apply(&mut customizations);
 
@@ -683,6 +694,8 @@ where
                         None
                     };
 
+                pass_timing::phase(Phase::Apply, applying);
+                let creating = pass_timing::clock();
                 let mut pre_renderer = PreRenderer::new(
                     now,
                     doc,
@@ -697,8 +710,14 @@ where
                         .expect("SquooshVariantRepository should be initialized"),
                 );
 
+                pass_timing::phase(Phase::New, creating);
+                let rendering = pass_timing::clock();
                 let (dl, new_policy) =
                     pre_renderer.render(&root_node_name, pre_render_cache, requested_updates);
+                pass_timing::phase(Phase::PreRender, rendering);
+                let dropping = pass_timing::clock();
+                drop(pre_renderer);
+                pass_timing::phase(Phase::Drop, dropping);
 
                 // Collect the per-display view descriptor, to be sent for rendering in
                 // a batch.

@@ -21,9 +21,6 @@ use crate::pre_renderer::meters::{
 use crate::pre_renderer::PreRenderer;
 use customizations::render_customizations::RenderCustomizations;
 use customizations::Customized;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use display_list::ClipRegion;
 use display_list::DisplayList;
 use display_list::DisplayListEntry;
@@ -40,6 +37,9 @@ use squoosh::drawable::style::Style;
 use squoosh::drawable::transform::Transform;
 use squoosh::transform::DecomposedMatrix2D;
 use squoosh::view::SquooshView;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Helper macro to conditionally include a name in DisplayListEntry.
 /// The name is included if `_override` is true, if debug assertions are enabled or
@@ -75,8 +75,8 @@ impl<'a> PreRenderer<'a> {
         parent_absolute_bounds: Option<Rect>,
     ) {
         let mut pictures = Vec::new();
-        // Taken out for the walk, not cloned: the walk only reads them.
-        let customizations = std::mem::replace(&mut self.customizations, RenderCustomizations::new());
+        // Shared for the walk, not cloned: the walk only reads them.
+        let customizations = self.customizations.clone();
         self.generate_dl_recursive(
             dl,
             view,
@@ -86,7 +86,6 @@ impl<'a> PreRenderer<'a> {
             parent_absolute_bounds,
             &mut pictures,
         );
-        self.customizations = customizations;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -130,9 +129,10 @@ impl<'a> PreRenderer<'a> {
 
         // Where the node is drawn: its layout position, or a NodePositionOverride in its place.
         let (x, y) = match view_customization.get_node_position_override() {
-            Some(position_override) => {
-                (position_override.x().unwrap_or(bounds.x), position_override.y().unwrap_or(bounds.y))
-            }
+            Some(position_override) => (
+                position_override.x().unwrap_or(bounds.x),
+                position_override.y().unwrap_or(bounds.y),
+            ),
             None => (bounds.x, bounds.y),
         };
 
@@ -188,10 +188,14 @@ impl<'a> PreRenderer<'a> {
         // A picture: the subtree drawn in its own coordinates (the transform above is outside),
         // so the renderer keeps it and draws it from what it kept while its content is the
         // same, wherever it moved to (display_list BeginPicture). Pictures are the widgets
-        // (the children of the root) and the rows of lists (clones, moved by position
-        // overrides when a list scrolls); a moving node inside a picture changes only the
-        // picture it is in.
-        let is_picture = level == 1 || view_name.contains("@$List-");
+        // (the children of the root), the rows of lists (clones, moved by position
+        // overrides when a list scrolls) and every node the app moves by a position override
+        // (a sheet's card, a page that slides): what moves as a whole is drawn once and then
+        // only placed, as a view with its own render node on Android or a repaint boundary
+        // in Flutter. A moving node inside a picture changes only the picture it is in.
+        let is_picture = level == 1
+            || view_name.contains("@$List-")
+            || view_customization.get_node_position_override().is_some();
         // The picture's entries follow in place; its BeginPicture gets the hash of the subtree
         // when the subtree is done (the entries are not buffered: every move of an entry
         // showed in the profile).
@@ -201,7 +205,10 @@ impl<'a> PreRenderer<'a> {
             outer_dl.push(DisplayListEntry {
                 bounds,
                 absolute_bounds,
-                appearance: DisplayListAppearance::BeginPicture { id: view.unique_id(), content_hash: 0 },
+                appearance: DisplayListAppearance::BeginPicture {
+                    id: view.unique_id(),
+                    content_hash: 0,
+                },
                 name: get_name!(format!("{}_BeginPicture", view_name), false),
                 interactive: false,
             });
@@ -214,8 +221,11 @@ impl<'a> PreRenderer<'a> {
         // the transform outside it: not in its hash, in the hashes of the pictures around
         // it, where that transform is recorded.
         let node_hash = node_content_hash(view, view_customization, true);
-        let own_hash = if is_picture { node_content_hash(view, view_customization, false) } else { node_hash };
-        let (own, outer) = pictures.split_last_mut().map_or((None, &mut [][..]), |(own, outer)| (Some(own), outer));
+        let own_hash =
+            if is_picture { node_content_hash(view, view_customization, false) } else { node_hash };
+        let (own, outer) = pictures
+            .split_last_mut()
+            .map_or((None, &mut [][..]), |(own, outer)| (Some(own), outer));
         for hasher in outer {
             node_hash.hash(hasher);
         }
@@ -304,7 +314,10 @@ impl<'a> PreRenderer<'a> {
                         dl.push(DisplayListEntry {
                             bounds,
                             absolute_bounds,
-                            appearance: DisplayListAppearance::Rect { style: shared_style.clone(), rect },
+                            appearance: DisplayListAppearance::Rect {
+                                style: shared_style.clone(),
+                                rect,
+                            },
                             name: get_name!(view_name.to_string(), interactive),
                             interactive,
                         });
@@ -314,8 +327,12 @@ impl<'a> PreRenderer<'a> {
                                 bounds,
                                 absolute_bounds,
                                 appearance: DisplayListAppearance::PushClipRegion {
-                                    clip_region: rectangular_clip_region(shape, &rect, &shared_style)
-                                        .unwrap(),
+                                    clip_region: rectangular_clip_region(
+                                        shape,
+                                        &rect,
+                                        &shared_style,
+                                    )
+                                    .unwrap(),
                                     level: 0,
                                 },
                                 name: get_name!(format!("{}_PushClipRegion", view_name), false),
@@ -499,8 +516,12 @@ impl<'a> PreRenderer<'a> {
                                 bounds,
                                 absolute_bounds,
                                 appearance: DisplayListAppearance::PushClipRegion {
-                                    clip_region: rectangular_clip_region(shape, &rect, &shared_style)
-                                        .unwrap(),
+                                    clip_region: rectangular_clip_region(
+                                        shape,
+                                        &rect,
+                                        &shared_style,
+                                    )
+                                    .unwrap(),
                                     level,
                                 },
                                 name: get_name!(format!("{}_PushClipRegion", view_name), false),
@@ -848,7 +869,9 @@ mod tests {
     use super::*;
     use crate::pre_renderer::test_utils::tests::create_test_prerenderer;
     use customizations::render_customizations::{ListCustomization, RenderCustomizationCollection};
-    use customizations::render_customizations::{NodePositionOverride, NodeSelector, RenderCustomizations};
+    use customizations::render_customizations::{
+        NodePositionOverride, NodeSelector, RenderCustomizations,
+    };
     use dc_bundle::design_compose_definition::DesignComposeDefinition;
     use squoosh::drawable::bounds::Size;
     use squoosh::drawable::layout::Dimension;
@@ -1122,7 +1145,9 @@ mod tests {
     fn pictures(dl: &DisplayList) -> Vec<(u32, u64)> {
         dl.iter()
             .filter_map(|e| match e.appearance {
-                DisplayListAppearance::BeginPicture { id, content_hash } => Some((id, content_hash)),
+                DisplayListAppearance::BeginPicture { id, content_hash } => {
+                    Some((id, content_hash))
+                }
                 _ => None,
             })
             .collect()
@@ -1131,7 +1156,11 @@ mod tests {
     #[test]
     fn test_widgets_are_pictures_with_the_transform_outside() {
         let dl = render(&two_widgets(), RenderCustomizations::new());
-        assert_eq!(pictures(&dl).iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![10, 20], "the children of the root");
+        assert_eq!(
+            pictures(&dl).iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![10, 20],
+            "the children of the root"
+        );
         let kinds: Vec<&str> = dl
             .iter()
             .map(|e| match e.appearance {
@@ -1146,14 +1175,70 @@ mod tests {
         assert_eq!(kinds, vec!["push", "begin", "end", "pop", "push", "begin", "end", "pop"]);
     }
 
+    /// The picture ids and hashes of `two_widgets` with the clock's label moved to `x` by a
+    /// position override, as the app moves a sheet's card.
+    fn label_moved_to(root: &SquooshView, x: f32) -> Vec<(u32, u64)> {
+        let mut customizations = RenderCustomizations::new();
+        customizations
+            .set_node_position_override("clock/label", NodePositionOverride::new(Some(x), None));
+        pictures(&render(root, customizations))
+    }
+
+    #[test]
+    fn test_a_node_the_app_moves_is_a_picture_of_its_own() {
+        let mut root = two_widgets();
+        assert_eq!(
+            pictures(&render(&root, RenderCustomizations::new()))
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![10, 20],
+            "nothing moved: the widgets only"
+        );
+        let at_10 = label_moved_to(&root, 10.0);
+        assert_eq!(
+            at_10.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![10, 11, 20],
+            "the moved label is a picture inside the clock's"
+        );
+        let at_20 = label_moved_to(&root, 20.0);
+        assert_eq!(at_20[1].1, at_10[1].1, "the label's picture does not hold where it is");
+        assert_ne!(at_20[0].1, at_10[0].1, "the clock's picture records the label's place");
+        assert_eq!(at_20[2], at_10[2], "the weather's picture is as before");
+
+        // the label's content changed: a new picture
+        root.children_mut()
+            .next()
+            .unwrap()
+            .children_mut()
+            .next()
+            .unwrap()
+            .set_text("07:31".to_string());
+        assert_ne!(
+            label_moved_to(&root, 20.0)[1].1,
+            at_20[1].1,
+            "the label's text is in its picture"
+        );
+    }
+
     #[test]
     fn test_a_picture_hash_follows_its_inputs() {
         let mut root = two_widgets();
         let first = pictures(&render(&root, RenderCustomizations::new()));
-        assert_eq!(first, pictures(&render(&root, RenderCustomizations::new())), "nothing changed: the same hashes");
+        assert_eq!(
+            first,
+            pictures(&render(&root, RenderCustomizations::new())),
+            "nothing changed: the same hashes"
+        );
 
         // the clock's text: set in place, as a frame does (squoosh bumps the drawn version)
-        root.children_mut().next().unwrap().children_mut().next().unwrap().set_text("07:31".to_string());
+        root.children_mut()
+            .next()
+            .unwrap()
+            .children_mut()
+            .next()
+            .unwrap()
+            .set_text("07:31".to_string());
         let clock_changed = pictures(&render(&root, RenderCustomizations::new()));
         assert_ne!(clock_changed[0].1, first[0].1, "the clock's picture changed");
         assert_eq!(clock_changed[1].1, first[1].1, "the weather's did not");
@@ -1167,7 +1252,8 @@ mod tests {
 
         // a moved widget keeps its picture: its position is outside
         let mut customizations = RenderCustomizations::new();
-        customizations.set_node_position_override("weather", NodePositionOverride::new(Some(120.0), None));
+        customizations
+            .set_node_position_override("weather", NodePositionOverride::new(Some(120.0), None));
         let moved = pictures(&render(&root, customizations));
         assert_eq!(moved, clock_changed, "moved as a whole: the same hashes");
 

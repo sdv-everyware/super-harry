@@ -228,7 +228,8 @@ impl DynamicLayout {
         };
 
         // Now that everything has been added to the layout, we can compute it from the root down.
-        layout_manager.compute_node_layout(ROOT_LAYOUT_ID, root_width, root_height);
+        // untracked: the layouts are read with get_node_layout, nobody asks which changed
+        layout_manager.compute_node_layout_untracked(ROOT_LAYOUT_ID, root_width, root_height);
 
         DynamicLayout {
             layout_manager,
@@ -265,7 +266,7 @@ impl DynamicLayout {
             self.layout_manager.mark_dirty(*layout_id);
         }
         let (width, height) = self.root_size;
-        self.layout_manager.compute_node_layout(ROOT_LAYOUT_ID, width, height);
+        self.layout_manager.compute_node_layout_untracked(ROOT_LAYOUT_ID, width, height);
     }
 
     fn create_measure_func(
@@ -349,6 +350,7 @@ impl DynamicLayout {
 
     /// Apply the computed layout to the SquooshView tree.
     pub fn apply_to_view(&self, view: &mut SquooshView) {
+        super::pass_timing::node_laid();
         if let Some(layout) = self.get_layout(view.unique_id()) {
             let bounds = Rect::new(layout.left, layout.top, layout.width, layout.height);
             view.set_layout_bounds(bounds);
@@ -414,8 +416,10 @@ mod tests {
                 subtree_customization,
             },
         );
-        let measure_func =
-            DynamicLayout::create_measure_func(&Arc::new(Mutex::new(text_helper)), &mut layout_to_view);
+        let measure_func = DynamicLayout::create_measure_func(
+            &Arc::new(Mutex::new(text_helper)),
+            &mut layout_to_view,
+        );
         measure_func(1, 0.0, 0.0, f32::MAX, 100.0).0
     }
 
@@ -450,7 +454,9 @@ mod tests {
         SquooshViewBuilder::new()
             .node_name("row".into())
             .unique_id(1)
-            .drawable(Drawable::Shape { shape: squoosh::drawable::shape::Shape::Rect { is_mask: false } })
+            .drawable(Drawable::Shape {
+                shape: squoosh::drawable::shape::Shape::Rect { is_mask: false },
+            })
             .style(row)
             .children(vec![text("first", 2), text("second", 3)])
             .build()
@@ -472,7 +478,11 @@ mod tests {
         for id in [1, 2, 3] {
             assert_eq!(layout.get_layout(id), full.get_layout(id), "node {id}: as a full layout");
         }
-        assert_eq!(layout.get_layout(3).unwrap().left, 50.0, "the second text moved behind 'hello'");
+        assert_eq!(
+            layout.get_layout(3).unwrap().left,
+            50.0,
+            "the second text moved behind 'hello'"
+        );
     }
 
     #[test]

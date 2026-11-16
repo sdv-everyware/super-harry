@@ -77,7 +77,8 @@ impl<T> PictureCache<T> {
     pub fn end_frame(&mut self) -> FrameStats {
         let seen = std::mem::take(&mut self.seen);
         self.pictures.retain(|id, _| seen.contains(id));
-        let stats = FrameStats { kept: self.pictures.len(), hits: self.hits, records: self.records };
+        let stats =
+            FrameStats { kept: self.pictures.len(), hits: self.hits, records: self.records };
         self.hits = 0;
         self.records = 0;
         stats
@@ -111,7 +112,11 @@ mod tests {
         cache.insert(2, 20, "b");
         assert_eq!(cache.end_frame(), FrameStats { kept: 2, hits: 0, records: 2 });
         cache.get(1, 10);
-        assert_eq!(cache.end_frame(), FrameStats { kept: 1, hits: 1, records: 0 }, "2 was not mentioned");
+        assert_eq!(
+            cache.end_frame(),
+            FrameStats { kept: 1, hits: 1, records: 0 },
+            "2 was not mentioned"
+        );
         assert!(cache.get(2, 20).is_none());
         assert_eq!(cache.get(1, 10), Some(&"a"));
     }

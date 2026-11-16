@@ -19,7 +19,7 @@ mod generation;
 pub(crate) mod layout;
 mod meters;
 mod overrides;
-mod pass_timing;
+pub(crate) mod pass_timing;
 #[cfg(test)]
 mod test_utils;
 
@@ -54,8 +54,8 @@ pub struct PreRenderer<'a> {
     /// The design tokens and variables used for resolution.
     pub design_tokens_and_variables: Option<&'a DesignTokensAndVariables>,
 
-    /// The customizations to apply in this render pass.
-    pub customizations: RenderCustomizations,
+    /// The customizations to apply in this render pass, shared with the text helper.
+    pub customizations: Arc<RenderCustomizations>,
     /// Local variables that override document variables.
     pub local_variable_collection: Option<LocalVariableCollection>,
     /// Provider for localized text content.
@@ -88,7 +88,8 @@ impl<'a> PreRenderer<'a> {
         layout_helper_instance: Option<Arc<Mutex<dyn LayoutHelper + Send>>>,
         squoosh_repository: &'a mut SquooshVariantRepository,
     ) -> Self {
-        let text_helper = TextHelper::new(
+        let customizations = Arc::new(customizations);
+        let text_helper = TextHelper::shared(
             customizations.clone(),
             localized_content_provider.clone(),
             layout_helper_instance.clone(),
@@ -174,7 +175,24 @@ impl<'a> PreRenderer<'a> {
             }
         } else {
             log::trace!("*** Cache Miss: Rebuilding resolved tree ***");
-            pass_timing::log_changed_customizations(&self.customizations);
+            let other_cause = if pre_render_cache.tree.is_none() {
+                Some("the first frame of this tree")
+            } else if pre_render_cache.last_root_node_id != current_root_key {
+                Some("another root node")
+            } else if pre_render_cache.last_tokens != *design_tokens_and_variables {
+                Some("the design tokens or variables changed")
+            } else if pre_render_cache.last_local_variable_collection_hash
+                != current_local_variable_collection_hash
+            {
+                Some("the local variables changed")
+            } else {
+                None
+            };
+            pass_timing::log_rebuild_cause(
+                other_cause,
+                pre_render_cache.last_customizations.as_deref(),
+                &self.customizations,
+            );
             let root_node = NodeQuery::name(root_node_name);
             let root_key = root_node.encode();
 
@@ -230,6 +248,9 @@ impl<'a> PreRenderer<'a> {
         }
 
         pre_render_cache.last_display_hash = current_display_hash;
+        if pass_timing::keeps_last_customizations() {
+            pre_render_cache.last_customizations = Some(self.customizations.clone());
+        }
         timer.mark(pass_timing::Pass::Resolve);
 
         // PASS 3: Compute the layout.
@@ -249,6 +270,7 @@ impl<'a> PreRenderer<'a> {
             && (pre_render_cache.last_root_height - root_height).abs() < f32::EPSILON;
 
         let texts_relaid = reuse_layout && !changed_texts.is_empty();
+        let mut layout_is_new = false;
         let dynamic_layout = if texts_relaid {
             log::trace!("*** Cache Hit: Laying the changed texts out again ***");
             // Safe unwrap: is_some checked above.
@@ -260,6 +282,7 @@ impl<'a> PreRenderer<'a> {
                 }
                 None => {
                     log::warn!("the cached layout is shared, computing it again");
+                    layout_is_new = true;
                     let layout = DynamicLayout::compute(&squoosh_view, &self.text_helper);
                     pre_render_cache.cached_layout.insert(Arc::new(layout))
                 }
@@ -270,6 +293,7 @@ impl<'a> PreRenderer<'a> {
             pre_render_cache.cached_layout.as_ref().unwrap()
         } else {
             log::trace!("*** Cache Miss: Recomputing Layout ***");
+            layout_is_new = true;
             let layout = DynamicLayout::compute(&squoosh_view, &self.text_helper);
             let layout = Arc::new(layout);
 
@@ -278,13 +302,25 @@ impl<'a> PreRenderer<'a> {
             pre_render_cache.cached_layout.insert(layout)
         };
 
-        dynamic_layout.apply_to_view(&mut squoosh_view);
+        // The bounds go into the tree when the layout is new. A kept layout, also one whose
+        // texts were laid out again, needs no walk: the animation pass reads the layout itself
+        // and writes each drawn node's bounds (apply_customization), and a node that is not
+        // drawn gets them there on the frame it shows.
+        if layout_is_new {
+            dynamic_layout.apply_to_view(&mut squoosh_view);
+        }
         timer.mark(pass_timing::Pass::Layout);
 
         // PASS 4: Animate.
         log::trace!("*** Animate ***");
         let root_opacity = squoosh_view.style().opacity;
-        self.animate(&mut squoosh_view, dynamic_layout, root_opacity, previous_tree.as_mut(), false);
+        let animation_request = self.animate(
+            &mut squoosh_view,
+            dynamic_layout,
+            root_opacity,
+            previous_tree.as_mut(),
+            false,
+        );
         timer.mark(pass_timing::Pass::Animate);
 
         // PASS 5: Generate DL.
@@ -293,9 +329,10 @@ impl<'a> PreRenderer<'a> {
         self.generate_dl(&mut dl, &squoosh_view, squoosh_view.layout_params().bounds().cloned());
         timer.mark(pass_timing::Pass::GenerateDl);
 
-        squoosh_view.refresh_update_request();
+        // The earliest update request of the drawn tree, from the animation pass (no walk of
+        // its own: that walk went through every node, drawn or not, on every frame).
         let mut next_update = requested_updates.into_iter().min().unwrap_or(UpdatePolicy::Finished);
-        let current_request = (*squoosh_view.update_request()).into();
+        let current_request = animation_request.into();
         if next_update > current_request {
             next_update = current_request;
         }

@@ -31,8 +31,8 @@ use dc_bundle::variable::variable_value::Value;
 use dc_bundle::variable::VariableValue;
 use harry_animation::api::{Animator, UpdateRequest};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::slice::IterMut;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// The next drawn version (`SquooshView::drawn_version`): a new tree starts with new numbers
@@ -684,8 +684,13 @@ impl SquooshView {
             out_shape,
         );
 
-        // Update the view's animated parameters.
+        // Update the view's animated parameters. Bounds that moved (an animation, a new
+        // layout) change what the view draws, also when its style stays the same.
+        let moved = self.layout_params.bounds() != view_params.bounds();
         self.layout_params = view_params;
+        if moved {
+            self.bump_drawn_version();
+        }
 
         // The style to draw this frame; the resolved `style` stays as it is. Shared: the
         // display list entries of the view carry it without a copy.
@@ -713,6 +718,16 @@ impl SquooshView {
     /// animation of the last `apply_customization`, the resolved style before any.
     pub fn drawn_style(&self) -> &Style {
         self.drawn_style.as_deref().unwrap_or(&self.style)
+    }
+
+    /// Takes `descendants`, the earliest update request below this view, into this view's own
+    /// (its animation's) when it is earlier, and returns the earliest of the subtree. The
+    /// animation pass calls it on its way up, so no separate walk collects the requests.
+    pub fn merge_update_request(&mut self, descendants: UpdateRequest) -> UpdateRequest {
+        if descendants < self.update_request {
+            self.update_request = descendants;
+        }
+        self.update_request
     }
 
     /// Recursively updates this view's animation update request from its children.

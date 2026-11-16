@@ -218,24 +218,49 @@ pub(crate) fn set_texts(
     view: &mut SquooshView,
     customizations: &RenderCustomizations,
 ) -> Vec<(u32, Option<Arc<RenderCustomizations>>)> {
-    fn visit(
+    // `item`: the customizations of the list item the node is in. `shared` is the same table
+    // behind an Arc for the layout's measure function, made when the first text of the item
+    // changes: a copy of every item's table on every text change (the clock's seconds, each
+    // second) was most of this pass.
+    fn visit<'a>(
         view: &mut SquooshView,
-        global: &RenderCustomizations,
-        item: Option<&Arc<RenderCustomizations>>,
+        global: &'a RenderCustomizations,
+        item: Option<&'a RenderCustomizations>,
+        shared: &mut Option<Arc<RenderCustomizations>>,
         changed: &mut Vec<(u32, Option<Arc<RenderCustomizations>>)>,
     ) {
-        let name = view.node_name().to_string();
-        let text = item
-            .and_then(|item| item.get(&name))
-            .or_else(|| global.get(&name))
-            .and_then(|customization| customization.get_text().cloned());
-        if let Some(text) = text {
-            if view.text().is_some_and(|current| *current != text) {
-                view.set_text(text);
-                changed.push((view.unique_id(), item.cloned()));
-            }
+        // The text the customizations give this node, when it is not the one it has. Only a
+        // text node is looked up: most nodes are shapes and frames.
+        let new_text = view.text().and_then(|current| {
+            let name = view.node_name();
+            item.and_then(|item| item.get(name))
+                .or_else(|| global.get(name))
+                .and_then(|customization| customization.get_text())
+                .filter(|text| *text != current)
+                .cloned()
+        });
+        if let Some(text) = new_text {
+            view.set_text(text);
+            let scope =
+                item.map(|item| shared.get_or_insert_with(|| Arc::new(item.clone())).clone());
+            changed.push((view.unique_id(), scope));
         }
-        let scope = item.map(|i| i.as_ref()).unwrap_or(global);
+        if view.children().is_empty() {
+            return;
+        }
+        // The children of a list node are its items, each with its own customizations. Only
+        // such a node needs its name kept while its children are visited.
+        let scope = item.unwrap_or(global);
+        let is_list = scope
+            .get(view.node_name())
+            .is_some_and(|customization| customization.get_list_customization().is_some());
+        if !is_list {
+            for child in view.children_mut() {
+                visit(child, global, item, shared, changed);
+            }
+            return;
+        }
+        let name = view.node_name().to_string();
         let items = scope
             .get(&name)
             .and_then(|customization| customization.get_list_customization())
@@ -243,15 +268,21 @@ pub(crate) fn set_texts(
         for (index, child) in view.children_mut().enumerate() {
             match items.and_then(|items| items.get(index)) {
                 Some(list_item) => {
-                    let item = Arc::new(list_item.render_customization().clone());
-                    visit(child, global, Some(&item), changed);
+                    let mut item_shared = None;
+                    visit(
+                        child,
+                        global,
+                        Some(list_item.render_customization()),
+                        &mut item_shared,
+                        changed,
+                    );
                 }
-                None => visit(child, global, item, changed),
+                None => visit(child, global, item, shared, changed),
             }
         }
     }
     let mut changed = Vec::new();
-    visit(view, customizations, None, &mut changed);
+    visit(view, customizations, None, &mut None, &mut changed);
     changed
 }
 
@@ -651,11 +682,21 @@ mod tests {
 
         let changed = set_texts(&mut root, &customizations);
         let ids: Vec<u32> = changed.iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, vec![6, 4], "the title (global) and the label (item); 'other' is unchanged");
+        assert_eq!(
+            ids,
+            vec![6, 4],
+            "the title (global) and the label (item); 'other' is unchanged"
+        );
         assert!(changed[0].1.is_none(), "the title is outside items");
-        assert!(changed[1].1.as_ref().is_some_and(|c| c.get("label").get_text().is_some()), "the label with its item");
+        assert!(
+            changed[1].1.as_ref().is_some_and(|c| c.get("label").get_text().is_some()),
+            "the label with its item"
+        );
         assert_eq!(root.children()[0].text().unwrap(), "07:31");
         assert_eq!(root.children()[1].children()[0].children()[0].text().unwrap(), "new");
-        assert!(set_texts(&mut root, &customizations).is_empty(), "nothing changes the second time");
+        assert!(
+            set_texts(&mut root, &customizations).is_empty(),
+            "nothing changes the second time"
+        );
     }
 }

@@ -18,6 +18,7 @@ use crate::pre_renderer::layout::DynamicLayout;
 use crate::pre_renderer::PreRenderer;
 use customizations::render_customizations::RenderCustomizations;
 use customizations::{AnimationOverride, Customized};
+use harry_animation::api::UpdateRequest;
 use squoosh::drawable::bounds::Rect;
 use squoosh::view::SquooshView;
 
@@ -43,7 +44,7 @@ impl<'a> PreRenderer<'a> {
         parent_opacity: f32,
         previous_view: Option<&mut SquooshView>,
         animate_all_changes: bool,
-    ) {
+    ) -> UpdateRequest {
         let default_anim = self.default_animation_spec.clone().map(AnimationOverride::Custom);
         self.animate_recursive(
             view,
@@ -53,9 +54,12 @@ impl<'a> PreRenderer<'a> {
             animate_all_changes,
             &default_anim,
             &self.customizations,
-        );
+        )
     }
 
+    /// Animates `view` and its subtree and returns the earliest update request in it (the
+    /// view keeps it, `SquooshView::update_request`). A subtree that is not drawn asks for
+    /// nothing: what was running in it when it was hidden must not keep the frames coming.
     #[allow(clippy::too_many_arguments)]
     fn animate_recursive(
         &self,
@@ -66,10 +70,22 @@ impl<'a> PreRenderer<'a> {
         animate_all_changes: bool,
         parent_animation_override: &Option<AnimationOverride>,
         customizations: &RenderCustomizations,
-    ) {
+    ) -> UpdateRequest {
         // `customizations` is the scope of the node: the global one, or inside a list item the
         // item's own (as in generation, get_customized_children).
         let view_customization = customizations.get(view.node_name());
+        // What the display list does not draw (generate_dl_recursive: hidden, or at opacity 0:
+        // a closed sheet, a hidden tab, a page out of view) is not animated either. Its subtree
+        // was walked on every frame for nothing; it is animated again from the frame it shows.
+        // A transition that starts in that frame starts from the node's last drawn state: a node
+        // never drawn before takes its target at once instead of fading in from opacity 0.
+        let visible = view_customization.get_visibility().unwrap_or(true);
+        let drawn = view_customization.get_opacity().unwrap_or(1.0) > 0.0;
+        if !visible || !drawn {
+            super::pass_timing::node_animated(true);
+            return UpdateRequest::None;
+        }
+        super::pass_timing::node_animated(false);
         let layout = dynamic_layout.get_layout(view.unique_id()).unwrap();
 
         // Fetch the bounding box from the computed layout.
@@ -107,8 +123,10 @@ impl<'a> PreRenderer<'a> {
             .map(|list| list.items().iter().map(|item| item.render_customization()).collect())
             .unwrap_or_default();
 
+        let mut descendants = UpdateRequest::None;
         for (child_index, child) in view.children_mut().enumerate() {
-            let child_customizations = item_scopes.get(child_index).copied().unwrap_or(customizations);
+            let child_customizations =
+                item_scopes.get(child_index).copied().unwrap_or(customizations);
             // Find the child in the previous view tree that matches this child in
             // the current tree.
             let previous_child = previous_view.as_mut().and_then(|view| {
@@ -139,7 +157,7 @@ impl<'a> PreRenderer<'a> {
             let should_animate_children =
                 should_animate_children | (animate_all_changes && previous_child.is_some());
             // Recursively animate this child and its children.
-            self.animate_recursive(
+            let request = self.animate_recursive(
                 child,
                 dynamic_layout,
                 opacity,
@@ -148,6 +166,130 @@ impl<'a> PreRenderer<'a> {
                 &delayed_animation_for_children,
                 child_customizations,
             );
+            if request < descendants {
+                descendants = request;
+            }
         }
+        view.merge_update_request(descendants)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pre_renderer::test_utils::tests::{
+        create_test_prerenderer, MockLocalizedContentProvider,
+    };
+    use crate::text_helper::TextHelper;
+    use dc_bundle::design_compose_definition::DesignComposeDefinition;
+    use harry_animation::animations::Animations;
+    use harry_animation::api::RepeatType;
+    use harry_animation::smooth_animation::{Easing, SmoothAnimation};
+    use squoosh::drawable::bounds::Size;
+    use squoosh::drawable::layout::Dimension;
+    use squoosh::drawable::style::Style;
+    use squoosh::repository::SquooshVariantRepository;
+    use squoosh::view::SquooshViewBuilder;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// "root" with a "sheet" that holds a "sheet/card".
+    fn sheet_with_card() -> SquooshView {
+        let node = |name: &str, id: u32, side: f32, children: Vec<SquooshView>| {
+            let mut style = Style::default();
+            style.layout.size.width = Dimension::Points(side);
+            style.layout.size.height = Dimension::Points(side);
+            style.node_size = Size::new(side, side);
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .style(style)
+                .children(children)
+                .build()
+        };
+        node(
+            "root",
+            1,
+            400.0,
+            vec![node("sheet", 2, 300.0, vec![node("sheet/card", 3, 200.0, vec![])])],
+        )
+    }
+
+    /// The card fades to half over a second.
+    fn fade() -> RenderCustomizations {
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_opacity("sheet/card", 0.5);
+        customizations.set_animation_override(
+            "sheet/card",
+            AnimationOverride::new_custom(
+                None,
+                Animations::Smooth(SmoothAnimation::new(
+                    Duration::from_secs(1),
+                    RepeatType::NoRepeat,
+                    Easing::linear(),
+                )),
+            ),
+        );
+        customizations
+    }
+
+    /// Animates `root` after `previous` with `customizations`, as a frame does, and returns
+    /// the update request of the tree.
+    fn frame(
+        root: &mut SquooshView,
+        previous: Option<&mut SquooshView>,
+        customizations: RenderCustomizations,
+    ) -> UpdateRequest {
+        let doc = DesignComposeDefinition::default();
+        let mut repository = SquooshVariantRepository::new(None);
+        let text_helper = TextHelper::new(
+            customizations.clone(),
+            Arc::new(Mutex::new(MockLocalizedContentProvider)),
+            None,
+        );
+        let layout = DynamicLayout::compute(root, &text_helper);
+        let mut prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
+        prerenderer.animate(root, &layout, 1.0, previous, true)
+    }
+
+    /// A tree as a frame leaves it while the card's fade runs.
+    fn fading() -> SquooshView {
+        let mut first = sheet_with_card();
+        assert_eq!(frame(&mut first, None, RenderCustomizations::new()), UpdateRequest::None);
+        let mut second = sheet_with_card();
+        assert_ne!(
+            frame(&mut second, Some(&mut first), fade()),
+            UpdateRequest::None,
+            "the fade runs"
+        );
+        second
+    }
+
+    #[test]
+    fn test_a_subtree_that_is_not_drawn_asks_for_no_frames() {
+        let mut previous = fading();
+        assert_ne!(
+            frame(&mut sheet_with_card(), Some(&mut previous), fade()),
+            UpdateRequest::None,
+            "the sheet shows: its card's fade asks for the next frame"
+        );
+
+        let mut hidden = fade();
+        hidden.set_visibility("sheet", false);
+        let mut previous = fading();
+        assert_eq!(
+            frame(&mut sheet_with_card(), Some(&mut previous), hidden),
+            UpdateRequest::None,
+            "the sheet hidden: what runs in it asks for nothing"
+        );
+
+        let mut transparent = fade();
+        transparent.set_opacity("sheet", 0.0);
+        let mut previous = fading();
+        assert_eq!(
+            frame(&mut sheet_with_card(), Some(&mut previous), transparent),
+            UpdateRequest::None,
+            "the sheet at opacity 0: the same"
+        );
     }
 }

@@ -69,8 +69,12 @@ pub struct PreRenderCache {
 
     /// The ID of the root node requested in the last frame.
     pub last_root_node_id: String,
-}
 
+    /// The customizations of the last frame, kept only with the pass timing on
+    /// (`HAR_PASS_TIMING=1`): when a frame builds the tree again, the log says which node's
+    /// structural customizations changed and how.
+    pub last_customizations: Option<Arc<RenderCustomizations>>,
+}
 
 /// The hashes of a set of customizations, see `customization_hashes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,7 +277,11 @@ mod tests {
         assert_eq!(h1.display, h2.display, "Display hash should remain same for text changes");
         let mut c3 = RenderCustomizations::new();
         c3.set_text_content("node2", "text1");
-        assert_ne!(customization_hashes(&c3).structural, h1.structural, "another node with a text: structural");
+        assert_ne!(
+            customization_hashes(&c3).structural,
+            h1.structural,
+            "another node with a text: structural"
+        );
     }
 
     #[test]

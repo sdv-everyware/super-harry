@@ -299,11 +299,13 @@ pub(crate) fn generate_design_document_impl(model: ParsedDocModel) -> proc_macro
                     customizer_initializations.push(quote! {
                         #customizer_field_ident: Default::default(),
                     });
+                    // The result moves into the table: a copy of every customization on
+                    // every frame (a list's items with their own tables) showed in the profile.
                     apply_impls.push(quote! {
                         let value = self.#field_ident.clone();
                         let customizer_result = self.customizers.#customizer_field_ident.format(value);
-                        update_policies.push(customizer_result.update_policy.clone());
-                        customizations.set(#node_id, customizer_result.result.clone());
+                        update_policies.push(customizer_result.update_policy);
+                        customizations.set(#node_id, customizer_result.result);
                     });
                 }
                 // Only customize the interactive property when explicitly asked. This allows the

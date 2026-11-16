@@ -485,6 +485,16 @@ impl LayoutManager {
         width: f32,
         height: f32,
     ) -> LayoutChangedResponse {
+        self.compute_node_layout_untracked(layout_id, width, height);
+        let changed_layouts = self.update_layout(layout_id);
+        LayoutChangedResponse { layout_state: self.layout_state, changed_layouts }
+    }
+
+    /// Computes the layout for a root node as `compute_node_layout` does, without the walk
+    /// over every node that collects which layouts changed: for a caller that reads the
+    /// layouts it needs with `get_node_layout` (harry). The changes `compute_node_layout`
+    /// reports are those since the last call that collected them.
+    pub fn compute_node_layout_untracked(&mut self, layout_id: i32, width: f32, height: f32) {
         self.root_width = width;
         self.root_height = height;
         trace!("compute_node_layout {}", layout_id);
@@ -502,11 +512,7 @@ impl LayoutManager {
                 error!("compute_node_layout_internal: compute_layoute error: {}", e);
             }
         }
-
-        let changed_layouts = self.update_layout(layout_id);
         self.layout_state += 1;
-
-        LayoutChangedResponse { layout_state: self.layout_state, changed_layouts }
     }
 
     /// Prints the layout tree for debugging purposes.

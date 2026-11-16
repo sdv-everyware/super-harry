@@ -17,7 +17,6 @@
 use crate::error::Error;
 use crate::renderer::arc::render_arc;
 use crate::renderer::debug::DebugActions;
-use crate::renderer::pictures;
 use crate::renderer::image::create_texture;
 use crate::renderer::image::create_texture_from_ktx;
 use crate::renderer::image::draw_image_texture;
@@ -25,6 +24,7 @@ use crate::renderer::image::load_image;
 use crate::renderer::image::update_texture;
 use crate::renderer::path::build_impeller_path;
 use crate::renderer::path::render_path;
+use crate::renderer::pictures;
 use crate::renderer::rect::render_rect;
 use crate::renderer::resources::Image;
 use crate::renderer::resources::Resources;
@@ -634,8 +634,12 @@ impl Renderer for ImpellerRenderer {
                         log::error!("EndPicture {id} closes picture {open_id}");
                     }
                     let recorded = builders.pop().expect("the picture's builder");
-                    let picture = self.pictures.insert(open_id, content_hash, recorded.create_display_list());
-                    builders.last_mut().expect("the frame's builder").draw_display_list(picture, 1.0);
+                    let picture =
+                        self.pictures.insert(open_id, content_hash, recorded.create_display_list());
+                    builders
+                        .last_mut()
+                        .expect("the frame's builder")
+                        .draw_display_list(picture, 1.0);
                 }
                 DisplayListAppearance::PushTransform3D { transform, .. } => {
                     dlb.save();
