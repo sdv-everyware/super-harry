@@ -29,10 +29,15 @@ use drm::ClientCapability;
 use drm::Device;
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::time::Duration;
 
 use crate::har_gl_error::ErrorKind;
 use crate::har_gl_error::HarGlError;
+
+/// The errno of a busy device.
+const EBUSY: i32 = 16;
 
 /// Contains the DRM configuration details selected for a specific interface.
 pub(crate) struct KernelModeSetting {
@@ -278,6 +283,23 @@ pub struct PlaneProperties {
     pub mode_blob: Option<u64>,
 }
 
+/// How often a mode set is tried while the device is busy with another CRTC's flip.
+const MODE_SET_ATTEMPTS: u32 = 5;
+
+/// The pause between two mode set attempts.
+const MODE_SET_RETRY_DELAY: Duration = Duration::from_millis(20);
+
+/// The handle of the property `name` of a DRM object, or an error naming it.
+fn property(
+    properties: &HashMap<String, property::Info>,
+    name: &str,
+    object: &str,
+) -> Result<property::Handle, HarGlError> {
+    properties.get(name).map(|info| info.handle()).ok_or_else(|| {
+        HarGlError::new(ErrorKind::NotFound, format!("The {} has no {} property", object, name))
+    })
+}
+
 /// Sets the display to the provided `mode` using the provided `connector` and
 /// `crtc` ("CRT controller") to display the provided framebuffers (`buffers`).
 ///
@@ -297,15 +319,16 @@ pub fn atomically_set_mode<D: Device + ControlDevice>(
     // Find an available plane handle compatible with the CRTC.
     let plane = find_available_plane(drm_device, &kms.crtc)?;
 
-    // Create a blob for the display mode.
-    let blob = drm_device
-        .create_property_blob(&kms.mode)
-        .expect("Failed to create property blob for MODE");
-
     // Get property handles needed for atomic commit.
     let con_props = drm_device.get_properties(kms.connector.handle())?.as_hashmap(drm_device)?;
     let crtc_props = drm_device.get_properties(kms.crtc.handle())?.as_hashmap(drm_device)?;
     let plane_props = drm_device.get_properties(plane)?.as_hashmap(drm_device)?;
+    let plane_property = |name| property(&plane_props, name, "plane");
+
+    // Create a blob for the display mode.
+    let blob = drm_device
+        .create_property_blob(&kms.mode)
+        .map_err(HarGlError::prefixed_with("Failed to create property blob for MODE"))?;
 
     // Start an atomic request to set the mode and configure the display hardware.
     let mut req = atomic::AtomicModeReq::new();
@@ -313,15 +336,15 @@ pub fn atomically_set_mode<D: Device + ControlDevice>(
     // Associate CRTC to connector.
     req.add_property(
         kms.connector.handle(),
-        con_props["CRTC_ID"].handle(),
+        property(&con_props, "CRTC_ID", "connector")?,
         property::Value::CRTC(Some(kms.crtc.handle())),
     );
 
     // Set display mode and activate the CRTC.
-    req.add_property(kms.crtc.handle(), crtc_props["MODE_ID"].handle(), blob);
+    req.add_property(kms.crtc.handle(), property(&crtc_props, "MODE_ID", "CRTC")?, blob);
     req.add_property(
         kms.crtc.handle(),
-        crtc_props["ACTIVE"].handle(),
+        property(&crtc_props, "ACTIVE", "CRTC")?,
         property::Value::Boolean(true),
     );
 
@@ -329,55 +352,63 @@ pub fn atomically_set_mode<D: Device + ControlDevice>(
     let (w, h) = kms.mode.size();
     req.add_property(
         plane,
-        plane_props["FB_ID"].handle(),
+        plane_property("FB_ID")?,
         property::Value::Framebuffer(Some(initial_buffer)),
     );
     req.add_property(
         plane,
-        plane_props["CRTC_ID"].handle(),
+        plane_property("CRTC_ID")?,
         property::Value::CRTC(Some(kms.crtc.handle())),
     );
 
     // Configure the scanout coordinates for the CRTC (the whole framebuffer, in this case).
-    req.add_property(plane, plane_props["SRC_X"].handle(), property::Value::UnsignedRange(0));
-    req.add_property(plane, plane_props["SRC_Y"].handle(), property::Value::UnsignedRange(0));
+    req.add_property(plane, plane_property("SRC_X")?, property::Value::UnsignedRange(0));
+    req.add_property(plane, plane_property("SRC_Y")?, property::Value::UnsignedRange(0));
     req.add_property(
         plane,
-        plane_props["SRC_W"].handle(),
+        plane_property("SRC_W")?,
         property::Value::UnsignedRange((w as u64) << 16), // SRC_W and SRC_H are in specified in
                                                           // 16.16 fixed point format.
     );
     req.add_property(
         plane,
-        plane_props["SRC_H"].handle(),
+        plane_property("SRC_H")?,
         property::Value::UnsignedRange((h as u64) << 16),
     );
-    req.add_property(plane, plane_props["CRTC_X"].handle(), property::Value::SignedRange(0));
-    req.add_property(plane, plane_props["CRTC_Y"].handle(), property::Value::SignedRange(0));
-    req.add_property(
-        plane,
-        plane_props["CRTC_W"].handle(),
-        property::Value::UnsignedRange(w as u64),
-    );
-    req.add_property(
-        plane,
-        plane_props["CRTC_H"].handle(),
-        property::Value::UnsignedRange(h as u64),
-    );
+    req.add_property(plane, plane_property("CRTC_X")?, property::Value::SignedRange(0));
+    req.add_property(plane, plane_property("CRTC_Y")?, property::Value::SignedRange(0));
+    req.add_property(plane, plane_property("CRTC_W")?, property::Value::UnsignedRange(w as u64));
+    req.add_property(plane, plane_property("CRTC_H")?, property::Value::UnsignedRange(h as u64));
 
-    // Set the plane's Z order, if configured.
-    if let Some(z_order) = z_order {
-        log::info!("Setting zpos for plane...");
-        req.add_property(
-            plane,
-            plane_props["zpos"].handle(),
-            property::Value::UnsignedRange(z_order as u64),
-        );
+    // Set the plane's Z order, if configured. A plane without zpos keeps the order the driver
+    // gives it: no other plane can go under it then, but the display works.
+    match (z_order, plane_props.get("zpos")) {
+        (Some(z_order), Some(zpos)) => {
+            log::info!("Setting zpos for plane...");
+            req.add_property(plane, zpos.handle(), property::Value::UnsignedRange(z_order as u64));
+        }
+        (Some(z_order), None) => {
+            log::warn!("The plane has no zpos: z_order {} is not applied", z_order);
+        }
+        (None, _) => {}
     }
 
-    // Commit the atomic request with all the properties set above.
+    // Commit the atomic request with all the properties set above. A display that is added
+    // while another one of the card has a flip in flight may find the device busy for a
+    // moment.
     log::info!("Committing atomic request to set mode...");
-    drm_device.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)?;
+    let mut attempt = 1;
+    loop {
+        match drm_device.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req.clone()) {
+            Ok(()) => break,
+            Err(e) if e.raw_os_error() == Some(EBUSY) && attempt < MODE_SET_ATTEMPTS => {
+                log::warn!("The device is busy, setting the mode again (attempt {})", attempt);
+                attempt += 1;
+                std::thread::sleep(MODE_SET_RETRY_DELAY);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     log::info!("Mode set successfully!");
 
     // Fetch the RETIRE_FENCE_PTR from either the connector or the CRTC, and remember
@@ -395,9 +426,9 @@ pub fn atomically_set_mode<D: Device + ControlDevice>(
 
     Ok(PlaneProperties {
         plane,
-        fb_id: plane_props["FB_ID"].handle(),
-        crtc_id: plane_props["CRTC_ID"].handle(),
-        in_fence_fd: plane_props["IN_FENCE_FD"].handle(),
+        fb_id: plane_property("FB_ID")?,
+        crtc_id: plane_property("CRTC_ID")?,
+        in_fence_fd: plane_property("IN_FENCE_FD")?,
         out_fence_ptr: crtc_props.get("OUT_FENCE_PTR").map(|p| p.handle()),
         retire_fence_object,
         retire_fence_ptr,
@@ -508,5 +539,14 @@ mod tests {
         let result = get_kernel_mode_setting(&mock_device, None, None, None, None, false);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_missing_property_is_an_error_naming_it() {
+        let Err(error) = property(&HashMap::new(), "IN_FENCE_FD", "plane") else {
+            panic!("A property of an empty set");
+        };
+        assert!(matches!(error.kind, ErrorKind::NotFound));
+        assert_eq!(error.message, "The plane has no IN_FENCE_FD property");
     }
 }
