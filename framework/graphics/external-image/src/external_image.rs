@@ -49,10 +49,12 @@ pub trait ExternalImage: Send + std::fmt::Debug {
         false
     }
 
-    /// Where the renderer draws the image this frame, in screen pixels (top left corner and
-    /// size). Called every frame the image's node is drawn; an image that a display plane can
-    /// show (a Wayland zone) needs it to place the plane, others ignore it.
-    fn place(&self, _x: f32, _y: f32, _width: f32, _height: f32) {}
+    /// Where the renderer draws the image this frame, in screen pixels: x, y of the top left
+    /// corner, width and height. None when it is drawn with a transform that a display plane
+    /// cannot show (a rotation, a skew, a flip, a rotated display). Called every frame the
+    /// image's node is drawn; an image that a display plane can show (a Wayland zone) needs it
+    /// to place the plane, others ignore it.
+    fn place(&self, _at: Option<(f32, f32, f32, f32)>) {}
 
     /// True when a display plane under the UI shows this image: the renderer then draws a
     /// transparent hole where the image would be, instead of the image.

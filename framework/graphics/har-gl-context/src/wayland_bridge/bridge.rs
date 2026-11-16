@@ -312,10 +312,14 @@ impl Bridge {
             }
             if !pumped.lit.is_empty() {
                 // A plane shows its zone's first frame: the next frame draws the hole over it.
-                let _ = self.looper_tx.send(LooperMessage::RequestRedraw(RedrawTarget::AllDisplays));
+                let _ =
+                    self.looper_tx.send(LooperMessage::RequestRedraw(RedrawTarget::AllDisplays));
             }
             for tag in &pumped.failed {
                 self.leave_plane(tag, true);
+            }
+            for tag in &pumped.leave {
+                self.leave_plane(tag, false);
             }
             self.answer_stale_frames();
             // SAFETY: `self.server` is live.
@@ -690,10 +694,14 @@ impl Bridge {
             };
             let wait_for_fence = note.defer && note.fence.is_some();
             if wait_for_fence || zone_plane::in_scanout(note.serial) {
-                self.deferred.push(Deferred { serial: note.serial, fence: note.fence, wait_for_fence });
+                self.deferred.push(Deferred {
+                    serial: note.serial,
+                    fence: note.fence,
+                    wait_for_fence,
+                });
                 continue;
             }
-            let fd = note.fence.map_or(-1, |f| f.into_raw_fd()); // ownership to the shim
+            let fd = note.fence.map_or(-1, |f| f.into_raw_fd());
             // SAFETY: the buffer is live: its destroy event has not been drained (it is still
             // in `self.buffers`). The shim owns `fd` from here on.
             unsafe { hws::hws_buffer_release(buffer, fd) };
@@ -715,9 +723,9 @@ impl Bridge {
             let Some(buffer) = live_buffer(&self.buffers, d.serial) else {
                 continue; // destroyed meanwhile
             };
-            let fd = d.fence.map_or(-1, |f| f.into_raw_fd()); // ownership to the shim
+            let fd = d.fence.map_or(-1, |f| f.into_raw_fd());
             // SAFETY: the buffer is live: its destroy event has not been drained (it is still
-            // in `self.buffers`). The shim owns the fence fd from here on.
+            // in `self.buffers`). The shim owns `fd` from here on.
             unsafe { hws::hws_buffer_release(buffer, fd) };
         }
     }
