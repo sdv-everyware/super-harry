@@ -22,6 +22,9 @@ edition = "2021"
 
 [features]
 parse-edid = ["dep:edid"]
+# Wayland zones (wayland_surface, wayland_bridge). They need the bindgen crates of the C shims,
+# which only the Soong build generates: off in Cargo builds.
+wayland = []
 
 [dependencies]
 drm = { workspace = true }

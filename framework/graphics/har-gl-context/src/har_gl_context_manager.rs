@@ -68,6 +68,9 @@ impl HarGlContextManager {
             HarGlContextId::Window(window_context_id) => {
                 self.factory.create_window_context(window_context_id)?
             }
+            HarGlContextId::WaylandSurface(wayland_context_id) => {
+                self.factory.create_wayland_surface_context(wayland_context_id)?
+            }
         };
         self.contexts.insert(context_id.clone(), context);
         Ok(())

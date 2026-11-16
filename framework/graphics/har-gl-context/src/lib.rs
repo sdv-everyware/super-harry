@@ -31,6 +31,12 @@ mod har_gl_error;
 mod har_gl_metrics;
 mod surfaceless_context;
 mod to_gbm_format;
+/// The master's side of Wayland zones: a Wayland server whose clients are shown in document
+/// nodes.
+#[cfg(feature = "wayland")]
+pub mod wayland_bridge;
+#[cfg(feature = "wayland")]
+mod wayland_surface;
 mod window_surface;
 
 // TODO(b/543561793): Rename Display to EglDevice/EglConnection to align
@@ -46,6 +52,8 @@ pub use har_gl_context_manager::HarGlContextManager;
 pub use har_gl_error::*;
 pub use surfaceless_context::*;
 pub use window_surface::*;
+#[cfg(feature = "wayland")]
+pub use wayland_surface::*;
 
 pub use direct_rendering::drm_card::DrmCard;
 pub use direct_rendering::drm_card::GbmDevice;

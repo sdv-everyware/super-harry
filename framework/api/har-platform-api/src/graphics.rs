@@ -317,6 +317,24 @@ pub trait WindowBackend {
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
+/// Identifies a Wayland surface context: the process is a client of a HAR master, which shows
+/// what the context draws in the document node with the tag `tag` (the `har_zone` protocol).
+/// The client renders on a render node into buffers it shares with the master; it opens no
+/// display of its own.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+pub struct HarWaylandSurfaceContextId {
+    /// The master's Wayland socket. `None`: `$WAYLAND_DISPLAY`.
+    pub socket: Option<String>,
+    /// Tag of the master's node that shows the surface, such as "#zone/camera".
+    pub tag: String,
+    /// The DRM render node the buffers are allocated on, such as "/dev/dri/renderD128".
+    pub render_node: String,
+    /// Width in pixels asked for. The master may configure another size (`GLContext::size`).
+    pub width: u32,
+    /// Height in pixels asked for.
+    pub height: u32,
+}
+
 /// A factory for creating `GLContext` instances.
 pub trait GlContextFactory {
     /// Creates a new surfaceless offscreen GL context.
@@ -336,6 +354,15 @@ pub trait GlContextFactory {
         &self,
         id: &HarWindowContextId,
     ) -> Result<Box<dyn GLContext>, GLContextError>;
+
+    /// Creates a GL context that presents into a zone of a HAR master over Wayland. A factory
+    /// without Wayland surfaces returns `GLContextError::NotFound`.
+    fn create_wayland_surface_context(
+        &self,
+        context_id: &HarWaylandSurfaceContextId,
+    ) -> Result<Box<dyn GLContext>, GLContextError> {
+        Err(GLContextError::NotFound(format!("No Wayland surface contexts for {:?}", context_id)))
+    }
 }
 
 /// Font description metadata

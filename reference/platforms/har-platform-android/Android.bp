@@ -77,6 +77,33 @@ rust_library {
     ],
 }
 
+// A Wayland zone client: the looper draws into a zone of a HAR master (the WaylandSurface
+// context of libhar_gl_context) instead of a display of its own. The "client" feature picks
+// that context in add_display.
+rust_library {
+    name: "libhar_platform_android_client",
+    defaults: ["har_platform_android_defaults"],
+    rustlibs: [
+        "libhar_platform_api",
+        "libdisplay_list",
+        "libexternal_image",
+        "libimpeller_renderer",
+        "libhar_gl_context",
+        "libhar_types",
+    ],
+    features: ["client"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
 rust_library {
     name: "libhar_platform_android_headless",
     defaults: ["har_platform_android_defaults"],

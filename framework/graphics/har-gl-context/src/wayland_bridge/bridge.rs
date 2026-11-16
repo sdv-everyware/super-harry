@@ -1,0 +1,452 @@
+/*
+ * Copyright (C) 2026 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use har_platform_api::looper::{DisplayId, ExternalRendererMessage, HarGlDisplay, LooperMessage};
+use har_wayland_server_bindgen as hws;
+use log::{debug, error, info, warn};
+
+use super::zone_image::{Backing, ImportedImage, ReleaseNote, ZoneImage};
+use crate::egl::display::Display;
+
+/// Where the server listens.
+#[derive(Debug, Clone)]
+pub enum SocketSource {
+    /// A socket name. Resolved in this order: an init-provided socket of that name
+    /// (`ANDROID_SOCKET_<name>` in the environment, the `socket` option of an init
+    /// service), then `$XDG_RUNTIME_DIR/<name>`. Without `XDG_RUNTIME_DIR` the bridge
+    /// sets it to [`DEFAULT_RUNTIME_DIR`].
+    Name(String),
+    /// An already bound and listening unix socket. The bridge owns it afterwards.
+    Fd(i32),
+}
+
+/// Runtime directory used when the environment names none (manual adb shell runs).
+#[cfg(target_os = "android")]
+pub const DEFAULT_RUNTIME_DIR: &str = "/data/local/tmp";
+#[cfg(not(target_os = "android"))]
+pub const DEFAULT_RUNTIME_DIR: &str = "/tmp";
+
+/// Everything the bridge thread needs to know.
+#[derive(Debug, Clone)]
+pub struct BridgeConfig {
+    /// Where the server listens.
+    pub socket: SocketSource,
+    /// Displays whose documents may contain zone nodes.
+    pub display_ids: Vec<DisplayId>,
+    /// Identifies the bridge to the looper; any stable string.
+    pub context_id: String,
+}
+
+/// How long one server poll may block. Bounds the latency of looper and release messages,
+/// which arrive on channels the server loop cannot wait on.
+const POLL_MS: i32 = 4;
+/// A zone that asked for a frame callback but is not drawn (hidden, or the master is idle)
+/// gets its callback after this, so a client never stalls on the master.
+const FRAME_FALLBACK: Duration = Duration::from_millis(50);
+
+struct Zone {
+    ptr: *mut hws::hws_zone,
+    tag: String,
+    /// Set when the client asked for a frame callback with its last commit.
+    frame_pending: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct SceneState {
+    visible: bool,
+    width: u32,
+    height: u32,
+}
+
+struct Bridge {
+    server: *mut hws::hws_server,
+    display: Arc<Display>,
+    looper_tx: Sender<LooperMessage>,
+    context_id: String,
+    started: Instant,
+    /// Shim zone address -> zone. The address is the key the shim hands back in events.
+    zones: HashMap<usize, Zone>,
+    /// Shim buffer address -> imported image, dropped on HWS_EVENT_BUFFER_DESTROYED.
+    images: HashMap<usize, Arc<ImportedImage>>,
+    /// Last visibility and size the looper reported per tag; applied to late binders.
+    scenes: HashMap<String, SceneState>,
+    /// Tags already registered with the looper (a tag registers once per process).
+    registered: HashSet<String>,
+    release_tx: Sender<ReleaseNote>,
+}
+
+/// Starts the bridge thread. `display` must be the looper's EGL display
+/// (`Looper::get_egl_display`), so the imported images can be sampled by the renderer.
+///
+/// # Safety
+///
+/// `display` must wrap a live EGLDisplay that outlives the bridge thread.
+pub unsafe fn start(
+    display: HarGlDisplay,
+    looper_tx: Sender<LooperMessage>,
+    config: BridgeConfig,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("har-wayland-bridge".to_string())
+        .spawn(move || {
+            // SAFETY: the caller's contract: a live EGLDisplay for the thread's lifetime.
+            let egl_display = unsafe { khronos_egl::Display::from_ptr(display.as_ptr() as *mut _) };
+            let display = Display::from_egl_display(egl_display);
+            if let Err(e) = run(display, looper_tx, config) {
+                error!("wayland bridge stopped: {e}");
+            }
+        })
+        .expect("spawn wayland bridge thread")
+}
+
+fn create_server(socket: &SocketSource) -> Result<*mut hws::hws_server, String> {
+    let server = match socket {
+        SocketSource::Fd(fd) => {
+            // SAFETY: the caller hands over a listening socket fd; the shim owns it now.
+            unsafe { hws::hws_create_fd(*fd) }
+        }
+        SocketSource::Name(name) => {
+            let env_key = format!("ANDROID_SOCKET_{name}");
+            if let Some(fd) = std::env::var(&env_key).ok().and_then(|v| v.parse::<i32>().ok()) {
+                info!("wayland bridge: using init socket {name} (fd {fd})");
+                // SAFETY: init created this listening socket for us; the shim owns it now.
+                unsafe { hws::hws_create_fd(fd) }
+            } else {
+                if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+                    std::env::set_var("XDG_RUNTIME_DIR", DEFAULT_RUNTIME_DIR);
+                }
+                let cname = CString::new(name.as_str()).map_err(|e| e.to_string())?;
+                info!(
+                    "wayland bridge: listening on {}/{name}",
+                    std::env::var("XDG_RUNTIME_DIR").unwrap_or_default()
+                );
+                // SAFETY: `cname` is a valid C string for the duration of the call.
+                unsafe { hws::hws_create(cname.as_ptr()) }
+            }
+        }
+    };
+    if server.is_null() {
+        return Err(format!("cannot create the Wayland server on {socket:?}"));
+    }
+    Ok(server)
+}
+
+fn run(
+    display: Arc<Display>,
+    looper_tx: Sender<LooperMessage>,
+    config: BridgeConfig,
+) -> Result<(), String> {
+    let server = create_server(&config.socket)?;
+
+    // Formats clients may allocate. Only the implicit layout is advertised: both sides
+    // then let the driver pick, which is what works inside one GPU without a modifier
+    // negotiation. Modifier feedback is a later version.
+    for fourcc in [
+        gbm::Format::Argb8888,
+        gbm::Format::Xrgb8888,
+        gbm::Format::Abgr8888,
+        gbm::Format::Xbgr8888,
+    ] {
+        // SAFETY: `server` is a live server returned by create_server.
+        unsafe { hws::hws_add_format(server, fourcc as u32, hws::HWS_MODIFIER_INVALID) };
+    }
+
+    let (sync_tx, sync_rx) = channel::<ExternalRendererMessage>();
+    looper_tx
+        .send(LooperMessage::RegisterExternalRenderer(
+            config.display_ids.clone(),
+            config.context_id.clone(),
+            sync_tx,
+        ))
+        .map_err(|e| format!("register external renderer: {e}"))?;
+
+    let (release_tx, release_rx) = channel::<ReleaseNote>();
+    let mut bridge = Bridge {
+        server,
+        display,
+        looper_tx,
+        context_id: config.context_id,
+        started: Instant::now(),
+        zones: HashMap::new(),
+        images: HashMap::new(),
+        scenes: HashMap::new(),
+        registered: HashSet::new(),
+        release_tx,
+    };
+    info!("wayland bridge: registered as '{}', serving clients", bridge.context_id);
+
+    let result = bridge.serve(&sync_rx, &release_rx);
+
+    // SAFETY: `server` is live and no other thread uses it; every zone and buffer pointer
+    // in `bridge` becomes invalid with it, and `bridge` is dropped right after.
+    unsafe { hws::hws_destroy(server) };
+    bridge.zones.clear();
+    result
+}
+
+impl Bridge {
+    fn serve(
+        &mut self,
+        sync_rx: &Receiver<ExternalRendererMessage>,
+        release_rx: &Receiver<ReleaseNote>,
+    ) -> Result<(), String> {
+        loop {
+            // SAFETY: `self.server` is live for the whole loop.
+            let rc = unsafe { hws::hws_dispatch(self.server, POLL_MS) };
+            if rc < 0 {
+                return Err(format!("server event loop failed ({rc})"));
+            }
+            self.drain_server_events();
+            if !self.drain_looper_messages(sync_rx) {
+                info!("wayland bridge: looper gone, stopping");
+                return Ok(());
+            }
+            self.drain_releases(release_rx);
+            self.answer_stale_frames();
+            // SAFETY: `self.server` is live.
+            unsafe { hws::hws_flush(self.server) };
+        }
+    }
+
+    fn drain_server_events(&mut self) {
+        // SAFETY: an all-zero hws_event is a valid "no event" value; every field is plain data.
+        let mut ev: hws::hws_event = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.server` is live; `ev` is a valid out pointer.
+        while unsafe { hws::hws_next_event(self.server, &mut ev) } == 1 {
+            match ev.type_ {
+                hws::HWS_EVENT_ZONE_BOUND => self.on_zone_bound(ev.zone, &ev.tag),
+                hws::HWS_EVENT_ZONE_UNBOUND => self.on_zone_unbound(ev.zone),
+                hws::HWS_EVENT_ZONE_COMMIT => {
+                    let acquire = if ev.acquire_fence_fd >= 0 {
+                        // SAFETY: the shim handed us ownership of this fd with the event.
+                        Some(unsafe { OwnedFd::from_raw_fd(ev.acquire_fence_fd) })
+                    } else {
+                        None
+                    };
+                    self.on_zone_commit(ev.zone, ev.buffer, acquire, ev.frame_requested != 0);
+                }
+                hws::HWS_EVENT_BUFFER_DESTROYED => {
+                    if self.images.remove(&(ev.buffer as usize)).is_some() {
+                        debug!("client buffer {:#x} destroyed", ev.buffer as usize);
+                    }
+                }
+                other => warn!("unknown server event {other}"),
+            }
+        }
+    }
+
+    fn on_zone_bound(&mut self, zone: *mut hws::hws_zone, tag: &[std::os::raw::c_char]) {
+        // SAFETY: the shim guarantees a NUL-terminated tag within HWS_MAX_TAG bytes.
+        let tag = unsafe { CStr::from_ptr(tag.as_ptr()) }.to_string_lossy().into_owned();
+        info!("zone bound: {tag}");
+        if self.registered.insert(tag.clone()) {
+            if let Err(e) = self.looper_tx.send(LooperMessage::RegisterExternalScene(
+                self.context_id.clone(),
+                tag.clone(),
+            )) {
+                error!("cannot register scene {tag}: {e}");
+            }
+        }
+        if let Some(state) = self.scenes.get(&tag).copied() {
+            apply_scene_state(zone, state);
+        }
+        self.zones.insert(zone as usize, Zone { ptr: zone, tag, frame_pending: None });
+    }
+
+    fn on_zone_unbound(&mut self, zone: *mut hws::hws_zone) {
+        if let Some(z) = self.zones.remove(&(zone as usize)) {
+            // The looper keeps showing the last frame of the tag until a new client binds;
+            // there is no message to unload an external image.
+            info!("zone unbound: {}", z.tag);
+        }
+    }
+
+    fn on_zone_commit(
+        &mut self,
+        zone: *mut hws::hws_zone,
+        buffer: *mut hws::hws_buffer,
+        acquire: Option<OwnedFd>,
+        frame_requested: bool,
+    ) {
+        let key = zone as usize;
+        let Some(tag) = self.zones.get(&key).map(|z| z.tag.clone()) else {
+            warn!("commit on unknown zone {key:#x}");
+            return;
+        };
+        if frame_requested {
+            if let Some(z) = self.zones.get_mut(&key) {
+                z.frame_pending = Some(Instant::now());
+            }
+        }
+        if buffer.is_null() {
+            // Unmap: nothing new to show; the last frame stays (see on_zone_unbound).
+            return;
+        }
+
+        // SAFETY: `buffer` is live until its HWS_EVENT_BUFFER_DESTROYED is drained; `info` is
+        // a valid out pointer.
+        let info = unsafe {
+            let mut info: hws::hws_buffer_info = std::mem::zeroed();
+            hws::hws_buffer_get_info(buffer, &mut info);
+            info
+        };
+        let bkey = buffer as usize;
+
+        if info.kind == hws::HWS_BUFFER_SHM {
+            // CPU path: copy the pixels out now and hand the buffer straight back; the looper
+            // uploads the copy into the node's texture.
+            let stride = info.planes[0].stride;
+            let mut data = vec![0u8; stride as usize * info.height as usize];
+            // SAFETY: `buffer` is live (see above); `data` has the length passed.
+            let n = unsafe { hws::hws_buffer_shm_read(buffer, data.as_mut_ptr().cast(), data.len() as u32) };
+            // SAFETY: `buffer` is live; -1 means no release fence.
+            unsafe { hws::hws_buffer_release(buffer, -1) };
+            drop(acquire);
+            if n < 0 {
+                warn!("zone {tag}: shm buffer vanished before it could be read");
+                return;
+            }
+            let frame = ZoneImage::new(
+                tag.clone(),
+                info.width,
+                info.height,
+                Backing::Pixels { data, stride, fourcc: info.fourcc },
+                None,
+                0,
+                self.release_tx.clone(),
+            );
+            if let Err(e) = self
+                .looper_tx
+                .send(LooperMessage::Render(self.context_id.clone(), Box::new(frame), true))
+            {
+                error!("zone {tag}: cannot send frame to the looper: {e}");
+            }
+            return;
+        }
+
+        let image = match self.images.get(&bkey) {
+            Some(image) => image.clone(),
+            None => match ImportedImage::import(self.display.clone(), &info) {
+                Ok(image) => {
+                    let image = Arc::new(image);
+                    self.images.insert(bkey, image.clone());
+                    image
+                }
+                Err(e) => {
+                    error!("zone {tag}: cannot import client buffer: {e}");
+                    drop(acquire);
+                    // SAFETY: `buffer` is live (see above); -1 means no release fence.
+                    unsafe { hws::hws_buffer_release(buffer, -1) };
+                    return;
+                }
+            },
+        };
+
+        let frame = ZoneImage::new(
+            tag.clone(),
+            info.width,
+            info.height,
+            Backing::Image(image),
+            acquire,
+            bkey,
+            self.release_tx.clone(),
+        );
+        // force_redraw: the node's texture object does not change, only its backing, so the
+        // looper has to be told that there is something new to draw.
+        if let Err(e) =
+            self.looper_tx.send(LooperMessage::Render(self.context_id.clone(), Box::new(frame), true))
+        {
+            error!("zone {tag}: cannot send frame to the looper: {e}");
+        }
+    }
+
+    /// Returns false when the looper is gone.
+    fn drain_looper_messages(&mut self, sync_rx: &Receiver<ExternalRendererMessage>) -> bool {
+        loop {
+            match sync_rx.try_recv() {
+                Ok(ExternalRendererMessage::SceneVisible(tag, _display, visible, w, h)) => {
+                    debug!("scene {tag}: visible={visible} {w}x{h}");
+                    let state = SceneState { visible, width: w, height: h };
+                    self.scenes.insert(tag.clone(), state);
+                    for z in self.zones.values().filter(|z| z.tag == tag) {
+                        apply_scene_state(z.ptr, state);
+                    }
+                }
+                Ok(ExternalRendererMessage::SwapComplete) => {
+                    let now = self.now_ms();
+                    for z in self.zones.values_mut() {
+                        if z.frame_pending.take().is_some() {
+                            // SAFETY: zone pointers in `self.zones` are live until unbound.
+                            unsafe { hws::hws_zone_frame_done(z.ptr, now) };
+                        }
+                    }
+                }
+                Ok(ExternalRendererMessage::RenderStart) => {}
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => return false,
+            }
+        }
+    }
+
+    fn drain_releases(&mut self, release_rx: &Receiver<ReleaseNote>) {
+        while let Ok(note) = release_rx.try_recv() {
+            if !self.images.contains_key(&note.buffer) {
+                // The client destroyed the buffer already; nothing to release.
+                continue;
+            }
+            let fd = note.fence.map_or(-1, |f| f.into_raw_fd()); // ownership to the shim
+            // SAFETY: the buffer is live: its destroy event has not been drained (it is still
+            // in `self.images`). The shim owns `fd` from here on.
+            unsafe { hws::hws_buffer_release(note.buffer as *mut hws::hws_buffer, fd) };
+        }
+    }
+
+    /// Hidden or idle zones still get their frame callbacks, late rather than never.
+    fn answer_stale_frames(&mut self) {
+        let now = self.now_ms();
+        for z in self.zones.values_mut() {
+            let Some(since) = z.frame_pending else { continue };
+            let hidden = self.scenes.get(&z.tag).is_none_or(|s| !s.visible);
+            if hidden || since.elapsed() >= FRAME_FALLBACK {
+                z.frame_pending = None;
+                // SAFETY: zone pointers in `self.zones` are live until unbound.
+                unsafe { hws::hws_zone_frame_done(z.ptr, now) };
+            }
+        }
+    }
+
+    fn now_ms(&self) -> u32 {
+        self.started.elapsed().as_millis() as u32
+    }
+}
+
+fn apply_scene_state(zone: *mut hws::hws_zone, state: SceneState) {
+    // SAFETY: callers pass a live zone pointer (from `zones`, or the one just bound).
+    unsafe {
+        if state.visible && state.width > 0 && state.height > 0 {
+            hws::hws_zone_configure(zone, state.width as i32, state.height as i32);
+        }
+        hws::hws_zone_set_visible(zone, u32::from(state.visible));
+    }
+}
