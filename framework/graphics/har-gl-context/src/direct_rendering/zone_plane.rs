@@ -305,8 +305,9 @@ pub(crate) struct State {
     /// Since when the renderer builds a frame that has not flipped yet.
     building: Option<Instant>,
     /// Buffers a commit took off a plane, with that commit's fence: scanned out until it
-    /// signals.
-    retiring: Vec<(u64, OwnedFd)>,
+    /// signals. Without a fence (a driver without OUT_FENCE_PTR): until the next commit went
+    /// through, which it can only once this one is done.
+    retiring: Vec<(u64, Option<OwnedFd>)>,
     /// Zones whose new frame a flip of the dashboard showed, for the bridge's next `pump`.
     flip_shown: Vec<String>,
 }
@@ -870,7 +871,8 @@ impl State {
     }
 
     fn in_scanout(&mut self, serial: u64) -> bool {
-        self.retiring.retain(|(_, fence)| !fence_signaled(fence, Duration::ZERO));
+        self.retiring
+            .retain(|(_, fence)| fence.as_ref().is_none_or(|f| !fence_signaled(f, Duration::ZERO)));
         self.retiring.iter().any(|(s, _)| *s == serial)
             || self.zones.values().any(|z| {
                 z.leaving == Some(serial) || z.shown.as_ref().is_some_and(|f| f.serial == serial)
@@ -971,6 +973,9 @@ impl State {
         let dup = |fence: &Option<OwnedFd>| fence.as_ref().and_then(|f| f.try_clone().ok());
         let mut done = Pumped::default();
         let State { zones, retiring, in_commit, .. } = self;
+        // This commit went through: the one before it is done, and what it took off a plane
+        // without a fence is no longer scanned out.
+        retiring.retain(|(_, fence)| fence.is_some());
         for (tag, change) in std::mem::take(in_commit) {
             let Some(zone) = zones.get_mut(&tag) else { continue };
             match change {
@@ -979,9 +984,8 @@ impl State {
                     if zone.disable {
                         zone.disable = false;
                         zone.plane = None;
-                        if let (Some(serial), Some(fence)) = (zone.leaving.take(), dup(&out_fence))
-                        {
-                            retiring.push((serial, fence));
+                        if let Some(serial) = zone.leaving.take() {
+                            retiring.push((serial, dup(&out_fence)));
                         }
                         if let Some(old) = zone.shown.take() {
                             old.release(dup(&out_fence));
@@ -995,6 +999,10 @@ impl State {
                     };
                     new.acquire = None; // the kernel took its reference
                     if let Some(old) = zone.shown.replace(new) {
+                        if out_fence.is_none() {
+                            // No fence to wait for: scanned out until the next commit.
+                            retiring.push((old.serial, None));
+                        }
                         old.release(dup(&out_fence));
                     }
                     if !zone.lit {
@@ -1462,6 +1470,34 @@ mod tests {
         first.disarm();
         state.left(TAG, true);
         assert!(released.lock().unwrap().is_empty(), "the texture's buffer was given back");
+    }
+
+    #[test]
+    fn without_an_out_fence_a_plane_s_buffer_waits_for_the_next_commit() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 7, R1, &released);
+        state.take_shown(TAG).expect("the shown frame").disarm();
+        state.left(TAG, false);
+        state.in_commit = vec![(TAG.to_string(), Change::Off)];
+        state.committed(None);
+        assert!(state.in_scanout(7), "the switch off may not be on screen yet");
+        state.committed(None);
+        assert!(!state.in_scanout(7), "a later commit went through");
+    }
+
+    #[test]
+    fn without_an_out_fence_a_replaced_frame_waits_for_the_next_commit() {
+        let released = Released::default();
+        let mut state = enabled();
+        lit_zone(&mut state, 1, R1, &released);
+        state.zones.get_mut(TAG).unwrap().pending = Some(frame(2, None, &released));
+        state.in_commit = state.plan_pump();
+        state.committed(None);
+        assert_eq!(*released.lock().unwrap(), vec![1]);
+        assert!(state.in_scanout(1), "the new frame may not be on screen yet");
+        state.committed(None);
+        assert!(!state.in_scanout(1));
     }
 
     #[test]
