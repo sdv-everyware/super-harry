@@ -105,6 +105,8 @@ struct SceneArea {
     y: f32,
     width: f32,
     height: f32,
+    /// The image's place in the display list: what comes later is drawn over it.
+    paint_order: usize,
 }
 
 impl SceneArea {
@@ -122,21 +124,29 @@ struct DisplayContext {
     interaction_helper: InteractionHelper,
     /// The external images of the last display list, in paint order.
     scene_areas: Vec<SceneArea>,
+    /// The place of each interactive node in the last display list (its last entry), by name:
+    /// a node keeps a touch from a scene only when it is drawn over the scene.
+    interactive_paint_order: HashMap<String, usize>,
 }
 
 impl DisplayContext {
     fn update_ext_scene_visibility(&mut self, view: &ViewDescriptor) {
-        self.scene_areas = (view.display_list.iter())
-            .filter_map(|e| match &e.appearance {
+        self.scene_areas = (view.display_list.iter().enumerate())
+            .filter_map(|(paint_order, e)| match &e.appearance {
                 DisplayListAppearance::ExternalImage { tag, rect, .. } => Some(SceneArea {
                     tag: tag.to_string(),
                     x: e.absolute_bounds.x,
                     y: e.absolute_bounds.y,
                     width: rect.width,
                     height: rect.height,
+                    paint_order,
                 }),
                 _ => None,
             })
+            .collect();
+        self.interactive_paint_order = (view.display_list.iter().enumerate())
+            .filter(|(_, e)| e.interactive)
+            .filter_map(|(paint_order, e)| Some((e.name.as_ref()?.to_string(), paint_order)))
             .collect();
         // Reduce the display list to a list of external image tags.
         let external_images: HashMap<String, _> = (view.display_list.iter())
@@ -719,6 +729,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             external_scenes: vec![],
             interaction_helper: InteractionHelper::new(vec![]),
             scene_areas: Vec::new(),
+            interactive_paint_order: HashMap::new(),
         };
         self.display_contexts.insert(display_id, display_context);
         Ok(())
@@ -756,10 +767,10 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
 
 impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
     /// Sends `event` to the external scene that owns its sequence, instead of to the app.
-    /// A touch that starts on a visible scene's node, and on no interactive node of the
-    /// document (a button drawn over the scene keeps its taps), starts a sequence of the
-    /// scene; the scene keeps it until it ends, wherever the finger goes. Returns whether
-    /// the event went to a scene.
+    /// A touch that starts on a visible scene's node, and on no interactive node drawn over
+    /// the scene (a button over it keeps its taps, the tile under it does not), starts a
+    /// sequence of the scene; the scene keeps it until it ends, wherever the finger goes.
+    /// Returns whether the event went to a scene.
     fn route_to_scene(&mut self, event: &RawUserInputEvent) -> bool {
         let key = (event.display_id, event.pointer_id.unwrap_or(0));
         let Some(context) = self.display_contexts.get(&event.display_id) else {
@@ -769,18 +780,22 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
         {
             // A start that went to the app ends what an earlier sequence left behind.
             self.scene_touches.remove(&key);
-            if !context
-                .interaction_helper
-                .find_nodes_for_event(event.x as _, event.y as _)
-                .is_empty()
-            {
-                return false;
-            }
             let Some(area) =
                 context.scene_areas.iter().find(|a| a.contains(event.x as f32, event.y as f32))
             else {
                 return false;
             };
+            // An interactive node under the scene (the tile that holds it, a container) would
+            // otherwise take every touch in the scene.
+            let over_scene = context
+                .interaction_helper
+                .find_nodes_for_event(event.x as _, event.y as _)
+                .iter()
+                .filter_map(|node| context.interactive_paint_order.get(node))
+                .any(|&paint_order| paint_order > area.paint_order);
+            if over_scene {
+                return false;
+            }
             let Some(scene) =
                 context.external_scenes.iter().find(|s| s.tag == area.tag && s.scene_visible)
             else {
