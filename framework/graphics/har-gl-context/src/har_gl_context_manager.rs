@@ -44,6 +44,18 @@ impl HarGlContextManager {
         Ok(self.contexts.get_mut(context_id).unwrap())
     }
 
+    /// Whether the context of `context_id` exists.
+    pub fn contains_context(&self, context_id: &HarGlContextId) -> bool {
+        self.contexts.contains_key(context_id)
+    }
+
+    /// Drops the context of `context_id`, for example when its display goes away or could
+    /// not be set up. Returns whether there was one. A renderer that draws with the context
+    /// has to be dropped before it.
+    pub fn remove_context(&mut self, context_id: &HarGlContextId) -> bool {
+        self.contexts.remove(context_id).is_some()
+    }
+
     #[allow(clippy::arc_with_non_send_sync)]
     fn initialize_context(&mut self, context_id: &HarGlContextId) -> Result<(), GLContextError> {
         let context = match context_id {
@@ -176,5 +188,28 @@ mod tests {
 
         assert_eq!(ptr1, ptr1_again);
         assert_eq!(ptr2, ptr2_again);
+    }
+
+    #[test]
+    fn a_removed_context_is_dropped_and_made_again_on_the_next_ask() {
+        let context_id: HarGlContextId = HarGlContextId::Surfaceless(HarSurfacelessContextId {
+            unique_id: Some(String::from("unique-id-1")),
+            width: 100,
+            height: 60,
+        });
+
+        let mut factory = MockDefaultHarGlContextFactory::new();
+        factory
+            .expect_create_surfaceless_context()
+            .times(2)
+            .returning(|_| Ok(Box::new(MockHarGlContext::new())));
+        let mut manager = HarGlContextManager::new(Arc::new(factory));
+
+        manager.get_context(&context_id).unwrap();
+        assert!(manager.contains_context(&context_id));
+        assert!(manager.remove_context(&context_id));
+        assert!(!manager.contains_context(&context_id));
+        assert!(!manager.remove_context(&context_id));
+        manager.get_context(&context_id).unwrap();
     }
 }
