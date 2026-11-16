@@ -21,6 +21,7 @@ use customizations::{AnimationOverride, Customized};
 use harry_animation::api::UpdateRequest;
 use squoosh::drawable::bounds::Rect;
 use squoosh::view::SquooshView;
+use std::collections::HashMap;
 
 impl<'a> PreRenderer<'a> {
     /// Compares the current view tree against the previous frame and updates animation states.
@@ -45,6 +46,35 @@ impl<'a> PreRenderer<'a> {
         previous_view: Option<&mut SquooshView>,
         animate_all_changes: bool,
     ) -> UpdateRequest {
+        self.animate_updated(
+            view,
+            dynamic_layout,
+            parent_opacity,
+            previous_view,
+            animate_all_changes,
+            &mut HashMap::new(),
+            false,
+        )
+    }
+
+    /// As `animate`, for a tree that was updated in place (`update_overrides`): `replaced`
+    /// has, by `unique_id`, the view each updated view was in the last frame. It is the
+    /// previous view of that view and its subtree, as the tree of the last frame is the
+    /// previous view of a tree built again. What the pass does not take (a view that is not
+    /// drawn) is left in `replaced`. With `updated_in_place`, a subtree that is not drawn gets
+    /// the drawn state of a new tree's views (`SquooshView::reset_drawn_state`, the layout's
+    /// bounds), as a tree built again would give it: it shows later as it would after one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn animate_updated(
+        &mut self,
+        view: &mut SquooshView,
+        dynamic_layout: &DynamicLayout,
+        parent_opacity: f32,
+        previous_view: Option<&mut SquooshView>,
+        animate_all_changes: bool,
+        replaced: &mut HashMap<u32, SquooshView>,
+        updated_in_place: bool,
+    ) -> UpdateRequest {
         let default_anim = self.default_animation_spec.clone().map(AnimationOverride::Custom);
         self.animate_recursive(
             view,
@@ -54,6 +84,8 @@ impl<'a> PreRenderer<'a> {
             animate_all_changes,
             &default_anim,
             &self.customizations,
+            replaced,
+            updated_in_place,
         )
     }
 
@@ -66,10 +98,12 @@ impl<'a> PreRenderer<'a> {
         view: &mut SquooshView,
         dynamic_layout: &DynamicLayout,
         parent_opacity: f32,
-        mut previous_view: Option<&mut SquooshView>,
+        previous_view: Option<&mut SquooshView>,
         animate_all_changes: bool,
         parent_animation_override: &Option<AnimationOverride>,
         customizations: &RenderCustomizations,
+        replaced: &mut HashMap<u32, SquooshView>,
+        updated_in_place: bool,
     ) -> UpdateRequest {
         // `customizations` is the scope of the node: the global one, or inside a list item the
         // item's own (as in generation, get_customized_children).
@@ -83,9 +117,20 @@ impl<'a> PreRenderer<'a> {
         let drawn = view_customization.get_opacity().unwrap_or(1.0) > 0.0;
         if !visible || !drawn {
             super::pass_timing::node_animated(true);
+            if updated_in_place {
+                // A tree built again would build this subtree anew: initial state, the
+                // layout's bounds, nothing running. The kept one gets the same, or it would
+                // show later from its last drawn state and place.
+                view.reset_drawn_state_recursive();
+                dynamic_layout.apply_to_view(view);
+            }
             return UpdateRequest::None;
         }
         super::pass_timing::node_animated(false);
+        // A view updated in place this frame: the view it replaced is its previous view.
+        let mut replaced_view =
+            if replaced.is_empty() { None } else { replaced.remove(&view.unique_id()) };
+        let mut previous_view = replaced_view.as_mut().or(previous_view);
         let layout = dynamic_layout.get_layout(view.unique_id()).unwrap();
 
         // Fetch the bounding box from the computed layout.
@@ -165,6 +210,8 @@ impl<'a> PreRenderer<'a> {
                 should_animate_children,
                 &delayed_animation_for_children,
                 child_customizations,
+                replaced,
+                updated_in_place,
             );
             if request < descendants {
                 descendants = request;

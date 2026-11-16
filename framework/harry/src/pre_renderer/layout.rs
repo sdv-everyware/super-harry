@@ -23,7 +23,7 @@ use squoosh::drawable::bounds::Rect;
 use squoosh::drawable::drawable::Drawable;
 use squoosh::drawable::style::Style;
 use squoosh::view::SquooshView;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -41,6 +41,15 @@ pub struct DynamicLayout {
     measure_helper: Arc<Mutex<TextHelper>>,
     /// The size the root was laid out with.
     root_size: (f32, f32),
+    /// The next layout ID to give out.
+    next_layout_id: i32,
+    /// How often the layout manager computed this layout. It counts that in an i32 too
+    /// (`layout_state`), see `is_spent`.
+    computes: u64,
+    /// Whether two views of the tree have the same `unique_id` (two instances swapped with
+    /// one variant share the IDs of its views): `view_to_layout` knows one of them only, so
+    /// the layout cannot follow a tree that is updated in place (`update_subtrees`).
+    has_shared_ids: bool,
 }
 
 /// A struct to hold data needed to measure a view.
@@ -56,7 +65,137 @@ pub struct MeasurableView {
     subtree_customization: Option<Arc<RenderCustomizations>>,
 }
 
+/// A view whose subtree was built again in a tree that is updated in place, for
+/// `DynamicLayout::update_subtrees`.
+#[derive(Debug, Default)]
+pub struct UpdatedSubtree {
+    /// The `unique_id`s of the views the subtree lost: its former children that are not
+    /// kept, and what was below them.
+    pub lost: Vec<u32>,
+    /// The `unique_id`s of the children the view kept.
+    pub kept: HashSet<u32>,
+}
+
 const ROOT_LAYOUT_ID: i32 = 0;
+const INVALID_LAYOUT_ID: i32 = -1;
+
+/// Adds `view` and its subtree to the layout manager: `id` is the next layout ID to give
+/// out, `child_index` the place among the children of `parent_layout_id` (negative: the
+/// caller sets the children of the parent itself). `shared_ids` is set when a view has the
+/// `unique_id` of a view that is in the layout already.
+#[allow(clippy::too_many_arguments)]
+fn visit_layout(
+    view: &SquooshView,
+    manager: &mut LayoutManager,
+    id: &mut i32,
+    parent_layout_id: i32,
+    child_index: i32,
+    view_to_layout: &mut HashMap<u32, i32>,
+    layout_to_view: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
+    text_helper: &TextHelper,
+    shared_ids: &mut bool,
+) {
+    let my_id: i32 = *id;
+    *id += 1;
+
+    // Adds the given layout ID and the relevant data from the given View
+    // to the layout_to_view map.
+    fn add_to_map(
+        my_id: i32,
+        view: &SquooshView,
+        map: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
+        subtree_customization: Option<Arc<RenderCustomizations>>,
+    ) {
+        let map = &mut map.lock().expect("Failed to get access to layout map");
+        let name = view.node_name().to_string();
+        let drawable = view.drawable().clone();
+        let style = view.style().clone();
+        log::trace!("Assign my_id: {my_id} - unique_id: {} to name: {name}", view.unique_id());
+        map.insert(my_id, MeasurableView { name, drawable, style, subtree_customization });
+    }
+
+    // Store a mapping from View unique_id to layout id so we can look it up later
+    // Please ensure that we're inserting the customization where necessary.
+    log::trace!(
+        "Adding view with name {}, ID {}, as layout ID {} to layout",
+        view.node_name(),
+        view.unique_id(),
+        my_id
+    );
+    if view_to_layout.insert(view.unique_id(), my_id).is_some() {
+        *shared_ids = true;
+    }
+
+    match view.drawable() {
+        Drawable::Text { .. } | Drawable::StyledText { .. } => {
+            // Store a representation of the Text view in the layout
+            // map so it can be referenced in a measurement callback.
+            add_to_map(my_id, view, layout_to_view, text_helper.subtree_customization());
+
+            let native_layout = view.style().layout.clone();
+
+            // Errors are logged, but add_style always returns Ok(())
+            let _ = manager.add_style(
+                my_id,
+                parent_layout_id,
+                child_index,
+                native_layout,
+                view.node_name().to_string(),
+                true,
+                None,
+                None,
+            );
+        }
+        _ => {
+            // Add this View to the LayoutManager, but don't use the measurement
+            // function on it, as its size doesn't depend on its own content
+            // (though it may vary with the content of its children).
+            let native_layout = view.style().layout.clone();
+
+            let _ = manager.add_style(
+                my_id,
+                parent_layout_id,
+                child_index,
+                native_layout,
+                view.node_name().to_string(),
+                false,
+                None,
+                None,
+            );
+
+            let base_customizations = text_helper.base_customizations();
+            let view_customization = base_customizations.get(view.node_name());
+
+            // Visit the layouts of each of this container's children.
+            for (new_child_index, (child, child_customization)) in
+                get_customized_children(view, view_customization).enumerate()
+            {
+                // TODO(b/460154248): Optimization: Avoid recursive cloning of TextHelper.
+                // We clone here to avoid holding a mutable borrow on text_helper while
+                // iterating over children derived from it.
+                let mut child_text_helper = text_helper.clone();
+
+                // When a list item provides customization, override the global
+                // customization set.
+                if let Some(customizations) = child_customization {
+                    child_text_helper.enter_customized_subtree(customizations);
+                }
+
+                visit_layout(
+                    child,
+                    manager,
+                    id,
+                    my_id,
+                    new_child_index.try_into().unwrap(),
+                    view_to_layout,
+                    layout_to_view,
+                    &child_text_helper,
+                    shared_ids,
+                );
+            }
+        }
+    }
+}
 
 /// A helper to compute dynamic layouts using Design Compose LayoutManager (v0.25.0+)
 impl DynamicLayout {
@@ -90,131 +229,19 @@ impl DynamicLayout {
         // Create the LayoutManager using the measurement closure above.
         let mut layout_manager = LayoutManager::new(measure_func);
 
-        // Helper to add layouts to the manager.
-        #[allow(clippy::too_many_arguments)]
-        fn visit_layout(
-            view: &SquooshView,
-            manager: &mut LayoutManager,
-            id: &mut i32,
-            parent_layout_id: i32,
-            child_index: i32,
-            view_to_layout: &mut HashMap<u32, i32>,
-            layout_to_view: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
-            text_helper: &TextHelper,
-        ) {
-            let my_id: i32 = *id;
-            *id += 1;
-
-            // Adds the given layout ID and the relevant data from the given View
-            // to the layout_to_view map.
-            fn add_to_map(
-                my_id: i32,
-                view: &SquooshView,
-                map: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
-                subtree_customization: Option<Arc<RenderCustomizations>>,
-            ) {
-                let map = &mut map.lock().expect("Failed to get access to layout map");
-                let name = view.node_name().to_string();
-                let drawable = view.drawable().clone();
-                let style = view.style().clone();
-                log::trace!(
-                    "Assign my_id: {my_id} - unique_id: {} to name: {name}",
-                    view.unique_id()
-                );
-                map.insert(my_id, MeasurableView { name, drawable, style, subtree_customization });
-            }
-
-            // Store a mapping from View unique_id to layout id so we can look it up later
-            // Please ensure that we're inserting the customization where necessary.
-            log::trace!(
-                "Adding view with name {}, ID {}, as layout ID {} to layout",
-                view.node_name(),
-                view.unique_id(),
-                my_id
-            );
-            view_to_layout.insert(view.unique_id(), my_id);
-
-            match view.drawable() {
-                Drawable::Text { .. } | Drawable::StyledText { .. } => {
-                    // Store a representation of the Text view in the layout
-                    // map so it can be referenced in a measurement callback.
-                    add_to_map(my_id, view, layout_to_view, text_helper.subtree_customization());
-
-                    let native_layout = view.style().layout.clone();
-
-                    // Errors are logged, but add_style always returns Ok(())
-                    let _ = manager.add_style(
-                        my_id,
-                        parent_layout_id,
-                        child_index,
-                        native_layout,
-                        view.node_name().to_string(),
-                        true,
-                        None,
-                        None,
-                    );
-                }
-                _ => {
-                    // Add this View to the LayoutManager, but don't use the measurement
-                    // function on it, as its size doesn't depend on its own content
-                    // (though it may vary with the content of its children).
-                    let native_layout = view.style().layout.clone();
-
-                    let _ = manager.add_style(
-                        my_id,
-                        parent_layout_id,
-                        child_index,
-                        native_layout,
-                        view.node_name().to_string(),
-                        false,
-                        None,
-                        None,
-                    );
-
-                    let base_customizations = text_helper.base_customizations();
-                    let view_customization = base_customizations.get(view.node_name());
-
-                    // Visit the layouts of each of this container's children.
-                    for (new_child_index, (child, child_customization)) in
-                        get_customized_children(view, view_customization).enumerate()
-                    {
-                        // TODO(b/460154248): Optimization: Avoid recursive cloning of TextHelper.
-                        // We clone here to avoid holding a mutable borrow on text_helper while
-                        // iterating over children derived from it.
-                        let mut child_text_helper = text_helper.clone();
-
-                        // When a list item provides customization, override the global
-                        // customization set.
-                        if let Some(customizations) = child_customization {
-                            child_text_helper.enter_customized_subtree(customizations);
-                        }
-
-                        visit_layout(
-                            child,
-                            manager,
-                            id,
-                            my_id,
-                            new_child_index.try_into().unwrap(),
-                            view_to_layout,
-                            layout_to_view,
-                            &child_text_helper,
-                        );
-                    }
-                }
-            }
-        }
-
         // Start by visiting the root View.
-        const INVALID_LAYOUT_ID: i32 = -1;
+        let mut next_layout_id = ROOT_LAYOUT_ID;
+        let mut has_shared_ids = false;
         visit_layout(
             root,
             &mut layout_manager,
-            &mut ROOT_LAYOUT_ID.clone(),
+            &mut next_layout_id,
             INVALID_LAYOUT_ID,
             INVALID_LAYOUT_ID,
             &mut view_to_layout,
             &mut layout_to_view,
             &text_helper,
+            &mut has_shared_ids,
         );
 
         // Extract root dimensions to pass to layout manager.
@@ -237,7 +264,25 @@ impl DynamicLayout {
             layout_to_view,
             measure_helper,
             root_size: (root_width, root_height),
+            next_layout_id,
+            computes: 1,
+            has_shared_ids,
         }
+    }
+
+    /// Whether this layout has given out half the range of its layout IDs, or was computed
+    /// half as many times as an i32 counts: both only grow while a layout follows its tree
+    /// (`relayout_texts`, `update_subtrees`). A new layout (`compute`) starts both over,
+    /// long before an overflow would end the process.
+    pub(crate) fn is_spent(&self) -> bool {
+        const HALF: i32 = i32::MAX / 2;
+        self.next_layout_id > HALF || self.computes > HALF as u64
+    }
+
+    /// For tests: makes the layout spent (`is_spent`).
+    #[cfg(test)]
+    pub(crate) fn spend(&mut self) {
+        self.next_layout_id = i32::MAX / 2 + 1;
     }
 
     /// Lays the tree out again after only texts changed, in place: `changed` names the text
@@ -267,6 +312,143 @@ impl DynamicLayout {
         }
         let (width, height) = self.root_size;
         self.layout_manager.compute_node_layout_untracked(ROOT_LAYOUT_ID, width, height);
+        self.computes += 1;
+    }
+
+    /// Whether two views of the tree share a `unique_id`: the layout cannot follow such a
+    /// tree when it is updated in place (`update_subtrees`).
+    pub fn has_shared_ids(&self) -> bool {
+        self.has_shared_ids
+    }
+
+    /// Brings the layout in step with a tree that was updated in place (`updated` by
+    /// `unique_id`): a view the tree lost leaves the layout, a new one is added as `compute`
+    /// adds it, a kept one keeps its layout node, and the layout is computed again. Only
+    /// what changed and what depends on it is laid out, the rest of the layout is kept.
+    ///
+    /// `text_helper` carries the customizations of the frame, as for `compute`.
+    ///
+    /// Returns false when the layout cannot follow the tree: two views share a `unique_id`,
+    /// or `updated` names a view that is not in the layout. The layout must not be used
+    /// then, the caller computes a new one (`compute`).
+    pub fn update_subtrees(
+        &mut self,
+        root: &SquooshView,
+        updated: &HashMap<u32, UpdatedSubtree>,
+        text_helper: &TextHelper,
+    ) -> bool {
+        if self.has_shared_ids {
+            return false;
+        }
+        if let Ok(mut helper) = self.measure_helper.lock() {
+            *helper = text_helper.clone();
+        }
+        // The views the tree lost leave first: a new view may have the `unique_id` of one of
+        // them (a view swapped with a variant it had before).
+        for unique_id in updated.values().flat_map(|subtree| &subtree.lost) {
+            let Some(layout_id) = self.view_to_layout.remove(unique_id) else {
+                log::warn!("update_subtrees: no layout for the lost view {unique_id}");
+                return false;
+            };
+            if let Ok(mut map) = self.layout_to_view.lock() {
+                map.remove(&layout_id);
+            }
+            self.layout_manager.remove_view(layout_id, ROOT_LAYOUT_ID, false);
+        }
+        let mut left = updated.len();
+        let followed = self.update_visit(root, None, updated, text_helper, &mut left);
+        if !followed || left != 0 || self.has_shared_ids {
+            log::warn!(
+                "update_subtrees: the layout cannot follow the tree ({left} updated view(s) \
+                 not found, shared ids: {})",
+                self.has_shared_ids
+            );
+            return false;
+        }
+        let (width, height) = self.root_size;
+        self.layout_manager.compute_node_layout_untracked(ROOT_LAYOUT_ID, width, height);
+        self.computes += 1;
+        true
+    }
+
+    /// Looks for the views of `updated` in `view` and its subtree and brings the layout of
+    /// each in step with its new children. `scope` is the customizations of the list item
+    /// `view` is in, `left` counts the updated views not found yet. False when the layout
+    /// cannot follow the tree.
+    fn update_visit(
+        &mut self,
+        view: &SquooshView,
+        scope: Option<&RenderCustomizations>,
+        updated: &HashMap<u32, UpdatedSubtree>,
+        text_helper: &TextHelper,
+        left: &mut usize,
+    ) -> bool {
+        if *left == 0 {
+            return true;
+        }
+        let view_customization = text_helper.base_customizations().get(view.node_name());
+        let Some(subtree) = updated.get(&view.unique_id()) else {
+            for (child, child_customization) in get_customized_children(view, view_customization) {
+                let child_scope = child_customization.or(scope);
+                if !self.update_visit(child, child_scope, updated, text_helper, left) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        *left -= 1;
+        let Some(&layout_id) = self.view_to_layout.get(&view.unique_id()) else {
+            return false;
+        };
+        // A text is a leaf of the layout, measured by its content: it has no subtree to update.
+        if matches!(view.drawable(), Drawable::Text { .. } | Drawable::StyledText { .. }) {
+            return false;
+        }
+        // The view itself stays where it is in its parent, with the style it has now (another
+        // variant has another one).
+        let _ = self.layout_manager.add_style(
+            layout_id,
+            INVALID_LAYOUT_ID,
+            INVALID_LAYOUT_ID,
+            view.style().layout.clone(),
+            view.node_name().to_string(),
+            false,
+            None,
+            None,
+        );
+        let mut children = Vec::with_capacity(view.children().len());
+        for (child, child_customization) in get_customized_children(view, view_customization) {
+            let child_scope = child_customization.or(scope);
+            if subtree.kept.contains(&child.unique_id()) {
+                // A kept child keeps its layout node; a view inside it may be updated too.
+                let Some(&child_layout_id) = self.view_to_layout.get(&child.unique_id()) else {
+                    return false;
+                };
+                children.push(child_layout_id);
+                if !self.update_visit(child, child_scope, updated, text_helper, left) {
+                    return false;
+                }
+                continue;
+            }
+            let mut child_text_helper = text_helper.clone();
+            if let Some(customizations) = child_scope {
+                child_text_helper.enter_customized_subtree(customizations);
+            }
+            children.push(self.next_layout_id);
+            visit_layout(
+                child,
+                &mut self.layout_manager,
+                &mut self.next_layout_id,
+                layout_id,
+                INVALID_LAYOUT_ID,
+                &mut self.view_to_layout,
+                &mut self.layout_to_view,
+                &child_text_helper,
+                &mut self.has_shared_ids,
+            );
+        }
+        self.layout_manager.update_children(layout_id, &children);
+        true
     }
 
     fn create_measure_func(
@@ -345,6 +527,7 @@ impl DynamicLayout {
                 size.width as u32,
                 size.height as u32,
             );
+            self.computes += 1;
         }
     }
 
@@ -364,40 +547,10 @@ impl DynamicLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pre_renderer::test_utils::tests::MockLocalizedContentProvider;
-    use display_list::DisplayListAppearance;
-    use har_platform_api::looper::LayoutHelper;
+    use crate::pre_renderer::test_utils::tests::{
+        CharWidthLayoutHelper, MockLocalizedContentProvider,
+    };
     use squoosh::drawable::bounds::Size as DcSize;
-
-    /// Measures a text as 10 px per character, so the width tells which text was measured.
-    struct CharWidthLayoutHelper;
-
-    impl LayoutHelper for CharWidthLayoutHelper {
-        unsafe fn load_font(
-            &mut self,
-            _: Vec<har_platform_api::graphics::FontInfo>,
-            _: &'static [u8],
-        ) -> Result<(), har_platform_api::error::Error> {
-            Ok(())
-        }
-
-        fn loaded_fonts(
-            &self,
-        ) -> Result<
-            std::collections::HashSet<har_platform_api::graphics::FontInfo>,
-            har_platform_api::error::Error,
-        > {
-            Ok(std::collections::HashSet::new())
-        }
-
-        fn measure_appearance(
-            &self,
-            appearance: &DisplayListAppearance,
-        ) -> Result<Option<DcSize>, har_platform_api::error::Error> {
-            let DisplayListAppearance::Text { text, .. } = appearance else { return Ok(None) };
-            Ok(Some(DcSize::new(10.0 * text.chars().count() as f32, 20.0)))
-        }
-    }
 
     fn measure(subtree_customization: Option<Arc<RenderCustomizations>>) -> f32 {
         let text_helper = TextHelper::new(

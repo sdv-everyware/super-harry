@@ -14,12 +14,19 @@
  * limitations under the License.
  */
 
+use crate::design_tokens_and_variables::variable_resolution;
+use crate::design_tokens_and_variables::DesignTokensAndVariables;
+use crate::pre_render_cache::{same_list_item, StructuralChange};
+use crate::pre_renderer::layout::UpdatedSubtree;
 use crate::pre_renderer::PreRenderer;
-use customizations::render_customizations::{DisplayState, NodeSelector, RenderCustomizations};
+use customizations::render_customizations::{
+    DisplayState, ListItem, NodeSelector, RenderCustomizations,
+};
 use customizations::Customized;
 use dc_bundle::definition::NodeQuery;
 use squoosh::repository::SquooshVariantRepository;
 use squoosh::view::SquooshView;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 impl<'a> PreRenderer<'a> {
@@ -45,6 +52,12 @@ impl<'a> PreRenderer<'a> {
         squoosh_view: &mut SquooshView,
         new_uid_start: &mut u32,
     ) {
+        self.swap_with_variant_override(squoosh_view);
+        self.perform_overrides_after_swap(squoosh_view, new_uid_start);
+    }
+
+    /// Swaps a view with the variant its customization names, if it names one.
+    fn swap_with_variant_override(&self, squoosh_view: &mut SquooshView) {
         let view_customization = self.customizations.get(squoosh_view.node_name());
 
         if let Some(variant_name) = view_customization.get_override() {
@@ -70,82 +83,28 @@ impl<'a> PreRenderer<'a> {
                 );
             }
         }
+    }
 
+    /// The overrides of a view that follow its variant swap: its list items, the component
+    /// overrides of its subtree and the overrides of its children.
+    fn perform_overrides_after_swap(
+        &mut self,
+        squoosh_view: &mut SquooshView,
+        new_uid_start: &mut u32,
+    ) {
         // When a list customization was specified, clear the existing children and add the
         // listed nodes in the same order.
+        let customizations = self.customizations.clone();
+        let view_customization = customizations.get(squoosh_view.node_name());
         if let Some(list_customization) = view_customization.get_list_customization() {
             let mut current_children = squoosh_view.take_children();
             current_children.clear();
 
             for item in list_customization.items() {
-                let node_selector = item.node_selector();
-                let query_string = match node_selector {
-                    NodeSelector::None => continue,
-                    NodeSelector::Node { node_id } => NodeQuery::name(node_id).encode(),
-                    NodeSelector::ComponentWithVariant { component_id, variant_qualifier } => self
-                        .squoosh_repository
-                        .make_variant_query_string(variant_qualifier.clone(), component_id.clone()),
-                };
-
-                // Check if the node is in the repository.
-                // If not, try to lazy-load it from the document.
-                if self.squoosh_repository.get_squoosh_variant(&query_string).is_none() {
-                    // If we are looking for a specific node, try to find it directly.
-                    if let Some(view_proto) = self.doc.views.get(&query_string) {
-                        self.squoosh_repository.ingest_view(
-                            self.doc,
-                            view_proto,
-                            query_string.clone(),
-                            &self.customizations,
-                        );
-                    } else {
-                        // If we are looking for a component variant, the variant itself might not
-                        // be a top-level entry in doc.views (it's a child of the component set).
-                        // We need to find the component set and ingest it; that will ingest all its
-                        // variants.
-                        if let NodeSelector::ComponentWithVariant { component_id, .. } =
-                            node_selector
-                        {
-                            // Use the standard key for the repository.
-                            let component_set_key =
-                                NodeQuery::component_set(component_id.clone()).encode();
-                            // Use the helper to find the view in the doc (handling key variations).
-                            if let Some(component_set_view) =
-                                SquooshVariantRepository::find_component_set(self.doc, component_id)
-                            {
-                                self.squoosh_repository.ingest_view(
-                                    self.doc,
-                                    component_set_view,
-                                    component_set_key,
-                                    &self.customizations,
-                                );
-                            }
-                        }
-                    }
-                }
-
-                if let Some(view_to_clone) =
-                    self.squoosh_repository.get_squoosh_variant(&query_string)
+                if let Some(cloned_view) =
+                    self.clone_list_item(squoosh_view.node_name(), item, new_uid_start)
                 {
-                    let mut cloned_view = view_to_clone.clone();
-                    // Reassign new UIDs for the cloned node and its children.
-                    *new_uid_start = Self::bump_list_item_uid(&mut cloned_view, *new_uid_start);
-
-                    // Renaming is required for the animation system to correctly match list items
-                    // across frames. Using the parent list's node_name and the item's unique ID
-                    // ensures uniqueness across different lists and within the same list.
-                    let new_name =
-                        format!("{}@$List-{}", squoosh_view.node_name(), item.unique_id());
-                    cloned_view.set_node_name(new_name);
-
                     current_children.push(cloned_view);
-                } else {
-                    panic!(
-                        "Could not find node with selector {:?} for list customization \
-                         in view {:?}",
-                        node_selector,
-                        squoosh_view.node_name()
-                    );
                 }
             }
             squoosh_view.set_children(current_children);
@@ -158,6 +117,312 @@ impl<'a> PreRenderer<'a> {
         for child in squoosh_view.children_mut() {
             self.perform_overrides_recursive(child, new_uid_start);
         }
+    }
+
+    /// Clones the view a list item names for the list `list_name`, with unique IDs of its own
+    /// and the name the animation system knows the item by. None for an item that names no
+    /// view.
+    fn clone_list_item(
+        &mut self,
+        list_name: &str,
+        item: &ListItem,
+        new_uid_start: &mut u32,
+    ) -> Option<SquooshView> {
+        let node_selector = item.node_selector();
+        let query_string = match node_selector {
+            NodeSelector::None => return None,
+            NodeSelector::Node { node_id } => NodeQuery::name(node_id).encode(),
+            NodeSelector::ComponentWithVariant { component_id, variant_qualifier } => self
+                .squoosh_repository
+                .make_variant_query_string(variant_qualifier.clone(), component_id.clone()),
+        };
+
+        // Check if the node is in the repository.
+        // If not, try to lazy-load it from the document.
+        if self.squoosh_repository.get_squoosh_variant(&query_string).is_none() {
+            // If we are looking for a specific node, try to find it directly.
+            if let Some(view_proto) = self.doc.views.get(&query_string) {
+                self.squoosh_repository.ingest_view(
+                    self.doc,
+                    view_proto,
+                    query_string.clone(),
+                    &self.customizations,
+                );
+            } else {
+                // If we are looking for a component variant, the variant itself might not
+                // be a top-level entry in doc.views (it's a child of the component set).
+                // We need to find the component set and ingest it; that will ingest all its
+                // variants.
+                if let NodeSelector::ComponentWithVariant { component_id, .. } = node_selector {
+                    // Use the standard key for the repository.
+                    let component_set_key = NodeQuery::component_set(component_id.clone()).encode();
+                    // Use the helper to find the view in the doc (handling key variations).
+                    if let Some(component_set_view) =
+                        SquooshVariantRepository::find_component_set(self.doc, component_id)
+                    {
+                        self.squoosh_repository.ingest_view(
+                            self.doc,
+                            component_set_view,
+                            component_set_key,
+                            &self.customizations,
+                        );
+                    }
+                }
+            }
+        }
+
+        let Some(view_to_clone) = self.squoosh_repository.get_squoosh_variant(&query_string) else {
+            panic!(
+                "Could not find node with selector {:?} for list customization \
+                 in view {:?}",
+                node_selector, list_name
+            );
+        };
+        let mut cloned_view = view_to_clone.clone();
+        // Reassign new UIDs for the cloned node and its children.
+        *new_uid_start = Self::bump_list_item_uid(&mut cloned_view, *new_uid_start);
+
+        // Renaming is required for the animation system to correctly match list items
+        // across frames. Using the parent list's node_name and the item's unique ID
+        // ensures uniqueness across different lists and within the same list.
+        cloned_view.set_node_name(list_item_name(list_name, item));
+        Some(cloned_view)
+    }
+
+    /// Updates the resolved tree of the last frame in place: the subtree of every view that
+    /// `changes` names is built again, as `perform_overrides` and the variable resolution
+    /// build it in a new tree. The other views stay as they are, with their drawn state.
+    ///
+    /// # Arguments
+    ///
+    /// * `squoosh_view` - The resolved tree of the last frame.
+    /// * `changes` - The views to update, by name (`structural_changes`).
+    /// * `before` - The customizations the tree was built with.
+    /// * `design_tokens_and_variables` - The design tokens and variables of the tree.
+    /// * `new_uid_start` - The counter of `perform_overrides`, going on from the tree's last
+    ///   build.
+    pub(crate) fn update_overrides(
+        &mut self,
+        squoosh_view: &mut SquooshView,
+        changes: &HashMap<&str, StructuralChange>,
+        before: &RenderCustomizations,
+        design_tokens_and_variables: &DesignTokensAndVariables,
+        new_uid_start: &mut u32,
+    ) -> TreeUpdate {
+        let mut update = TreeUpdate::default();
+        let context = UpdateContext { changes, before, design_tokens_and_variables };
+        let customizations = self.customizations.clone();
+        self.update_overrides_recursive(
+            squoosh_view,
+            &context,
+            &customizations,
+            &HashMap::new(),
+            &mut Vec::new(),
+            new_uid_start,
+            &mut update,
+        );
+        update
+    }
+
+    /// Looks for the views to update in `view` and its subtree. `scope` is the customizations
+    /// `view` is looked up in as the animation pass looks it up (`animate_recursive`): the
+    /// frame's, or inside a list item the item's. `inherited_modes` are the explicit variable
+    /// modes of the views above it, `path` the child indices from the root to it.
+    #[allow(clippy::too_many_arguments)]
+    fn update_overrides_recursive(
+        &mut self,
+        view: &mut SquooshView,
+        context: &UpdateContext,
+        scope: &RenderCustomizations,
+        inherited_modes: &HashMap<String, String>,
+        path: &mut Vec<usize>,
+        new_uid_start: &mut u32,
+        update: &mut TreeUpdate,
+    ) {
+        // The children the walk goes on into: all of them, or those a list kept. What was
+        // built again is complete.
+        let mut kept = None;
+        match context.changes.get(view.node_name()) {
+            Some(StructuralChange::Variant) => {
+                update.paths.push(path.clone());
+                self.rebuild_with_variant(view, context, inherited_modes, new_uid_start, update);
+                return;
+            }
+            Some(StructuralChange::List) => {
+                update.paths.push(path.clone());
+                kept = Some(self.rebuild_list_items(
+                    view,
+                    context,
+                    scope,
+                    inherited_modes,
+                    new_uid_start,
+                    update,
+                ));
+            }
+            None => {}
+        }
+        if view.children().is_empty() {
+            return;
+        }
+        let own_modes;
+        let modes = if view.explicit_variable_modes().is_empty() {
+            inherited_modes
+        } else {
+            own_modes = with_modes(inherited_modes, view.explicit_variable_modes());
+            &own_modes
+        };
+        // The children of a list are its items, each with its own customizations, found as
+        // the animation pass finds them.
+        let view_customization = scope.get(view.node_name());
+        let items = view_customization
+            .get_list_customization()
+            .map(|list_customization| list_customization.items());
+        for (index, child) in view.children_mut().enumerate() {
+            if kept.as_ref().is_some_and(|kept: &HashSet<u32>| !kept.contains(&child.unique_id())) {
+                continue;
+            }
+            let child_scope = items
+                .and_then(|items| items.get(index))
+                .map(|list_item| list_item.render_customization())
+                .unwrap_or(scope);
+            path.push(index);
+            self.update_overrides_recursive(
+                child,
+                context,
+                child_scope,
+                modes,
+                path,
+                new_uid_start,
+                update,
+            );
+            path.pop();
+        }
+    }
+
+    /// Builds the subtree of a view again that is swapped with another variant.
+    fn rebuild_with_variant(
+        &mut self,
+        view: &mut SquooshView,
+        context: &UpdateContext,
+        inherited_modes: &HashMap<String, String>,
+        new_uid_start: &mut u32,
+        update: &mut TreeUpdate,
+    ) {
+        // The view alone takes the place of the view: the swap keeps of it what a view of a
+        // new tree keeps (its place in its parent, its identity), the rest is the variant. It
+        // starts with the drawn state of a new view; the view it was is its previous view.
+        let children = view.take_children();
+        let mut alone = view.clone();
+        alone.reset_drawn_state();
+        view.set_children(children);
+        let previous = std::mem::replace(view, alone);
+
+        self.swap_with_variant_override(view);
+        self.perform_overrides_after_swap(view, new_uid_start);
+        self.resolve_variables_in_subtree(view, context, inherited_modes);
+
+        let mut lost = Vec::new();
+        for child in previous.children() {
+            collect_unique_ids(child, &mut lost);
+        }
+        update.layout.insert(view.unique_id(), UpdatedSubtree { lost, kept: HashSet::new() });
+        update.previous.insert(view.unique_id(), previous);
+    }
+
+    /// Gives a view the children of its list customization. A child whose list item did not
+    /// change is kept, with its drawn state; the others are cloned, overridden and resolved
+    /// as in a new tree. Returns the `unique_id`s of the children kept.
+    fn rebuild_list_items(
+        &mut self,
+        view: &mut SquooshView,
+        context: &UpdateContext,
+        scope: &RenderCustomizations,
+        inherited_modes: &HashMap<String, String>,
+        new_uid_start: &mut u32,
+        update: &mut TreeUpdate,
+    ) -> HashSet<u32> {
+        let customizations = self.customizations.clone();
+        let view_customization = customizations.get(view.node_name());
+        let items = view_customization
+            .get_list_customization()
+            .map(|list_customization| list_customization.items().as_slice())
+            .unwrap_or_default();
+
+        let mut old_children: Vec<Option<SquooshView>> =
+            view.take_children().into_iter().map(Some).collect();
+        // The view as the last frame drew it, for the animation pass: with the children the
+        // view loses, see below. The list itself starts with the drawn state of a new view, as
+        // in a tree built again.
+        let mut previous = view.clone();
+        view.reset_drawn_state();
+
+        // A list whose change starts an animation animates every child from the view it
+        // replaces: no child is kept then, each has a previous view of its own.
+        let reusable = if view.animates_changes(scope.get(view.node_name())) {
+            HashMap::new()
+        } else {
+            reusable_children(view.node_name(), context.before, items, &old_children)
+        };
+
+        let mut children = Vec::with_capacity(items.len());
+        let mut kept = HashSet::new();
+        let mut is_new = Vec::with_capacity(items.len());
+        for item in items {
+            let reused =
+                reusable.get(item.unique_id()).and_then(|index| old_children[*index].take());
+            if let Some(child) = reused {
+                kept.insert(child.unique_id());
+                children.push(child);
+                is_new.push(false);
+            } else if let Some(child) = self.clone_list_item(view.node_name(), item, new_uid_start)
+            {
+                children.push(child);
+                is_new.push(true);
+            }
+        }
+        view.set_children(children);
+
+        // What the overrides pass does to the children of a list in a new tree: the component
+        // overrides of the list's subtree, then the overrides of each child; then the
+        // variables, with the modes of the list itself.
+        let modes = with_modes(inherited_modes, view.explicit_variable_modes());
+        for (child, is_new) in view.children_mut().zip(is_new) {
+            if !is_new {
+                continue;
+            }
+            self.apply_component_overrides(child);
+            self.perform_overrides_recursive(child, new_uid_start);
+            self.resolve_variables_in_subtree(child, context, &modes);
+        }
+
+        let lost_children: Vec<SquooshView> = old_children.into_iter().flatten().collect();
+        let mut lost = Vec::new();
+        for child in &lost_children {
+            collect_unique_ids(child, &mut lost);
+        }
+        previous.set_children(lost_children);
+        update.layout.insert(view.unique_id(), UpdatedSubtree { lost, kept: kept.clone() });
+        update.previous.insert(view.unique_id(), previous);
+        kept
+    }
+
+    /// Resolves the variables of a subtree built again, as the tree's were resolved.
+    fn resolve_variables_in_subtree(
+        &self,
+        view: &mut SquooshView,
+        context: &UpdateContext,
+        inherited_modes: &HashMap<String, String>,
+    ) {
+        let variable_map =
+            self.doc.variable_map.as_ref().expect("Variable map missing from document");
+        variable_resolution::resolve_variables_in_subtree(
+            variable_map,
+            context.design_tokens_and_variables,
+            self.local_variable_collection.clone(),
+            inherited_modes,
+            view,
+        )
+        .expect("Error resolving variables in document");
     }
 
     fn apply_component_overrides(&self, squoosh_view: &mut SquooshView) {
@@ -207,6 +472,108 @@ impl<'a> PreRenderer<'a> {
 
         uid_start
     }
+}
+
+/// What `PreRenderer::update_overrides` did to the resolved tree, for the passes that follow.
+#[derive(Default)]
+pub(crate) struct TreeUpdate {
+    /// The views whose subtree was built again, by `unique_id`: what the layout has to add
+    /// and to drop (`DynamicLayout::update_subtrees`).
+    pub layout: HashMap<u32, UpdatedSubtree>,
+    /// The same views as the last frame drew them, each with the children it lost: the
+    /// previous views of this frame's animation pass.
+    pub previous: HashMap<u32, SquooshView>,
+    /// Where those views are: the child indices from the root to each (`view_at`). Their
+    /// subtrees get the bounds of the layout as a new tree gets them.
+    pub paths: Vec<Vec<usize>>,
+}
+
+/// The view at `path`, the child indices from `root` down.
+pub(crate) fn view_at<'v>(
+    root: &'v mut SquooshView,
+    path: &[usize],
+) -> Option<&'v mut SquooshView> {
+    let mut view = root;
+    for &index in path {
+        view = view.children_mut().nth(index)?;
+    }
+    Some(view)
+}
+
+/// What `PreRenderer::update_overrides` carries through the tree.
+struct UpdateContext<'a> {
+    changes: &'a HashMap<&'a str, StructuralChange>,
+    before: &'a RenderCustomizations,
+    design_tokens_and_variables: &'a DesignTokensAndVariables,
+}
+
+/// The explicit variable modes below a view: `inherited` from the views above it, with its
+/// `own` on top.
+fn with_modes(
+    inherited: &HashMap<String, String>,
+    own: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut modes = inherited.clone();
+    modes.extend(own.clone());
+    modes
+}
+
+/// The `unique_id`s of `view` and of the views below it.
+fn collect_unique_ids(view: &SquooshView, unique_ids: &mut Vec<u32>) {
+    unique_ids.push(view.unique_id());
+    for child in view.children() {
+        collect_unique_ids(child, unique_ids);
+    }
+}
+
+/// The children of the list `list_name` that stay when the list gets `items`: by the
+/// `unique_id` of the list item, the index of the child cloned for it in `children`. A child
+/// stays when its item is in the list as it was `before` (`same_list_item`).
+fn reusable_children<'a>(
+    list_name: &str,
+    before: &RenderCustomizations,
+    items: &'a [ListItem],
+    children: &[Option<SquooshView>],
+) -> HashMap<&'a str, usize> {
+    let mut reusable = HashMap::new();
+    let before = before.get(list_name);
+    let Some(before) = before.get_list_customization() else {
+        // The children are the design's, not items.
+        return reusable;
+    };
+    // An item that names no view has no child, yet the customizations of a child are those
+    // of the item at its index among all items (get_customized_children): with such an item
+    // in the list a kept child could have other customizations than in a tree built again.
+    if before.items().iter().chain(items).any(|item| *item.node_selector() == NodeSelector::None) {
+        return reusable;
+    }
+    // The children were cloned for the items that name a view, in their order.
+    let cloned: Vec<&ListItem> =
+        before.items().iter().filter(|item| *item.node_selector() != NodeSelector::None).collect();
+    if cloned.len() != children.len() {
+        return reusable;
+    }
+    let was: HashMap<&str, usize> =
+        cloned.iter().enumerate().map(|(index, item)| (item.unique_id(), index)).collect();
+    if was.len() != cloned.len() {
+        // Two items with one id: which child is whose is not known.
+        return reusable;
+    }
+    for item in items {
+        let Some(&index) = was.get(item.unique_id()) else { continue };
+        let is_the_child = children[index]
+            .as_ref()
+            .is_some_and(|child| child.node_name() == list_item_name(list_name, item));
+        if is_the_child && same_list_item(cloned[index], item) {
+            reusable.insert(item.unique_id(), index);
+        }
+    }
+    reusable
+}
+
+/// The name of the view cloned for `item` of the list `list_name`.
+fn list_item_name(list_name: &str, item: &ListItem) -> String {
+    format!("{}@$List-{}", list_name, item.unique_id())
 }
 
 /// Sets the texts of `customizations` in a resolved tree in place, as the overrides pass sets

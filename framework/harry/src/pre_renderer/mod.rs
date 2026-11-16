@@ -22,11 +22,14 @@ mod overrides;
 pub(crate) mod pass_timing;
 #[cfg(test)]
 mod test_utils;
+#[cfg(test)]
+mod update_tests;
 
 use crate::design_tokens_and_variables::local_variable_collection::LocalVariableCollection;
 use crate::design_tokens_and_variables::DesignTokensAndVariables;
 use crate::pre_render_cache::{
-    customization_hashes, hash_local_variable_collection, PreRenderCache,
+    customization_hashes, hash_local_variable_collection, structural_changes, PreRenderCache,
+    StructuralChange,
 };
 use crate::pre_renderer::layout::DynamicLayout;
 use crate::text_helper::TextHelper;
@@ -38,6 +41,7 @@ use display_list::DisplayList;
 use har_platform_api::i18n::api::LocalizedContentProvider;
 use har_platform_api::looper::LayoutHelper;
 use squoosh::repository::SquooshVariantRepository;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -149,12 +153,25 @@ impl<'a> PreRenderer<'a> {
         // NodeQuery::name(id).encode() returns the string key used in the repository.
         let current_root_key = NodeQuery::name(root_node_name).encode();
 
-        let reuse_resolved_tree = pre_render_cache.tree.is_some()
-            && pre_render_cache.last_structural_layout_hash == current_structural_layout_hash
+        // The tree of the last frame is this frame's but for the structural customizations.
+        let same_tree_inputs = pre_render_cache.tree.is_some()
             && pre_render_cache.last_tokens == *design_tokens_and_variables
             && pre_render_cache.last_local_variable_collection_hash
                 == current_local_variable_collection_hash
             && pre_render_cache.last_root_node_id == current_root_key;
+        let reuse_resolved_tree = same_tree_inputs
+            && pre_render_cache.last_structural_layout_hash == current_structural_layout_hash;
+
+        // The nodes whose subtrees are built again in the tree of the last frame, when its
+        // structural customizations differ from this frame's only in the variant or the list
+        // items of some nodes. None: the tree is reused as it is, or built again.
+        let customizations = self.customizations.clone();
+        let changes = if same_tree_inputs && !reuse_resolved_tree {
+            Self::changes_in_place(pre_render_cache, &customizations)
+        } else {
+            None
+        };
+        let keep_tree = reuse_resolved_tree || changes.is_some();
 
         // Texts whose content changed since the tree was built: set in place below and laid
         // out again where they are, the tree and the rest of the layout are kept.
@@ -162,12 +179,31 @@ impl<'a> PreRenderer<'a> {
         // The tree of the previous frame, when this frame builds a new one: the animations
         // running in it move to the new tree (PASS 4). A reused tree carries its own.
         let mut previous_tree = None;
-        if reuse_resolved_tree {
+        // What a tree updated in place lost and got, for the layout and the animations.
+        let mut tree_update = overrides::TreeUpdate::default();
+        if keep_tree {
             log::trace!("*** Cache Hit: Reusing the tree ***");
-            // Safe unwrap: reuse_resolved_tree checked is_some(). The frame works on the tree
+            // Safe unwrap: same_tree_inputs checked is_some(). The frame works on the tree
             // itself, no copy: a frame writes only its drawn state (layout params, drawn
             // style, animations), the resolved design and texts stay.
             squoosh_view = pre_render_cache.tree.take().unwrap();
+            if let (Some(changes), Some(before)) =
+                (&changes, pre_render_cache.last_customizations.clone())
+            {
+                log::trace!("*** Updating {} subtree(s) in place ***", changes.len());
+                tree_update = self.update_overrides(
+                    &mut squoosh_view,
+                    changes,
+                    &before,
+                    design_tokens_and_variables,
+                    &mut pre_render_cache.next_list_item_uid,
+                );
+                pre_render_cache.last_structural_layout_hash = current_structural_layout_hash;
+                timer.tree_updated(
+                    tree_update.layout.len(),
+                    tree_update.layout.values().map(|subtree| subtree.lost.len()).sum(),
+                );
+            }
             if pre_render_cache.last_content_hash != hashes.content {
                 log::trace!("*** Texts changed: set in place ***");
                 changed_texts = overrides::set_texts(&mut squoosh_view, &self.customizations);
@@ -175,6 +211,10 @@ impl<'a> PreRenderer<'a> {
             }
         } else {
             log::trace!("*** Cache Miss: Rebuilding resolved tree ***");
+            #[cfg(test)]
+            {
+                pre_render_cache.trees_built += 1;
+            }
             let other_cause = if pre_render_cache.tree.is_none() {
                 Some("the first frame of this tree")
             } else if pre_render_cache.last_root_node_id != current_root_key {
@@ -224,6 +264,7 @@ impl<'a> PreRenderer<'a> {
             const CLONE_LISTVIEW_START_UID: u32 = 100000u32;
             let mut start_uid = CLONE_LISTVIEW_START_UID;
             self.perform_overrides(&mut squoosh_view, &mut start_uid);
+            pre_render_cache.next_list_item_uid = start_uid;
 
             // PASS 2: Resolve all variables.
             log::trace!("*** Variables ***");
@@ -248,9 +289,7 @@ impl<'a> PreRenderer<'a> {
         }
 
         pre_render_cache.last_display_hash = current_display_hash;
-        if pass_timing::keeps_last_customizations() {
-            pre_render_cache.last_customizations = Some(self.customizations.clone());
-        }
+        pre_render_cache.last_customizations = Some(self.customizations.clone());
         timer.mark(pass_timing::Pass::Resolve);
 
         // PASS 3: Compute the layout.
@@ -264,28 +303,45 @@ impl<'a> PreRenderer<'a> {
             (500.0, 500.0)
         };
 
-        let reuse_layout = reuse_resolved_tree
-            && pre_render_cache.cached_layout.is_some()
+        // A spent layout (DynamicLayout::is_spent) is computed anew, also for a kept tree.
+        let reuse_layout = keep_tree
+            && pre_render_cache.cached_layout.as_ref().is_some_and(|layout| !layout.is_spent())
             && (pre_render_cache.last_root_width - root_width).abs() < f32::EPSILON
             && (pre_render_cache.last_root_height - root_height).abs() < f32::EPSILON;
 
         let texts_relaid = reuse_layout && !changed_texts.is_empty();
+        let subtrees_updated = reuse_layout && !tree_update.layout.is_empty();
         let mut layout_is_new = false;
-        let dynamic_layout = if texts_relaid {
-            log::trace!("*** Cache Hit: Laying the changed texts out again ***");
+        let dynamic_layout = if texts_relaid || subtrees_updated {
+            log::trace!("*** Cache Hit: Laying out again what changed ***");
             // Safe unwrap: is_some checked above.
             let layout = pre_render_cache.cached_layout.as_mut().unwrap();
-            match Arc::get_mut(layout) {
+            // The layout follows the tree: the subtrees built again first, then the texts
+            // (a changed text may be in one of them).
+            let followed = match Arc::get_mut(layout) {
                 Some(layout) => {
-                    layout.relayout_texts(&changed_texts, &self.text_helper);
-                    pre_render_cache.cached_layout.as_ref().unwrap()
+                    let followed = !subtrees_updated
+                        || layout.update_subtrees(
+                            &squoosh_view,
+                            &tree_update.layout,
+                            &self.text_helper,
+                        );
+                    if followed && texts_relaid {
+                        layout.relayout_texts(&changed_texts, &self.text_helper);
+                    }
+                    followed
                 }
                 None => {
                     log::warn!("the cached layout is shared, computing it again");
-                    layout_is_new = true;
-                    let layout = DynamicLayout::compute(&squoosh_view, &self.text_helper);
-                    pre_render_cache.cached_layout.insert(Arc::new(layout))
+                    false
                 }
+            };
+            if followed {
+                pre_render_cache.cached_layout.as_ref().unwrap()
+            } else {
+                layout_is_new = true;
+                let layout = DynamicLayout::compute(&squoosh_view, &self.text_helper);
+                pre_render_cache.cached_layout.insert(Arc::new(layout))
             }
         } else if reuse_layout {
             log::trace!("*** Cache Hit: Reusing Layout ***");
@@ -308,18 +364,33 @@ impl<'a> PreRenderer<'a> {
         // drawn gets them there on the frame it shows.
         if layout_is_new {
             dynamic_layout.apply_to_view(&mut squoosh_view);
+        } else {
+            // A subtree built again in the kept tree gets them as a new tree gets them, its
+            // views that are not drawn too: a transition that starts from one of them later
+            // starts where it was laid out.
+            for path in &tree_update.paths {
+                if let Some(view) = overrides::view_at(&mut squoosh_view, path) {
+                    dynamic_layout.apply_to_view(view);
+                }
+            }
         }
         timer.mark(pass_timing::Pass::Layout);
 
         // PASS 4: Animate.
         log::trace!("*** Animate ***");
         let root_opacity = squoosh_view.style().opacity;
-        let animation_request = self.animate(
+        // Every frame that keeps the tree although its structure changed, also when the
+        // change finds no view of the tree (a variant of a node only a closed sheet's other
+        // variant has): a tree built again would give every hidden view a new view's state.
+        let updated_in_place = changes.is_some();
+        let animation_request = self.animate_updated(
             &mut squoosh_view,
             dynamic_layout,
             root_opacity,
             previous_tree.as_mut(),
             false,
+            &mut tree_update.previous,
+            updated_in_place,
         );
         timer.mark(pass_timing::Pass::Animate);
 
@@ -341,8 +412,28 @@ impl<'a> PreRenderer<'a> {
         drop(previous_tree);
 
         timer.mark(pass_timing::Pass::Finish);
-        timer.finish(!reuse_resolved_tree, !reuse_layout, texts_relaid);
+        timer.finish(!keep_tree, layout_is_new, texts_relaid);
         (dl, next_update)
+    }
+
+    /// The nodes whose subtrees a frame with `customizations` builds again in the tree of the
+    /// last frame (`update_overrides`), by name. None when that tree cannot take the frame's
+    /// structural customizations in place: it is built again.
+    fn changes_in_place<'b>(
+        pre_render_cache: &PreRenderCache,
+        customizations: &'b RenderCustomizations,
+    ) -> Option<HashMap<&'b str, StructuralChange>> {
+        // New list items take their unique IDs from a counter; a tree built again starts it
+        // over.
+        const LAST_LIST_ITEM_UID: u32 = u32::MAX / 2;
+        // The layout follows an update by the unique IDs of the views.
+        let layout = pre_render_cache.cached_layout.as_ref()?;
+        if layout.has_shared_ids() || pre_render_cache.next_list_item_uid > LAST_LIST_ITEM_UID {
+            return None;
+        }
+        let before = pre_render_cache.last_customizations.as_deref()?;
+        // No difference found where the hashes differ: the tree is built again.
+        structural_changes(before, customizations).filter(|changes| !changes.is_empty())
     }
 }
 

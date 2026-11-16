@@ -23,9 +23,12 @@ pub mod tests {
     };
     use customizations::{AnimationOverride, Customized, ExternalImageContent, ImageContentData};
     use dc_bundle::design_compose_definition::DesignComposeDefinition;
+    use display_list::DisplayListAppearance;
     use har_platform_api::i18n::api::LocalizedContentProvider;
     use har_platform_api::i18n::locale::Locale;
     use har_platform_api::i18n::localized_resource::LocalizedResource;
+    use har_platform_api::looper::LayoutHelper;
+    use squoosh::drawable::bounds::Size as DcSize;
     use squoosh::overrides::{SquooshComponentInfo, SquooshComponentOverrides};
     use squoosh::repository::SquooshVariantRepository;
     use squoosh::view::{SquooshView, SquooshViewBuilder};
@@ -96,6 +99,36 @@ pub mod tests {
         }
         fn localize(&self, _locale: &Locale, _resource_name: &String) -> Option<LocalizedResource> {
             None
+        }
+    }
+
+    /// Measures a text as 10 px per character, so the width tells which text was measured.
+    pub struct CharWidthLayoutHelper;
+
+    impl LayoutHelper for CharWidthLayoutHelper {
+        unsafe fn load_font(
+            &mut self,
+            _: Vec<har_platform_api::graphics::FontInfo>,
+            _: &'static [u8],
+        ) -> Result<(), har_platform_api::error::Error> {
+            Ok(())
+        }
+
+        fn loaded_fonts(
+            &self,
+        ) -> Result<
+            std::collections::HashSet<har_platform_api::graphics::FontInfo>,
+            har_platform_api::error::Error,
+        > {
+            Ok(std::collections::HashSet::new())
+        }
+
+        fn measure_appearance(
+            &self,
+            appearance: &DisplayListAppearance,
+        ) -> Result<Option<DcSize>, har_platform_api::error::Error> {
+            let DisplayListAppearance::Text { text, .. } = appearance else { return Ok(None) };
+            Ok(Some(DcSize::new(10.0 * text.chars().count() as f32, 20.0)))
         }
     }
 

@@ -1,4 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -24,8 +25,13 @@ use squoosh::view::SquooshView;
 ///   frame. A frame writes only that state (layout bounds, drawn styles, animations), never
 ///   the resolved design, so no frame copies the tree. This skips the tree traversal, the
 ///   copy and the variable lookups.
+/// - **Tree Update:** If only the structural customizations of some nodes differ (another
+///   variant, other list items), the subtrees of those nodes are built again in `tree` and
+///   the layout follows them; the rest of the tree and of the layout is kept. Any other
+///   difference builds a new tree.
 /// - **Animation State:** When a frame builds a new tree, the running animations of the old
-///   one move over (the old tree is the previous frame's state for that one frame).
+///   one move over (the old tree is the previous frame's state for that one frame). A
+///   subtree built again in place takes them from the subtree it replaces.
 #[derive(Clone, Default)]
 pub struct PreRenderCache {
     /// A hash of the `RenderCustomizations` that affect the structure or layout of the view tree.
@@ -70,10 +76,20 @@ pub struct PreRenderCache {
     /// The ID of the root node requested in the last frame.
     pub last_root_node_id: String,
 
-    /// The customizations of the last frame, kept only with the pass timing on
-    /// (`HAR_PASS_TIMING=1`): when a frame builds the tree again, the log says which node's
-    /// structural customizations changed and how.
+    /// The customizations of the last frame: a frame whose structural customizations differ
+    /// from them in a few nodes updates the tree in place (`structural_changes`), and with
+    /// the pass timing on (`HAR_PASS_TIMING=1`) the log says what made a frame build the
+    /// tree again.
     pub last_customizations: Option<Arc<RenderCustomizations>>,
+
+    /// The next `unique_id` for a view cloned for a list item. A tree built again starts
+    /// them over, a tree updated in place goes on from here.
+    pub(crate) next_list_item_uid: u32,
+
+    /// For tests: how many trees were built for this cache. A frame that reuses the tree or
+    /// updates it in place leaves the number as it is.
+    #[cfg(test)]
+    pub(crate) trees_built: u32,
 }
 
 /// The hashes of a set of customizations, see `customization_hashes`.
@@ -226,6 +242,96 @@ pub fn customization_hashes(customizations: &RenderCustomizations) -> Customizat
         display: display_hasher.finish(),
         content: content_hasher.finish(),
     }
+}
+
+/// How the structural customizations of a node changed between two frames, when the resolved
+/// tree can take the change in place (`structural_changes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StructuralChange {
+    /// The node is swapped with another variant; its list items follow the swap.
+    Variant,
+    /// The node has other list items.
+    List,
+}
+
+/// Whether two list items make the same views: the same item, cloned from the same node, with
+/// the same structural customizations (as `customization_hashes` hashes a list item).
+pub(crate) fn same_list_item(
+    before: &customizations::render_customizations::ListItem,
+    now: &customizations::render_customizations::ListItem,
+) -> bool {
+    before.unique_id() == now.unique_id()
+        && before.node_selector() == now.node_selector()
+        && customization_hashes(before.render_customization()).structural
+            == customization_hashes(now.render_customization()).structural
+}
+
+/// The structural customizations of a node that the resolved tree cannot take in place: that
+/// it has a text, its image, its external image, its size, that it is gone. As
+/// `customization_hashes` hashes them.
+fn fixed_structure(collection: &impl Customized) -> (bool, String, String, String, bool) {
+    let describe = |value: Option<String>| value.unwrap_or_default();
+    (
+        collection.get_text().is_some(),
+        describe(collection.get_image_content().map(|v| format!("{:?}", v))),
+        describe(collection.get_external_image_content().map(|v| format!("{:?}", v))),
+        describe(collection.get_node_size_override().map(|v| format!("{:?}", v))),
+        collection.get_display() == Some(customizations::render_customizations::DisplayState::Gone),
+    )
+}
+
+/// The nodes whose structural customizations differ between two frames, by name, when the
+/// resolved tree of the frame `before` can take every difference in place: a node is swapped
+/// with another variant, a node has other list items.
+///
+/// None when a difference is of another kind (a text, an image or a size that is new, gone or
+/// another one, a node that is gone or back, a variant or a list that a node has no more):
+/// the tree is built again. What counts as structural is what `customization_hashes` puts
+/// into the structural hash; the two are kept in step.
+pub(crate) fn structural_changes<'a>(
+    before: &RenderCustomizations,
+    now: &'a RenderCustomizations,
+) -> Option<HashMap<&'a str, StructuralChange>> {
+    let mut changes = HashMap::new();
+    for (key, is) in now.iter() {
+        let was = before.get(key);
+        if fixed_structure(&was) != fixed_structure(is) {
+            return None;
+        }
+        let variant_changed = match (was.get_override(), is.get_override()) {
+            (was, is) if was == is => false,
+            // The design's own views come back with a tree built again only.
+            (Some(_), None) => return None,
+            _ => true,
+        };
+        let list_changed = match (was.get_list_customization(), is.get_list_customization()) {
+            (None, None) => false,
+            (Some(was), Some(is)) => {
+                was.len() != is.len()
+                    || !was.items().iter().zip(is.items()).all(|(was, is)| same_list_item(was, is))
+            }
+            (Some(_), None) => return None,
+            (None, Some(_)) => true,
+        };
+        if variant_changed {
+            changes.insert(key.as_str(), StructuralChange::Variant);
+        } else if list_changed {
+            changes.insert(key.as_str(), StructuralChange::List);
+        }
+    }
+    // A node the frame before customized and this one does not.
+    for (key, was) in before.iter() {
+        if now.get(key).is_some() {
+            continue;
+        }
+        if was.get_override().is_some()
+            || was.get_list_customization().is_some()
+            || fixed_structure(was) != Default::default()
+        {
+            return None;
+        }
+    }
+    Some(changes)
 }
 
 /// Calculates a hash for the `LocalVariableCollection`.
@@ -475,5 +581,166 @@ mod tests {
         let (struct_b, disp_b) = compute_customization_hashes(&b);
         assert_eq!(struct_a, struct_b);
         assert_ne!(disp_a, disp_b);
+    }
+    /// A list of rows cloned from the component `Row`: (item id, variant).
+    fn rows_of(rows: &[(&str, &str)]) -> ListCustomization {
+        use customizations::render_customizations::{ListItem, NodeSelector};
+        ListCustomization::new(
+            rows.iter()
+                .map(|(id, variant)| {
+                    ListItem::new(
+                        id.to_string(),
+                        id.to_string(),
+                        NodeSelector::component_variant("Row", *variant),
+                        RenderCustomizations::new(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// The changes between two frames, and that they are in step with the structural hash:
+    /// the hashes differ exactly when there is a change or the tree must be built again.
+    fn changes(
+        before: &RenderCustomizations,
+        now: &RenderCustomizations,
+    ) -> Option<Vec<(String, StructuralChange)>> {
+        let found = structural_changes(before, now);
+        let same_hash =
+            customization_hashes(before).structural == customization_hashes(now).structural;
+        assert_eq!(
+            same_hash,
+            found.as_ref().is_some_and(|changes| changes.is_empty()),
+            "the structural hash and structural_changes disagree"
+        );
+        found.map(|changes| {
+            let mut changes: Vec<_> =
+                changes.into_iter().map(|(name, change)| (name.to_string(), change)).collect();
+            changes.sort_by(|a, b| a.0.cmp(&b.0));
+            changes
+        })
+    }
+
+    #[test]
+    fn test_structural_changes_names_the_nodes_with_another_variant_or_list() {
+        let mut before = RenderCustomizations::new();
+        before.set_override("panel", "step=a");
+        before.set_list_override("list", rows_of(&[("1", "state=default")]));
+        before.set_text_content("title", "a title");
+        before.set_opacity("panel", 1.0);
+        assert_eq!(changes(&before, &before.clone()), Some(vec![]));
+
+        // what does not change the structure
+        let mut now = before.clone();
+        now.set_text_content("title", "another title");
+        now.set_opacity("panel", 0.5);
+        now.set_visibility("list", false);
+        assert_eq!(changes(&before, &now), Some(vec![]));
+
+        let mut now = before.clone();
+        now.set_override("panel", "step=b");
+        assert_eq!(
+            changes(&before, &now),
+            Some(vec![("panel".to_string(), StructuralChange::Variant)])
+        );
+
+        // another item, another variant of an item, another order
+        for rows in [
+            vec![("1", "state=default"), ("2", "state=default")],
+            vec![("1", "state=selected")],
+            vec![("2", "state=default")],
+            vec![],
+        ] {
+            let mut now = before.clone();
+            now.set_list_override("list", rows_of(&rows));
+            assert_eq!(
+                changes(&before, &now),
+                Some(vec![("list".to_string(), StructuralChange::List)]),
+                "{rows:?}"
+            );
+        }
+
+        // a variant and a list that are new, one node with both: its list follows the swap
+        let mut now = before.clone();
+        now.set_override("other", "step=a");
+        now.set_list_override("other list", rows_of(&[]));
+        now.set_override("list", "kind=wide");
+        now.set_list_override("list", rows_of(&[]));
+        assert_eq!(
+            changes(&before, &now),
+            Some(vec![
+                ("list".to_string(), StructuralChange::Variant),
+                ("other".to_string(), StructuralChange::Variant),
+                ("other list".to_string(), StructuralChange::List),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_structural_changes_of_another_kind_build_the_tree_again() {
+        let mut before = RenderCustomizations::new();
+        before.set_override("panel", "step=a");
+        before.set_list_override("list", rows_of(&[("1", "state=default")]));
+        before.set_text_content("title", "a title");
+
+        let mut gone = before.clone();
+        gone.set_display("title", DisplayState::Gone);
+        assert_eq!(changes(&before, &gone), None, "a node that is gone");
+        assert_eq!(changes(&gone, &before), None, "a node that is back");
+
+        let mut text = before.clone();
+        text.set_text_content("caption", "a caption");
+        assert_eq!(changes(&before, &text), None, "a text that is new");
+        assert_eq!(changes(&text, &before), None, "a text that is no more");
+
+        let mut size = before.clone();
+        size.set_node_size_override("panel", NodeSizeOverride::new(Some(1.0), Some(1.0)));
+        assert_eq!(changes(&before, &size), None, "a size");
+
+        // the design's own views come back with a tree built again only
+        let mut no_variant = RenderCustomizations::new();
+        no_variant.set_list_override("list", rows_of(&[("1", "state=default")]));
+        no_variant.set_text_content("title", "a title");
+        assert_eq!(changes(&before, &no_variant), None, "a variant that is no more");
+
+        let mut no_list = RenderCustomizations::new();
+        no_list.set_override("panel", "step=a");
+        no_list.set_text_content("title", "a title");
+        assert_eq!(changes(&before, &no_list), None, "a list that is no more");
+
+        // a change that the tree takes in place, together with one that it does not
+        let mut both = gone.clone();
+        both.set_override("panel", "step=b");
+        assert_eq!(changes(&before, &both), None);
+    }
+
+    #[test]
+    fn test_structural_changes_inside_a_list_item_change_the_list() {
+        use customizations::render_customizations::{ListItem, NodeSelector};
+        let list = |text: Option<&str>, opacity: f32| {
+            let mut item = RenderCustomizations::new();
+            if let Some(text) = text {
+                item.set_text_content("label", text);
+            }
+            item.set_opacity("label", opacity);
+            let mut customizations = RenderCustomizations::new();
+            customizations.set_list_override(
+                "list",
+                ListCustomization::new(vec![ListItem::new(
+                    "1".to_string(),
+                    "1".to_string(),
+                    NodeSelector::simple_node("row"),
+                    item,
+                )]),
+            );
+            customizations
+        };
+        let before = list(Some("a"), 1.0);
+        assert_eq!(changes(&before, &list(Some("b"), 0.5)), Some(vec![]), "a text, an opacity");
+        assert_eq!(
+            changes(&before, &list(None, 1.0)),
+            Some(vec![("list".to_string(), StructuralChange::List)]),
+            "the item has no text any more: it is cloned again"
+        );
     }
 }

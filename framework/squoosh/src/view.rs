@@ -408,6 +408,14 @@ impl SquooshView {
         // The tree is reused from frame to frame: what the last frame decided for the children
         // does not carry over.
         self.should_animate_children = false;
+        // An animation that ended in the last frame is not taken into this one: a view kept
+        // from the last frame drops its own, as an ended one is not moved from a previous view
+        // below. Kept, its last value would stand in for the layout and the customizations of
+        // every later frame.
+        if self.running_animation.as_ref().is_some_and(|animation| !animation.is_animating()) {
+            log::trace!("Dropping the ended animation of {}.", &self.node_name);
+            self.running_animation = None;
+        }
         if let Some(ref mut previous_view) = previous_view {
             // This node has animations running already (a tree built this frame: the
             // animations live in the previous frame's tree).
@@ -439,9 +447,7 @@ impl SquooshView {
                 // don't apply it here.
                 let target_opacity = view_customization.get_opacity().unwrap_or(self.style.opacity);
 
-                let custom_animation = view_customization.get_animation_customization().cloned();
-                let animation_to_start =
-                    get_animation_spec(custom_animation.clone(), &self.default_animation_spec);
+                let animation_to_start = self.change_animation(view_customization);
 
                 if let Some(animation_to_start) = animation_to_start {
                     let target_backgrounds = self.style.background.clone();
@@ -714,6 +720,27 @@ impl SquooshView {
         self.drawn_version = next_drawn_version();
     }
 
+    /// Gives the view the drawn state of a view of a new tree: the initial parameters
+    /// (`SquooshViewParams::initial`), no animation, no drawn style, a new drawn version. A tree
+    /// updated in place gives it to the views a tree built again would build anew; the layout's
+    /// bounds follow (as on a new tree), the resolved style and the children stay.
+    pub fn reset_drawn_state(&mut self) {
+        self.layout_params = SquooshViewParams::initial(&self.style, &self.drawable);
+        self.running_animation = None;
+        self.should_animate_children = false;
+        self.update_request = UpdateRequest::None;
+        self.drawn_style = None;
+        self.bump_drawn_version();
+    }
+
+    /// `reset_drawn_state` for the view and every view of its subtree.
+    pub fn reset_drawn_state_recursive(&mut self) {
+        self.reset_drawn_state();
+        for child in self.children.iter_mut() {
+            child.reset_drawn_state_recursive();
+        }
+    }
+
     /// The style the view is drawn with: the resolved style with the customizations and the
     /// animation of the last `apply_customization`, the resolved style before any.
     pub fn drawn_style(&self) -> &Style {
@@ -851,6 +878,24 @@ impl SquooshView {
     /// This is used to animate children of a node that just had a variant change.
     pub fn should_animate_children(&self) -> bool {
         self.should_animate_children
+    }
+
+    /// Whether a change of this view's variant or of its list items starts an animation of
+    /// the view and of its children in `animate_changes`: the view has an animation spec,
+    /// from its customization or by default.
+    pub fn animates_changes(&self, view_customization: Option<&impl Customized>) -> bool {
+        self.change_animation(view_customization).is_some()
+    }
+
+    /// The animation `animate_changes` starts when this view's variant or list items change.
+    fn change_animation(
+        &self,
+        view_customization: Option<&impl Customized>,
+    ) -> Option<AnimationSpec> {
+        get_animation_spec(
+            view_customization.get_animation_customization().cloned(),
+            &self.default_animation_spec,
+        )
     }
 
     /// Sets the text content of the view if it is a text drawable.
@@ -1408,5 +1453,163 @@ mod tests {
             "Variant's Hidden overflow should not be overwritten by instance's default Visible \
                      override"
         );
+    }
+
+    #[test]
+    fn test_animates_changes_with_a_spec_only() {
+        use customizations::render_customizations::RenderCustomizations;
+        let name = "view";
+        let plain = SquooshViewBuilder::new().node_name(name.into()).build();
+        let with_default = SquooshViewBuilder::new()
+            .node_name(name.into())
+            .default_animation_spec(Some(create_custom_spec(100)))
+            .build();
+
+        let none = RenderCustomizations::new();
+        assert!(!plain.animates_changes(none.get(name)), "no spec at all");
+        assert!(with_default.animates_changes(none.get(name)), "the default spec");
+
+        let mut custom = RenderCustomizations::new();
+        custom.set_animation_override(name, AnimationOverride::Custom(create_custom_spec(50)));
+        assert!(plain.animates_changes(custom.get(name)), "the spec of the customization");
+
+        let mut disabled = RenderCustomizations::new();
+        disabled.set_animation_override(name, AnimationOverride::DisableAnimation);
+        assert!(!with_default.animates_changes(disabled.get(name)), "disabled by customization");
+    }
+
+    /// A view with a transition of 100 ms that moves it from x = 0 to x = 100.
+    fn moving_view(start: Instant) -> SquooshView {
+        moving_view_with(start, create_custom_spec(100))
+    }
+
+    /// A view that `spec` moves from x = 0 to x = 100.
+    fn moving_view_with(start: Instant, spec: AnimationSpec) -> SquooshView {
+        let params = |x: f32| {
+            SquooshViewParams::new(
+                Some(Rect::new(x, 0.0, 10.0, 10.0)),
+                None,
+                None,
+                Some(1.0),
+                None,
+                None,
+                None,
+            )
+        };
+        let mut view = SquooshViewBuilder::new().node_name("moving".into()).build();
+        view.running_animation =
+            Some(create_transition_animation(start, params(0.0), params(100.0), spec));
+        view
+    }
+
+    /// A frame on a view kept from the last frame; returns the x it is drawn at.
+    fn animate_kept(view: &mut SquooshView, now: Instant, layout_bounds: &Rect) -> f32 {
+        use customizations::render_customizations::RenderCustomizationCollection;
+        let customization: Option<&RenderCustomizationCollection> = None;
+        view.animate_changes(now, &mut None, false, customization, layout_bounds, &None);
+        view.apply_customization(customization, 1.0, layout_bounds);
+        view.layout_params().bounds().expect("drawn bounds").x
+    }
+
+    #[test]
+    fn test_kept_view_drops_its_ended_animation() {
+        let start = Instant::now();
+        let mut view = moving_view(start);
+        // the layout puts the view somewhere else than the animation ends
+        let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
+
+        let x = animate_kept(&mut view, start + Duration::from_millis(50), &layout_bounds);
+        assert_eq!(x, 50.0, "half way");
+
+        let x = animate_kept(&mut view, start + Duration::from_millis(200), &layout_bounds);
+        assert_eq!(x, 100.0, "the frame the animation ends in is drawn with its last value");
+
+        let x = animate_kept(&mut view, start + Duration::from_millis(300), &layout_bounds);
+        assert!(view.running_animation.is_none(), "the ended animation is gone");
+        assert_eq!(x, 300.0, "the next frame is drawn where the layout puts the view");
+    }
+
+    #[test]
+    fn test_a_reset_view_has_the_drawn_state_of_a_view_of_a_new_tree() {
+        let start = Instant::now();
+        let mut view = moving_view(start);
+        let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
+        animate_kept(&mut view, start + Duration::from_millis(50), &layout_bounds);
+        let drawn = view.drawn_version();
+
+        view.reset_drawn_state_recursive();
+        let new = SquooshViewParams::initial(view.style(), view.drawable());
+        assert!(view.running_animation.is_none(), "what ran in it is gone");
+        assert_eq!(view.layout_params().bounds(), None, "the layout gives the bounds again");
+        assert_eq!(view.layout_params().opacity, new.opacity, "opacity 0, as a new view");
+        assert_eq!(new.opacity, Some(0.0));
+        assert_ne!(view.drawn_version(), drawn, "a picture that holds it is recorded again");
+        assert_eq!(*view.update_request(), UpdateRequest::None);
+    }
+
+    #[test]
+    fn test_kept_view_keeps_an_endless_animation() {
+        let start = Instant::now();
+        let endless = AnimationSpec::new(
+            None,
+            Animations::Smooth(SmoothAnimation::new(
+                Duration::from_millis(100),
+                RepeatType::LoopForever,
+                Easing::Linear,
+            )),
+        );
+        let mut view = moving_view_with(start, endless);
+        let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
+        for ms in [50, 250, 1050] {
+            let x = animate_kept(&mut view, start + Duration::from_millis(ms), &layout_bounds);
+            assert!(view.running_animation.is_some(), "{ms} ms: the loop goes on");
+            assert!(x <= 100.0, "{ms} ms: drawn by the loop, not at the layout's 300");
+        }
+    }
+
+    #[test]
+    fn test_kept_view_keeps_an_animation_that_did_not_start_yet() {
+        let start = Instant::now();
+        let delayed = AnimationSpec::new(
+            Some(Duration::from_millis(500)),
+            Animations::Smooth(SmoothAnimation::new(
+                Duration::from_millis(100),
+                RepeatType::NoRepeat,
+                Easing::Linear,
+            )),
+        );
+        let mut view = moving_view_with(start, delayed);
+        let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
+
+        let x = animate_kept(&mut view, start + Duration::from_millis(200), &layout_bounds);
+        assert!(view.running_animation.is_some(), "waiting for its start");
+        assert_eq!(x, 0.0, "at its start value");
+
+        let x = animate_kept(&mut view, start + Duration::from_millis(550), &layout_bounds);
+        assert_eq!(x, 50.0, "half way, 50 ms after its start");
+    }
+
+    #[test]
+    fn test_view_of_a_new_tree_does_not_take_an_ended_animation() {
+        use customizations::render_customizations::RenderCustomizationCollection;
+        let start = Instant::now();
+        let mut previous = moving_view(start);
+        let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
+        animate_kept(&mut previous, start + Duration::from_millis(200), &layout_bounds);
+
+        // the same frame as the third one above, on a tree built again
+        let mut view = SquooshViewBuilder::new().node_name("moving".into()).build();
+        let customization: Option<&RenderCustomizationCollection> = None;
+        view.animate_changes(
+            start + Duration::from_millis(300),
+            &mut Some(&mut previous),
+            false,
+            customization,
+            &layout_bounds,
+            &None,
+        );
+        view.apply_customization(customization, 1.0, &layout_bounds);
+        assert!(view.running_animation.is_none());
+        assert_eq!(view.layout_params().bounds().unwrap().x, 300.0, "as the kept view");
     }
 }

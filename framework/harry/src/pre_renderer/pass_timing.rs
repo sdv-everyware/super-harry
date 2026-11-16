@@ -76,12 +76,20 @@ pub(crate) struct FrameTimer {
     start: Option<Instant>,
     last: Option<Instant>,
     passes: [Duration; PASSES],
+    /// The subtrees this frame built again in the kept tree, and the views they replaced.
+    updated: Option<(usize, usize)>,
 }
 
 impl FrameTimer {
     pub(crate) fn start() -> Self {
         let now = enabled().then(Instant::now);
-        Self { start: now, last: now, passes: [Duration::ZERO; PASSES] }
+        Self { start: now, last: now, passes: [Duration::ZERO; PASSES], updated: None }
+    }
+
+    /// The frame updated the kept tree in place: it built `subtrees` again, which replaced
+    /// `views_replaced` views.
+    pub(crate) fn tree_updated(&mut self, subtrees: usize, views_replaced: usize) {
+        self.updated = Some((subtrees, views_replaced));
     }
 
     /// Ends `pass`: the time since the previous mark is charged to it.
@@ -97,6 +105,23 @@ impl FrameTimer {
     pub(crate) fn finish(self, rebuilt: bool, relaid: bool, texts_relaid: bool) {
         let Some(start) = self.start else { return };
         let total = start.elapsed();
+        // A frame that built the tree again or updated it is rare and slow: said one by one.
+        if rebuilt || self.updated.is_some() {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            let passes = (0..PASSES)
+                .map(|i| format!("{} {:.1}", NAMES[i], ms(self.passes[i])))
+                .collect::<Vec<_>>()
+                .join(", ");
+            match self.updated {
+                Some((subtrees, views)) => log::info!(
+                    "pre-render tree updated in place: {subtrees} subtree(s) built again, \
+                     {views} view(s) replaced, {:.1} ms ({passes}; layout {})",
+                    ms(total),
+                    if relaid { "computed" } else { "updated" }
+                ),
+                None => log::info!("pre-render tree built again: {:.1} ms ({passes})", ms(total)),
+            }
+        }
         let Ok(mut s) = stats().lock() else { return };
         s.frames += 1;
         s.tree_rebuilds += rebuilt as u32;
@@ -270,12 +295,6 @@ pub(crate) fn frame_sent(entries: usize) {
     );
     let last_frame = s.last_frame;
     *s = ReducerStats { last_frame, ..ReducerStats::default() };
-}
-
-/// Whether the pre-renderer keeps the customizations of the last frame, to say what made it
-/// build its tree again (`log_rebuild_cause`): with timing on only.
-pub(crate) fn keeps_last_customizations() -> bool {
-    enabled()
 }
 
 /// What of a node's customizations makes harry build its tree again when it changes, each

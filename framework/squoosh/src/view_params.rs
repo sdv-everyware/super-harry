@@ -16,9 +16,11 @@
 
 use crate::drawable::bounds::Rect;
 use crate::drawable::bounds::Size;
+use crate::drawable::drawable::Drawable;
 use crate::drawable::shape::Shape;
 use crate::drawable::style::Background;
 use crate::drawable::style::Stroke;
+use crate::drawable::style::Style;
 use crate::transform::DecomposedMatrix2D;
 
 /// Defines all parameters on a View that can be animated.
@@ -62,6 +64,21 @@ impl SquooshViewParams {
         container_shape: Option<Shape>,
     ) -> Self {
         Self { bounds, view_size, transform, opacity, backgrounds, stroke, container_shape }
+    }
+
+    /// The parameters of a view of a new tree, before the layout and the first animation pass:
+    /// no bounds yet (the layout gives them), opacity 0 (the first pass animates or sets it),
+    /// the rest from `style` and `drawable`.
+    pub fn initial(style: &Style, drawable: &Drawable) -> Self {
+        Self::new(
+            None,
+            Some(style.node_size),
+            style.transform.as_ref().map(Into::into),
+            Some(0.0),
+            Some(style.background.clone()),
+            Some(style.stroke.clone()),
+            if let Drawable::Shape { shape, .. } = drawable { Some(shape.clone()) } else { None },
+        )
     }
 
     /// Creates a SquooshViewParams with no parameters set.

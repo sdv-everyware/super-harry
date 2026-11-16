@@ -37,20 +37,46 @@ pub fn resolve_variables(
     local_variable_collection: Option<LocalVariableCollection>,
     root_view: &mut SquooshView,
 ) -> Result<(), Error> {
+    resolve_variables_in_subtree(
+        variable_map,
+        design_tokens_and_variables,
+        local_variable_collection,
+        &HashMap::new(),
+        root_view,
+    )
+}
+
+/// Recursively resolves variables on a subtree of a SquooshView tree, as `resolve_variables`
+/// resolves them there when it is given the whole tree.
+///
+/// `inherited_modes` are the explicit variable modes of the views above `view`, from the root
+/// down (a view's own mode replaces the one of a view above it for the same collection).
+#[tracing::instrument(skip_all)]
+pub fn resolve_variables_in_subtree(
+    variable_map: &VariableMap,
+    design_tokens_and_variables: &DesignTokensAndVariables,
+    local_variable_collection: Option<LocalVariableCollection>,
+    inherited_modes: &HashMap<String, String>,
+    view: &mut SquooshView,
+) -> Result<(), Error> {
     let collection_name = design_tokens_and_variables
         .collection_name
         .as_ref()
         .and_then(|collection_name| variable_map.collection_ids_by_name.get(collection_name))
         .and_then(|collection_id| variable_map.collections_by_id.get(collection_id));
 
-    let info = VariableResolutionInfo::new(
+    let mut info = VariableResolutionInfo::new(
         collection_name,
         &design_tokens_and_variables.variable_mode,
         variable_map,
         local_variable_collection,
     );
+    // As `resolve_variables_recursive` takes the modes of a view on its way down.
+    if matches!(info.variable_mode, VariableMode::Default) {
+        info.variable_mode_overrides.extend(inherited_modes.clone());
+    }
 
-    resolve_variables_recursive(&info, root_view);
+    resolve_variables_recursive(&info, view);
     Ok(())
 }
 
@@ -147,6 +173,7 @@ mod variable_resolution_tests {
     use crate::design_tokens_and_variables::testing::variable_map::DEFAULT_COLLECTION_LIGHT_MODE_ID;
     use crate::design_tokens_and_variables::testing::variable_map::LIGHT_MODE_NAME;
     use crate::design_tokens_and_variables::variable_resolution::resolve_variables;
+    use crate::design_tokens_and_variables::variable_resolution::resolve_variables_in_subtree;
     use crate::design_tokens_and_variables::DesignTokensAndVariables;
     use crate::design_tokens_and_variables::VariableMode;
     use crate::design_tokens_and_variables::VariableSource;
@@ -666,5 +693,65 @@ mod variable_resolution_tests {
 
         // Fallback to hot pink as per implementation logic for missing local var
         assert_eq!(root_view.style().background[0], Background::Solid(DcColor::hot_pink().into()));
+    }
+    #[test]
+    fn resolve_variables_in_subtree_takes_the_modes_of_the_views_above() {
+        let font_weight_variable_id = "font_weight_id";
+        let variables = vec![Variable {
+            id: font_weight_variable_id.to_string(),
+            variable_collection_id: DEFAULT_COLLECTION_ID.to_string(),
+            values_by_mode: Some(VariableValueMap {
+                values_by_mode: HashMap::from([
+                    (
+                        DEFAULT_COLLECTION_LIGHT_MODE_ID.to_string(),
+                        VariableValue { Value: Some(Value::Number(20.0)), ..Default::default() },
+                    ),
+                    (
+                        DEFAULT_COLLECTION_DARK_MODE_ID.to_string(),
+                        VariableValue { Value: Some(Value::Number(40.0)), ..Default::default() },
+                    ),
+                ]),
+                ..Default::default()
+            })
+            .into(),
+            ..testing::variables::irrelevant_variable_values()
+        }];
+        let variable_map = testing::variable_map::default_variable_map_with_variables(variables);
+        let tokens = DesignTokensAndVariables {
+            variable_source: VariableSource::Remote,
+            collection_name: None,
+            variable_mode: VariableMode::Default,
+        };
+        let child = || {
+            create_builder("child")
+                .style(Style { font_weight: 15.0, ..Default::default() })
+                .variable_bindings(vec![VariableBinding {
+                    var_id: font_weight_variable_id.to_string(),
+                    target_field: BindingTarget::FontWeight,
+                }])
+                .build()
+        };
+        // a frame in the dark mode of the collection, with the child in it
+        let dark = HashMap::from([(
+            DEFAULT_COLLECTION_ID.to_string(),
+            DEFAULT_COLLECTION_DARK_MODE_ID.to_string(),
+        )]);
+        let mut root_view = create_builder("root_view")
+            .explicit_variable_modes(dark.clone())
+            .children(vec![child()])
+            .build();
+        resolve_variables(&variable_map, &tokens, None, &mut root_view).unwrap();
+        let in_the_tree = root_view.children()[0].style().font_weight;
+        assert_eq!(in_the_tree, 40.0, "the child takes the mode of the frame it is in");
+
+        // the child alone, with the modes of the views above it
+        let mut alone = child();
+        resolve_variables_in_subtree(&variable_map, &tokens, None, &dark, &mut alone).unwrap();
+        assert_eq!(alone.style().font_weight, in_the_tree, "as in the whole tree");
+
+        let mut without = child();
+        resolve_variables_in_subtree(&variable_map, &tokens, None, &HashMap::new(), &mut without)
+            .unwrap();
+        assert_eq!(without.style().font_weight, 20.0, "no mode above: the default mode");
     }
 }

@@ -145,15 +145,7 @@ fn squoosh_recursive(
     }
 
     // Initialize with empty bounds. Layout will be applied later.
-    let params = SquooshViewParams::new(
-        None, // Bounds
-        Some(style.node_size),
-        style.transform.as_ref().map(Into::into),
-        Some(0.0), // Initial opacity 0.0 (will be animated/updated)
-        Some(style.background.clone()),
-        Some(style.stroke.clone()),
-        if let Drawable::Shape { shape, .. } = &drawable { Some(shape.clone()) } else { None },
-    );
+    let params = SquooshViewParams::initial(&style, &drawable);
 
     // Prepare the list metadata (if any).
     let list_data = view_customization
