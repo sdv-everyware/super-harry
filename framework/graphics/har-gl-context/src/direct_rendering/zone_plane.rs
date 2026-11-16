@@ -305,7 +305,9 @@ impl MergedCommit for DashboardFlip {
 pub(crate) fn enable() {
     let mut state = lock();
     if state.no_z_order {
-        warn!("zone plane: off, the display's plane has no zpos above 0; zones are drawn as textures");
+        warn!(
+            "zone plane: off, the display's plane has no zpos above 0; zones are drawn as textures"
+        );
         return;
     }
     if state.owner.is_none() {
@@ -422,8 +424,17 @@ pub(crate) fn import(buffer: &ClientBuffer<'_>) -> Result<Arc<KmsFb>, String> {
     }
     drop(device);
     let fb = fb.map_err(|e| format!("AddFB2: {e}"))?;
-    debug!("zone plane: client buffer {}x{} {format:?} as framebuffer {fb:?}", buffer.width, buffer.height);
-    Ok(Arc::new(KmsFb { gbm, fb, width: buffer.width, height: buffer.height, fourcc: buffer.fourcc }))
+    debug!(
+        "zone plane: client buffer {}x{} {format:?} as framebuffer {fb:?}",
+        buffer.width, buffer.height
+    );
+    Ok(Arc::new(KmsFb {
+        gbm,
+        fb,
+        width: buffer.width,
+        height: buffer.height,
+        fourcc: buffer.fourcc,
+    }))
 }
 
 /// Picks a free plane that takes `fb` at the zone's rect (TEST_ONLY), and puts the zone on it.
@@ -451,7 +462,10 @@ pub(crate) fn activate(tag: &str, fb: &KmsFb) -> bool {
             true
         }
         None => {
-            warn!("zone plane {tag}: no plane takes a {}x{} buffer at {rect:?}; drawn as a texture", fb.width, fb.height);
+            warn!(
+                "zone plane {tag}: no plane takes a {}x{} buffer at {rect:?}; drawn as a texture",
+                fb.width, fb.height
+            );
             zone.mode = Mode::Failed;
             false
         }
@@ -640,7 +654,15 @@ impl State {
         for (tag, zone) in &mut self.zones {
             let Some((handle, props)) = zone.plane else { continue };
             if zone.disable {
-                add_plane(req, owner, handle, &props, None, ScreenRect { x: 0, y: 0, width: 0, height: 0 }, None);
+                add_plane(
+                    req,
+                    owner,
+                    handle,
+                    &props,
+                    None,
+                    ScreenRect { x: 0, y: 0, width: 0, height: 0 },
+                    None,
+                );
                 self.in_commit.push(tag.clone());
                 continue;
             }
@@ -713,7 +735,11 @@ pub(crate) fn pump() -> Vec<String> {
     }
     let mut out_fence_64: u64 = !0;
     if let Some(prop) = out_fence_ptr {
-        req.add_property(crtc, prop, property::Value::UnsignedRange(&mut out_fence_64 as *mut u64 as u64));
+        req.add_property(
+            crtc,
+            prop,
+            property::Value::UnsignedRange(&mut out_fence_64 as *mut u64 as u64),
+        );
     }
     let result = match gbm.lock() {
         Ok(device) => device.atomic_commit(AtomicCommitFlags::NONBLOCK, req),

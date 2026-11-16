@@ -96,7 +96,13 @@ impl ImportedImage {
             )
         };
         let image = EGL
-            .create_image(display.as_egl_display(), no_context, EGL_LINUX_DMA_BUF_EXT, no_buffer, &attrs)
+            .create_image(
+                display.as_egl_display(),
+                no_context,
+                EGL_LINUX_DMA_BUF_EXT,
+                no_buffer,
+                &attrs,
+            )
             .map_err(HarGlError::prefixed_with("Failed to import client dmabuf as EGLImage"))?;
         debug!(
             "imported client buffer {}x{} fourcc 0x{:08x} modifier 0x{:x} as {:?}",
@@ -224,7 +230,11 @@ impl ZoneImage {
         let egl_display = image.display.as_egl_display();
         let raw_fd = fd.into_raw_fd();
         // ownership passes to EGL when the sync is created
-        let attrs = [EGL_SYNC_NATIVE_FENCE_FD_ANDROID, raw_fd as khronos_egl::Attrib, khronos_egl::ATTRIB_NONE];
+        let attrs = [
+            EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+            raw_fd as khronos_egl::Attrib,
+            khronos_egl::ATTRIB_NONE,
+        ];
         // SAFETY: the fd is valid; attrs is well formed.
         match unsafe { EGL.create_sync(egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, &attrs) } {
             Ok(sync) => {
@@ -254,7 +264,8 @@ impl ZoneImage {
         let egl_display = image.display.as_egl_display();
         // SAFETY: attrs is a terminated list; a context is current (checked above).
         let sync = unsafe {
-            EGL.create_sync(egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, &[khronos_egl::ATTRIB_NONE]).ok()?
+            EGL.create_sync(egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, &[khronos_egl::ATTRIB_NONE])
+                .ok()?
         };
         // SAFETY: a context is current; the fence enters the command stream with the flush.
         unsafe { gl::Flush() };
@@ -323,7 +334,9 @@ impl ExternalImage for ZoneImage {
             }
             // once per process: the renderer's error repeats in every frame
             static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| warn!("zone {}: GL error 0x{stale:X} was pending before the binding", self.tag));
+            LOGGED.call_once(|| {
+                warn!("zone {}: GL error 0x{stale:X} was pending before the binding", self.tag)
+            });
         }
         match &self.backing {
             Backing::Image(image) => {
@@ -428,8 +441,7 @@ mod tests {
     /// nothing.
     fn frame(acquire: Option<OwnedFd>) -> ZoneImage {
         let (release_tx, _) = channel();
-        let backing =
-            Backing::Pixels { data: vec![0; 16], stride: 8, fourcc: DRM_FOURCC_ABGR8888 };
+        let backing = Backing::Pixels { data: vec![0; 16], stride: 8, fourcc: DRM_FOURCC_ABGR8888 };
         ZoneImage::new("#zone/test".to_string(), 2, 2, backing, acquire, 0, release_tx)
     }
 
