@@ -134,11 +134,15 @@ pub(crate) struct ReleaseNote {
     pub defer: bool,
 }
 
+/// How many pending GL errors a binding reads away before it goes on (a context keeps one flag
+/// per error kind, so a handful is all there can be).
+const MAX_PENDING_GL_ERRORS: usize = 16;
+
 /// What backs a presented frame.
 pub(crate) enum Backing {
     /// A client dmabuf imported as an EGLImage: zero copy.
     Image(Arc<ImportedImage>),
-    /// Pixels copied out of a wl_shm buffer (Cuttlefish: no dmabuf import in the guest).
+    /// Pixels copied out of a wl_shm buffer (a client whose GPU cannot export dmabufs).
     /// Uploaded with glTexImage2D when bound. `fourcc` says the byte order.
     Pixels { data: Vec<u8>, stride: u32, fourcc: u32 },
 }
@@ -203,12 +207,10 @@ impl ZoneImage {
             return;
         };
         let egl_display = image.display.as_egl_display();
-        let attrs = [
-            EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
-            fd.into_raw_fd() as khronos_egl::Attrib, // ownership passes to EGL
-            khronos_egl::ATTRIB_NONE,
-        ];
-        // SAFETY: the fd is valid and now owned by EGL; attrs is well formed.
+        let raw_fd = fd.into_raw_fd();
+        // ownership passes to EGL when the sync is created
+        let attrs = [EGL_SYNC_NATIVE_FENCE_FD_ANDROID, raw_fd as khronos_egl::Attrib, khronos_egl::ATTRIB_NONE];
+        // SAFETY: the fd is valid; attrs is well formed.
         match unsafe { EGL.create_sync(egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, &attrs) } {
             Ok(sync) => {
                 if let Err(e) = EGL.wait_sync(egl_display, sync, 0) {
@@ -219,7 +221,11 @@ impl ZoneImage {
                     let _ = EGL.destroy_sync(egl_display, sync);
                 }
             }
-            Err(e) => warn!("cannot wrap client acquire fence: {e}"),
+            Err(e) => {
+                warn!("cannot wrap client acquire fence: {e}");
+                // SAFETY: EGL takes the fd only when it creates the sync; it is still ours.
+                drop(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+            }
         }
     }
 
@@ -293,14 +299,16 @@ impl ExternalImage for ZoneImage {
             .map_err(|e| ImageError::Msg(format!("zone {}: {e}", self.tag)))?;
         // glGetError is sticky: an error the renderer left earlier in the frame would be
         // reported below as this zone's. Only what the binding itself raises counts.
-        loop {
+        // Bounded: a lost context answers GL_CONTEXT_LOST to every call, for ever.
+        for _ in 0..MAX_PENDING_GL_ERRORS {
             // SAFETY: a context is current (trait contract).
             let stale = unsafe { gl::GetError() };
             if stale == gl::NO_ERROR {
                 break;
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| warn!("zone {}: GL error 0x{stale:X} was pending before the binding", self.tag));
+            // once per process: the renderer's error repeats in every frame
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| warn!("zone {}: GL error 0x{stale:X} was pending before the binding", self.tag));
         }
         match &self.backing {
             Backing::Image(image) => {

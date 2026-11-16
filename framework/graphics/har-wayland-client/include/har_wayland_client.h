@@ -113,7 +113,7 @@ int hwc_shm_supports(const hwc_connection* conn, uint32_t fourcc);
  * Creates a wl_shm buffer of `width` x `height` with the given DRM fourcc and row
  * stride in bytes, backed by anonymous shared memory the shim allocates. The
  * pixels are reachable through hwc_buffer_map until hwc_buffer_destroy. Used
- * when the GL driver cannot import dmabufs (Cuttlefish): the client renders
+ * when the GL driver cannot import dmabufs (a virtual GPU): the client renders
  * offscreen and copies the rows in. Row 0 is the top row.
  */
 hwc_buffer* hwc_shm_buffer_create(hwc_connection* conn, uint32_t width, uint32_t height,
