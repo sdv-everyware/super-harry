@@ -64,6 +64,12 @@ pub use direct_rendering::MergedCommit;
 pub use direct_rendering::ScanoutListener;
 pub use direct_rendering::ScanoutPlane;
 
+/// The DRM device a display is shown on when its parameters name none: the first card with
+/// connectors, or "/dev/dri/card0" (`DrmCard::default_display_path`).
+pub fn default_display_device() -> String {
+    DrmCard::default_display_path()
+}
+
 /// Returns a list of all displays (connectors) and their available information
 /// for the DRM device at the specified path (e.g., "/dev/dri/card0").
 pub fn get_available_displays(

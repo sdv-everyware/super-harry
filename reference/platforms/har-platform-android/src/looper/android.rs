@@ -594,12 +594,12 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             return Err(Error::Msg(format!("Display #{} already exists.", display_id)));
         }
 
+        // Without a path: the card that drives displays, card0 on most devices.
         let display_path = options
             .display_params
             .get("path")
             .cloned()
-            .unwrap_or("/dev/dri/card0".to_string())
-            .clone();
+            .unwrap_or_else(har_gl_context::default_display_device);
 
         let mut connector_interface = options
             .display_params
