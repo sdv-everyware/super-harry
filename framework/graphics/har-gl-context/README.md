@@ -59,6 +59,57 @@ focuses on:
   EGL pbuffers, often employed in headless environments for testing or batch
   processing where a physical display is not available.
 
+## Building Blocks
+
+These are the pieces that every context kind of this crate is made of, and that new
+kinds (for example a context that presents to a compositor) build on.
+
+- **One EGL display per native display** (`egl::display::Display`). EGL hands out one
+  EGLDisplay for all openings of a native display and does not count `eglInitialize`
+  calls, so the crate keeps one `Arc<Display>` per EGLDisplay handle: opening it again
+  shares it, the last user terminates it. `Display::from_ptr` and `from_egl_display`
+  wrap a handle that someone else opened, such as the one `Looper::get_egl_display`
+  returns: it shares the display if this crate opened it, and otherwise never
+  terminates it. Every context on a display uses the display's one config.
+- **GL entry points** (`load_gl_entry_points`). The `gl` crate keeps its function
+  pointers process-wide. They are loaded once, before the first context's first GL
+  call, and never again. Contexts call it on creation; code that calls GL needs nothing
+  else.
+- **Surfaceless context** (`egl::context::SurfacelessContext`). A GLES 3 context with no
+  EGL surface on a shared display, current after creation, released and destroyed on
+  drop. It has no framebuffer: its owner makes its own.
+- **One device per card** (`DefaultHarGlContextFactory::gbm_device`, `SharedGbmDevice`).
+  One DRM file descriptor and GBM device per card path, behind one lock, shared by every
+  KMS context on the card and by code that commits planes on it.
+- **Planes in the KMS flip** (`ScanoutListener`, set with `set_scanout_listener` before
+  the display is added). The first KMS context that comes up tells the listener its device, CRTC, plane, out fence property, mode size and
+  zpos. Each of its flips then takes the listener's lock (before the device lock), lets
+  the listener add properties to the atomic request, and tells it the outcome with a
+  copy of the out fence (or the retire fence).
+
+## Context Kinds
+
+A context is created from a `HarGlContextId` by `HarGlContextManager`, which asks the
+factory the first time an id is used and keeps the context until `remove_context`:
+
+| Id | Context | Draws into |
+|---|---|---|
+| `DirectRendering` | `HarDirectRenderingContext` | a draw framebuffer, blitted into three scanout buffers flipped with atomic KMS |
+| `Pbuffer` | `HarPbufferSurfaceContext` | an EGL pbuffer surface |
+
+To add a kind: an id type in `har_platform_api::graphics`, a variant of
+`HarGlContextId`, a `GlContextFactory` method (with a default that returns
+`GLContextError::NotFound`, so that other factories keep building), and its arm in
+`HarGlContextManager`. A kind behind a Cargo feature answers `NotFound` when the feature
+is off.
+
+Every kind keeps to the renderer's framebuffer contract: `make_current` binds the one
+framebuffer the context draws into and sets the viewport, and that framebuffer never
+changes while the context lives. The renderer wraps the framebuffer bound when it is
+sized (`Renderer::set_size`) and never asks again; after a resize the looper sizes the
+renderer again with the context current. A context that knows its size reports it with
+`GLContext::size`.
+
 ## Running Examples (Development/Testing)
 
 This crate includes examples demonstrating various rendering configurations. For
