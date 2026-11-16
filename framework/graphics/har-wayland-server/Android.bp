@@ -79,6 +79,34 @@ cc_test_host {
     },
 }
 
+// The tests again, with ASan's quarantine off (HWS_TEST_BUFFER_REUSE): freed memory comes back
+// at once, so that a new buffer can get the address of a destroyed one.
+cc_test_host {
+    name: "har_wayland_server_reuse_tests",
+    srcs: ["tests/har_wayland_server_test.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DHWS_TEST_BUFFER_REUSE",
+    ],
+    static_libs: ["libhar_wayland_server"],
+    shared_libs: [
+        "libwayland_client",
+        "liblog",
+    ],
+    generated_headers: [
+        "har_zone_client_protocol_headers",
+        "wayland_extension_client_protocol_headers",
+    ],
+    sanitize: {
+        address: true,
+    },
+    test_options: {
+        unit_test: true,
+    },
+}
+
 rust_bindgen {
     name: "libhar_wayland_server_bindgen",
     crate_name: "har_wayland_server_bindgen",

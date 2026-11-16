@@ -42,6 +42,14 @@ extern "C" const char* __lsan_default_suppressions() {
     return "leak:libwayland_client.so\n";
 }
 
+#ifdef HWS_TEST_BUFFER_REUSE
+// ASan holds freed memory back (its quarantine), so that a new buffer never gets the address of
+// a destroyed one. har_wayland_server_reuse_tests is built without it.
+extern "C" const char* __asan_default_options() {
+    return "quarantine_size_mb=0";
+}
+#endif
+
 namespace {
 
 constexpr char kDefaultTag[] = "#zone/default";
@@ -428,6 +436,44 @@ TEST_F(ServerTest, EveryBufferHasASerialOfItsOwn) {
     }
     EXPECT_LT(serials[0], serials[1]);
     EXPECT_LT(serials[1], serials[2]);
+}
+
+TEST_F(ServerTest, ABufferAtTheAddressOfADestroyedOneHasAnotherSerial) {
+#ifndef HWS_TEST_BUFFER_REUSE
+    GTEST_SKIP() << "an address comes back only without ASan's quarantine: see "
+                    "har_wayland_server_reuse_tests";
+#endif
+    Client* c = Connect();
+    wl_surface* surface = ZoneSurface(c, "#zone/a");
+    std::vector<std::pair<hws_buffer*, uint64_t>> seen;
+    for (int i = 0; i < 20; i++) {
+        ShmBuffer b;
+        MakeShmBuffer(c, 4, 4, &b);
+        wl_surface_attach(surface, b.buffer, 0, 0);
+        wl_surface_commit(surface);
+        ASSERT_TRUE(Roundtrip(c));
+        hws_buffer* address = nullptr;
+        uint64_t serial = 0;
+        for (const hws_event& e : TakeEvents()) {
+            if (e.type == HWS_EVENT_ZONE_COMMIT) {
+                address = e.buffer;
+                serial = e.buffer_serial;
+            }
+        }
+        ASSERT_NE(address, nullptr);
+        for (const auto& [old_address, old_serial] : seen) {
+            if (old_address == address) {
+                EXPECT_NE(old_serial, serial) << "a buffer at the address of a destroyed one";
+                return;
+            }
+        }
+        seen.emplace_back(address, serial);
+        // Destroyed and drained: the shim frees the buffer.
+        wl_buffer_destroy(b.buffer);
+        ASSERT_TRUE(Roundtrip(c));
+        TakeEvents();
+    }
+    FAIL() << "no buffer got the address of a destroyed one in 20 tries";
 }
 
 TEST_F(ServerTest, TheBufferInfoCarriesTheSerial) {
