@@ -719,12 +719,11 @@ unsafe impl GLContext for HarDirectRenderingContext {
             &mut retire_fence_fd_64,
         );
 
-        if let Err(e) = self
-            .gbm_device_ref
-            .lock()
-            .unwrap()
-            .atomic_commit(AtomicCommitFlags::NONBLOCK, atomic_req)
-        {
+        let committed = match self.gbm_device_ref.lock() {
+            Ok(device) => device.atomic_commit(AtomicCommitFlags::NONBLOCK, atomic_req),
+            Err(e) => Err(std::io::Error::other(format!("The device lock is poisoned: {}", e))),
+        };
+        if let Err(e) = committed {
             log::error!("Failed to swap buffers: {:?}", e);
             return false;
         }
@@ -802,7 +801,9 @@ impl Drop for HarDirectRenderingContext {
             Err(error) => log::error!("Failed to destroy OpenGL ES Context, {}", error),
         }
         for buf in &self.buffers {
-            EGL.destroy_image(egl_display, buf.egl_image).expect("Failed to destroy EGLImage");
+            if let Err(error) = EGL.destroy_image(egl_display, buf.egl_image) {
+                log::error!("Failed to destroy EGLImage, {}", error);
+            }
             match self.gbm_device_ref.lock() {
                 Ok(gbm_device) => {
                     // Destroy the framebuffer associated with this buffer.
