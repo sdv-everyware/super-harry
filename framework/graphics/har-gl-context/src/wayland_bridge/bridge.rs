@@ -1099,7 +1099,9 @@ mod tests {
         );
         // The looper gives it back once a newer frame replaces it, and the plane is off.
         drop(shown);
-        test_state::plane_switched_off(TAG, None);
+        let (fence, on_screen) = std::os::unix::net::UnixStream::pair().unwrap();
+        test_state::plane_switched_off(TAG, Some(fence.into()));
+        drop(on_screen);
         bridge.drain_releases(&release_rx);
         bridge.drain_deferred();
         assert_eq!(shim.released(), vec![(0x5000, false)]);
