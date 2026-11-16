@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use crate::egl::context::create_surfaceless_context;
+use crate::egl::context::SurfacelessContext;
 use crate::egl::display::Display;
 use crate::egl::error::gl_check_error;
 use crate::external_render_context::surface_pool::LocalSurface;
@@ -22,7 +22,6 @@ use crate::external_render_context::surface_pool::SharedSurface;
 use crate::external_render_context::surface_pool::SurfacePool;
 use crate::ErrorKind;
 use crate::HarGlError;
-use crate::EGL;
 use external_image::ExternalImage;
 use gl::types::GLuint;
 use std::collections::HashMap;
@@ -31,7 +30,6 @@ use std::sync::mpsc::channel;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::TryRecvError;
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -148,33 +146,13 @@ pub struct HarExternalRenderContext {
     /// Identifier for this context.
     context_id: HarExternalRenderContextId,
 
-    /// Display connection for the rendering context.
-    display: Arc<Display>,
-
-    /// The OpenGL ES rendering context.
-    context: khronos_egl::Context,
-
     /// Scenes that will be rendered by this context, keyed by the scene's tag.
     scenes: HashMap<String, ExternalScene>,
-}
 
-impl Drop for HarExternalRenderContext {
-    fn drop(&mut self) {
-        // Drop all scenes (and their SurfacePools) before destroying the context,
-        // so SurfacePool::drop can still use the context to clean up textures.
-        self.scenes.clear();
-
-        let egl_display = self.display.as_egl_display();
-
-        match EGL.make_current(egl_display, None, None, None) {
-            Ok(()) => {}
-            Err(error) => log::error!("Failed to clear current OpenGL ES context, {}", error),
-        }
-        match EGL.destroy_context(egl_display, self.context) {
-            Ok(()) => {}
-            Err(error) => log::error!("Failed to destroy OpenGL ES context, {}", error),
-        }
-    }
+    /// The OpenGL ES rendering context and its display. Released and destroyed when dropped.
+    /// Declared after `scenes`: the scenes and their surface pools are dropped first, while
+    /// the context still exists.
+    context: SurfacelessContext,
 }
 
 impl HarExternalRenderContext {
@@ -198,14 +176,10 @@ impl HarExternalRenderContext {
         };
         log::debug!("Opened display: {:?}", display);
 
-        let context = create_surfaceless_context(&display)
+        let context = SurfacelessContext::new(display)
             .map_err(HarGlError::prefixed_with("Failed to create OpenGL ES context"))?;
-        EGL.make_current(display.as_egl_display(), None, None, Some(context))
-            .map_err(HarGlError::prefixed_with("Failed to make context current"))?;
 
-        crate::load_gl_entry_points()?;
-
-        Ok(HarExternalRenderContext { context_id, display, context, scenes: HashMap::new() })
+        Ok(HarExternalRenderContext { context_id, scenes: HashMap::new(), context })
     }
 
     /// Initializes an OpenGL ES context from a raw EGLDisplay pointer.
@@ -240,8 +214,8 @@ impl HarExternalRenderContext {
         height: u32,
     ) -> Result<(), HarGlError> {
         let mut surface_pool = SurfacePool::new(
-            self.display.clone(),
-            self.context,
+            self.context.display().clone(),
+            self.context.egl_context(),
             width as usize,
             height as usize,
             SURFACE_COUNT,
@@ -281,8 +255,8 @@ impl HarExternalRenderContext {
     /// The caller must ensure that the context will not be used by any other
     /// thread while it is current on the calling thread.
     pub unsafe fn make_current(&mut self) -> Result<(), HarGlError> {
-        EGL.make_current(self.display.as_egl_display(), None, None, Some(self.context))?;
-        Ok(())
+        // SAFETY: The caller ensures that no other thread uses the context.
+        unsafe { self.context.make_current() }
     }
 
     /// Make the framebuffer associated with the given scene tag the current framebuffer
