@@ -94,6 +94,10 @@ pub struct ImpellerRenderer {
     dpi: f32,
     display_rotation: DisplayRotation,
     screenshot: Option<Vec<u8>>,
+    /// The external images that a display plane shows this frame (`ExternalImage::on_plane`):
+    /// drawn as transparent holes. A change of the set drops the kept pictures, so that the
+    /// ones with such an image are recorded again, with the hole or with the image.
+    holes: HashSet<String>,
     /// The framebuffer object that the surface wraps (`set_size`).
     framebuffer: gl::types::GLuint,
     /// The GL context. Boxed: Impeller holds a pointer to it (`get_gl_proc_address`), which
@@ -213,6 +217,7 @@ impl Default for ImpellerRenderer {
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::default(),
             screenshot: None,
+            holes: HashSet::new(),
             framebuffer: 0,
             context: Box::default(),
         }
@@ -262,6 +267,7 @@ impl ImpellerRenderer {
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::CW0,
             screenshot: None,
+            holes: HashSet::new(),
             framebuffer: 0,
             context: renderer_context,
         };
@@ -541,6 +547,29 @@ impl Renderer for ImpellerRenderer {
             return;
         };
 
+        // External images that a display plane can show learn where they are drawn, also when
+        // they are in a kept picture whose entries are skipped below. The ones on a plane are
+        // drawn as holes.
+        let mut holes = HashSet::new();
+        for entry in display_list {
+            let DisplayListAppearance::ExternalImage { tag, rect, .. } = &entry.appearance else {
+                continue;
+            };
+            let Some(backing) = self.resources.external_image_backing(tag) else {
+                continue;
+            };
+            let at = &entry.absolute_bounds;
+            backing.place(at.x, at.y, rect.width, rect.height);
+            if backing.on_plane() {
+                holes.insert(tag.clone());
+            }
+        }
+        if holes != self.holes {
+            log::info!("External images on display planes: {holes:?}");
+            self.pictures.clear();
+            self.holes = holes;
+        }
+
         let mut dlb = DisplayListBuilder::new(None);
 
         // Clear the surface.
@@ -796,6 +825,15 @@ impl Renderer for ImpellerRenderer {
                     }
                 }
                 DisplayListAppearance::ExternalImage { tag, rect, opacity } => {
+                    if self.holes.contains(tag) {
+                        // A plane under this one shows the image. The hole that lets it through
+                        // is drawn inside the node's clip, so rounded corners stay.
+                        let mut hole = Paint::new();
+                        hole.set_color(&ImpellerColor::from_rgba(0.0, 0.0, 0.0, 0.0));
+                        hole.set_blend_mode(ImpellerBlendMode::kImpellerBlendModeSource);
+                        dlb.draw_rect(&squoosh_rect_2_impeller(rect), &hole);
+                        continue;
+                    }
                     match self.resources.get_image(tag) {
                         Some(ref img) => {
                             log::trace!("Rendering external image: {:?}", tag);
