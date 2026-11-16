@@ -76,21 +76,27 @@ const DEFAULT_DPI: f32 = 160.0;
 /// This struct is responsible for initializing Impeller, handling window/surface
 /// resizing, loading assets (fonts, images), and rendering display lists
 /// using an OpenGL backend.
+///
+/// The fields are dropped in the order they are declared, after `Drop` made the GL context
+/// current: first everything that holds GL objects through Impeller, then Impeller's context,
+/// and the GL context last.
 pub struct ImpellerRenderer {
-    resources: Resources,
-    raw_image_storage: ResourceManager,
-    context: RendererGLContext,
-    impeller_context: Context,
     impeller_surface: Option<impeller::Surface>,
-    width: u32,
-    height: u32,
-    typography_context: impeller::TypographyContext,
     /// The pictures of the last frame, drawn again while their content is the same.
     pictures: pictures::PictureCache<impeller::DisplayList>,
+    resources: Resources,
+    raw_image_storage: ResourceManager,
+    typography_context: impeller::TypographyContext,
+    debug_actions: DebugActions,
+    impeller_context: Context,
+    width: u32,
+    height: u32,
     dpi: f32,
     display_rotation: DisplayRotation,
     screenshot: Option<Vec<u8>>,
-    debug_actions: DebugActions,
+    /// The GL context. Boxed: Impeller holds a pointer to it (`get_gl_proc_address`), which
+    /// must stay valid wherever the renderer moves.
+    context: Box<RendererGLContext>,
 }
 
 /// Callback function for Impeller to resolve OpenGL procedure addresses.
@@ -136,6 +142,13 @@ struct RendererGLContext {
     gl_context: Box<dyn GLContext>,
 }
 
+impl RendererGLContext {
+    /// The user data for `get_gl_proc_address`: a pointer to this context.
+    fn user_data(&self) -> *mut std::ffi::c_void {
+        self as *const RendererGLContext as *mut std::ffi::c_void
+    }
+}
+
 struct DefaultGLContext;
 // SAFETY: Dummy implementation for use in Default state.
 // - `resolve_symbol` is trivially safe as it always returns a null pointer, indicating
@@ -164,19 +177,19 @@ impl Default for RendererGLContext {
 impl Default for ImpellerRenderer {
     fn default() -> Self {
         Self {
+            impeller_surface: None,
+            pictures: pictures::PictureCache::default(),
             resources: Resources::default(),
             raw_image_storage: ResourceManager::default(),
-            context: RendererGLContext::default(),
+            typography_context: impeller::TypographyContext::default(),
+            debug_actions: DebugActions::default(),
             impeller_context: Context::default(),
-            impeller_surface: None,
             width: 0,
             height: 0,
-            typography_context: impeller::TypographyContext::default(),
-            pictures: pictures::PictureCache::default(),
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::default(),
             screenshot: None,
-            debug_actions: DebugActions::default(),
+            context: Box::default(),
         }
     }
 }
@@ -196,34 +209,36 @@ impl ImpellerRenderer {
         let gl_context_ref = &gl_context;
         gl::load_with(|name: &str| gl_context_ref.resolve_symbol(name));
 
-        let renderer_context = RendererGLContext { gl_context: Box::new(gl_context) };
-        let user_data = &renderer_context as *const RendererGLContext as *mut std::ffi::c_void;
+        // On the heap, so that the pointer Impeller keeps stays valid when the renderer moves.
+        let renderer_context = Box::new(RendererGLContext { gl_context: Box::new(gl_context) });
+        let user_data = renderer_context.user_data();
         let version = impeller::impeller::get_version();
 
         // # Safety: `get_gl_proc_address` is valid (implemented above) and
         // `user_data` is a C pointer to the Renderer's GLContext
         // implementation, which is used in the callback to actually look up GL
         // function pointers. We assume that Impeller will correctly pass the
-        // required GL symbol names and user data to the callback.
+        // required GL symbol names and user data to the callback. The renderer owns the
+        // box and drops it after Impeller's context.
         let context = unsafe {
             Context::create_open_gles(version, Some(get_gl_proc_address), user_data)
                 .expect("Unable to create OpenGL ES context!")
         };
 
         let impeller = Self {
+            impeller_surface: None,
+            pictures: pictures::PictureCache::default(),
             resources: Resources::new(),
             raw_image_storage: ResourceManager::new(),
-            context: renderer_context,
+            typography_context: impeller::TypographyContext::new(),
+            debug_actions: DebugActions::new(),
             impeller_context: context,
-            impeller_surface: None,
             width: 0,
             height: 0,
-            typography_context: impeller::TypographyContext::new(),
-            pictures: pictures::PictureCache::default(),
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::CW0,
             screenshot: None,
-            debug_actions: DebugActions::new(),
+            context: renderer_context,
         };
         Ok(impeller)
     }
@@ -310,6 +325,19 @@ impl ImpellerRenderer {
             }
         });
         image
+    }
+}
+
+impl Drop for ImpellerRenderer {
+    fn drop(&mut self) {
+        // The fields drop after this, in declaration order. Impeller frees GL objects of this
+        // renderer's context, which may not be the current one: another display's renderer
+        // may have drawn last.
+        // SAFETY: A renderer is dropped on the thread that renders with it, where no other
+        // thread uses its context.
+        if let Err(e) = unsafe { self.context.gl_context.make_current() } {
+            log::error!("Dropping a renderer whose GL context cannot be made current: {:?}", e);
+        }
     }
 }
 
@@ -1292,6 +1320,68 @@ mod tests {
         // and we provide valid pointers here.
         let ptr = unsafe { get_gl_proc_address(name.as_ptr(), user_data) };
         assert!(ptr.is_null()); // Mock returns null
+    }
+
+    /// Counts the symbols it is asked for and the times it is made current.
+    struct CountingGLContext {
+        resolved: Arc<std::sync::atomic::AtomicUsize>,
+        current_made: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingGLContext {
+        fn new() -> Self {
+            Self { resolved: Arc::default(), current_made: Arc::default() }
+        }
+    }
+
+    // SAFETY: Nothing is resolved (null) and no GL is called.
+    unsafe impl GLContext for CountingGLContext {
+        fn resolve_symbol(&self, _name: &str) -> *const std::ffi::c_void {
+            self.resolved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::ptr::null()
+        }
+
+        unsafe fn make_current(&self) -> Result<(), har_platform_api::graphics::GLContextError> {
+            self.current_made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+
+        unsafe fn swap_buffers(&mut self) -> bool {
+            true
+        }
+
+        fn get_egl_display(&self) -> Option<HarGlDisplay> {
+            None
+        }
+    }
+
+    #[test]
+    fn test_impeller_reaches_the_gl_context_after_the_renderer_moved() {
+        let counting = CountingGLContext::new();
+        let resolved = counting.resolved.clone();
+        let context = Box::new(RendererGLContext { gl_context: Box::new(counting) });
+        let user_data = context.user_data();
+        // The renderer is built from its fields and returned: the box moves, its content
+        // stays where Impeller's pointer points.
+        let mut renderer = ImpellerRenderer::default();
+        renderer.context = context;
+        let moved = vec![renderer];
+
+        let name = std::ffi::CString::new("glGetString").unwrap();
+        // SAFETY: `user_data` points to the RendererGLContext that `moved` owns.
+        unsafe { get_gl_proc_address(name.as_ptr(), user_data) };
+        assert_eq!(resolved.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(moved);
+    }
+
+    #[test]
+    fn test_a_renderer_makes_its_context_current_before_it_drops() {
+        let counting = CountingGLContext::new();
+        let current_made = counting.current_made.clone();
+        let mut renderer = ImpellerRenderer::default();
+        renderer.context = Box::new(RendererGLContext { gl_context: Box::new(counting) });
+        drop(renderer);
+        assert_eq!(current_made.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]
