@@ -164,6 +164,12 @@ impl Resources {
         self.external_images.get(image_key).map(|e| &e.image)
     }
 
+    /// Whether the external image with this key has row 0 at the top (see
+    /// `ExternalImage::top_down`); false for internal images and unknown keys.
+    pub fn external_image_top_down(&self, image_key: &str) -> bool {
+        self.external_images.get(image_key).is_some_and(|e| e._backing.top_down())
+    }
+
     /// Replaces the backing data of an existing externally backed image.
     ///
     /// This enables updating of the texture image without copying pixel data.

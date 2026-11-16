@@ -807,9 +807,13 @@ impl Renderer for ImpellerRenderer {
 
                             dlb.save();
 
-                            // Flip the rectangle upside down before drawing.
-                            dlb.scale(1.0, -1.0);
-                            dlb.translate(0.0, -rect.height);
+                            // An image that GL rendered has row 0 at the bottom: it is drawn
+                            // upside down. One whose row 0 is the top (a Wayland client's
+                            // buffer) is drawn as it is.
+                            if !self.resources.external_image_top_down(tag) {
+                                dlb.scale(1.0, -1.0);
+                                dlb.translate(0.0, -rect.height);
+                            }
                             dlb.draw_texture_rect(
                                 &img.texture,
                                 &ImpellerRect {
@@ -1170,8 +1174,14 @@ impl Renderer for ImpellerRenderer {
             self.make_current().map_err(|e| HarError::Msg(e.to_string()))?;
         }
 
-        // Check the tag to see if the Image is already stored in resources.
-        if let Some(stored_image) = self.resources.get_external_image(&tag) {
+        // Check the tag to see if the Image is already stored in resources. A texture keeps
+        // the size it was made with: an image of another size (a zone's next client, a resized
+        // window) gets a new texture instead of being squeezed into the old one.
+        let stored_image = self
+            .resources
+            .get_external_image(&tag)
+            .filter(|stored| stored.width == width && stored.height == height);
+        if let Some(stored_image) = stored_image {
             log::trace!(
                 "Updating external image: {} {}x{}",
                 tag,
@@ -1213,6 +1223,10 @@ impl Renderer for ImpellerRenderer {
                     #[allow(clippy::arc_with_non_send_sync)]
                     let image =
                         Image { texture: Arc::new(texture), width, height, is_dirty: false };
+                    // A kept picture that draws the tag holds the old texture: recorded again.
+                    if self.resources.get_external_image(&tag).is_some() {
+                        self.pictures.clear();
+                    }
                     self.resources.add_external_image(tag, image, external_image);
                 } else {
                     log::error!("Failed to create texture for external image '{}'", tag);
