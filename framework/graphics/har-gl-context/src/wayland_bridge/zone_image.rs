@@ -110,6 +110,16 @@ impl ImportedImage {
     }
 }
 
+#[cfg(test)]
+impl ImportedImage {
+    /// An image of no buffer, for tests that never bind it.
+    pub(crate) fn for_test(display: Arc<Display>) -> ImportedImage {
+        // SAFETY: a null image is never bound; destroying it fails with an EGL error only.
+        let image = unsafe { khronos_egl::Image::from_ptr(ptr::null_mut()) };
+        ImportedImage { display, image }
+    }
+}
+
 impl Drop for ImportedImage {
     fn drop(&mut self) {
         // The image was created on this display and no ZoneImage references it any more
