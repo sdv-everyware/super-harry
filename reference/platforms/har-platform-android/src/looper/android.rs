@@ -32,6 +32,8 @@ use har_platform_api::looper::{
     UserInputDispatcher, ViewDescriptor, ViewDescriptors,
 };
 use har_platform_api::user_input::interactions::InteractionHelper;
+use har_platform_api::user_input::RawInputEventType;
+use har_platform_api::user_input::RawUserInputEvent;
 use har_platform_api::user_input::UserInputEvent;
 use har_platform_api::utils::channel_ext::IterAvailable;
 use har_types::color_format::ColorFormat;
@@ -81,6 +83,34 @@ pub struct LooperImpl<FactoryType: RendererHelper> {
     fps_monitor: FpsMonitor,
     last_view_descriptors: Option<ViewDescriptors>,
     render_complete_callback: Box<dyn Fn(RenderToken) + 'static>,
+    /// The touch sequences that belong to an external scene, by display and pointer.
+    scene_touches: HashMap<(DisplayId, u64), SceneTouch>,
+}
+
+/// A touch sequence that an external scene owns from its start to its end.
+struct SceneTouch {
+    /// The external renderer that draws the scene.
+    context_id: String,
+    tag: String,
+    /// The top left corner of the scene's node on the display when the sequence started: the
+    /// renderer gets the points relative to it.
+    origin: (f64, f64),
+}
+
+/// Where the last display list of a display draws an external image: the area in which a
+/// touch can start a sequence for its scene.
+struct SceneArea {
+    tag: String,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl SceneArea {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
 }
 
 struct DisplayContext {
@@ -90,10 +120,24 @@ struct DisplayContext {
     external_renderers: HashMap<String, ExternalRenderer>,
     external_scenes: Vec<ExternalScene>,
     interaction_helper: InteractionHelper,
+    /// The external images of the last display list, in paint order.
+    scene_areas: Vec<SceneArea>,
 }
 
 impl DisplayContext {
     fn update_ext_scene_visibility(&mut self, view: &ViewDescriptor) {
+        self.scene_areas = (view.display_list.iter())
+            .filter_map(|e| match &e.appearance {
+                DisplayListAppearance::ExternalImage { tag, rect, .. } => Some(SceneArea {
+                    tag: tag.to_string(),
+                    x: e.absolute_bounds.x,
+                    y: e.absolute_bounds.y,
+                    width: rect.width,
+                    height: rect.height,
+                }),
+                _ => None,
+            })
+            .collect();
         // Reduce the display list to a list of external image tags.
         let external_images: HashMap<String, _> = (view.display_list.iter())
             .filter_map(|e| match &e.appearance {
@@ -179,6 +223,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             fps_monitor: FpsMonitor::new("render"),
             last_view_descriptors: None,
             render_complete_callback: Box::new(on_frame_complete_callback),
+            scene_touches: HashMap::new(),
         };
         looper.add_display(options)?;
         Ok(looper)
@@ -467,7 +512,12 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                     continue;
                 }
                 if let LooperMessage::DispatchUserInputEvent(event) = looper_message {
-                    log::info!("Handling event: {event:?}");
+                    log::debug!("Handling event: {event:?}");
+                    if let UserInputEvent::RawUserInputEvent(raw) = &event {
+                        if self.route_to_scene(raw) {
+                            continue;
+                        }
+                    }
                     if let Some(event_listener) = &mut self.event_handler {
                         if let UserInputEvent::RawUserInputEvent(user_input) = event {
                             // Resolve and send the node id if any.
@@ -668,6 +718,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             external_renderers: HashMap::new(),
             external_scenes: vec![],
             interaction_helper: InteractionHelper::new(vec![]),
+            scene_areas: Vec::new(),
         };
         self.display_contexts.insert(display_id, display_context);
         Ok(())
@@ -704,6 +755,65 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
 }
 
 impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
+    /// Sends `event` to the external scene that owns its sequence, instead of to the app.
+    /// A touch that starts on a visible scene's node, and on no interactive node of the
+    /// document (a button drawn over the scene keeps its taps), starts a sequence of the
+    /// scene; the scene keeps it until it ends, wherever the finger goes. Returns whether
+    /// the event went to a scene.
+    fn route_to_scene(&mut self, event: &RawUserInputEvent) -> bool {
+        let key = (event.display_id, event.pointer_id.unwrap_or(0));
+        let Some(context) = self.display_contexts.get(&event.display_id) else {
+            return false;
+        };
+        if matches!(event.event_type, RawInputEventType::TouchStart | RawInputEventType::MouseDown)
+        {
+            // A start that went to the app ends what an earlier sequence left behind.
+            self.scene_touches.remove(&key);
+            if !context
+                .interaction_helper
+                .find_nodes_for_event(event.x as _, event.y as _)
+                .is_empty()
+            {
+                return false;
+            }
+            let Some(area) =
+                context.scene_areas.iter().find(|a| a.contains(event.x as f32, event.y as f32))
+            else {
+                return false;
+            };
+            let Some(scene) =
+                context.external_scenes.iter().find(|s| s.tag == area.tag && s.scene_visible)
+            else {
+                return false;
+            };
+            self.scene_touches.insert(
+                key,
+                SceneTouch {
+                    context_id: scene.context_id.clone(),
+                    tag: area.tag.clone(),
+                    origin: (area.x as f64, area.y as f64),
+                },
+            );
+        }
+        let Some(touch) = self.scene_touches.get(&key) else {
+            return false;
+        };
+        if let Some(renderer) = context.external_renderers.get(&touch.context_id) {
+            // A renderer that went away gets nothing; the sequence still ends here.
+            let _ = renderer.message_port.send(ExternalRendererMessage::Touch {
+                tag: touch.tag.clone(),
+                event_type: event.event_type.clone(),
+                pointer_id: key.1,
+                x: event.x - touch.origin.0,
+                y: event.y - touch.origin.1,
+            });
+        }
+        if matches!(event.event_type, RawInputEventType::TouchEnd | RawInputEventType::MouseUp) {
+            self.scene_touches.remove(&key);
+        }
+        true
+    }
+
     /// Creates, initializes, sizes and turns the renderer of a display whose context is
     /// current.
     fn create_renderer(

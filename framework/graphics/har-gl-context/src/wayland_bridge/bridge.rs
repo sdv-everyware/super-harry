@@ -403,6 +403,21 @@ impl Bridge {
                     }
                 }
                 Ok(ExternalRendererMessage::RenderStart) => {}
+                Ok(ExternalRendererMessage::Touch { tag, event_type, pointer_id, x, y }) => {
+                    use har_platform_api::user_input::RawInputEventType as T;
+                    let phase = match event_type {
+                        T::TouchStart | T::MouseDown => hws::HWS_TOUCH_DOWN,
+                        T::TouchMove | T::MouseMove => hws::HWS_TOUCH_MOTION,
+                        T::TouchEnd | T::MouseUp => hws::HWS_TOUCH_UP,
+                    };
+                    let now = self.now_ms();
+                    // wl_touch ids are int32; the evdev slot (or 0) fits.
+                    let id = pointer_id.min(i32::MAX as u64) as i32;
+                    for z in self.zones.values().filter(|z| z.tag == tag) {
+                        // SAFETY: zone pointers in `self.zones` are live until unbound.
+                        unsafe { hws::hws_zone_touch(z.ptr, phase, id, x, y, now) };
+                    }
+                }
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => return false,
             }
