@@ -15,6 +15,7 @@
  */
 
 use std::time::Duration;
+use std::time::Instant;
 
 use crate::latency_tokens::resolution_token::ResolveLatencyToken;
 use crate::monitoring::HarryLooperPerformanceReport;
@@ -47,6 +48,26 @@ impl Renderer {
     }
 }
 
+/// How long `HarPerformanceMonitor::time_to_first_frame` waits for the first frame when the
+/// caller gives no timeout.
+pub const DEFAULT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The time to first frame of a document on a renderer, a frame metric.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirstFrameTiming {
+    /// The document that was current when the frame was requested.
+    pub document_id: String,
+    /// The renderer that drew the frame.
+    pub renderer: Renderer,
+    /// The metric: the time from the monitor's start to the frame (`get_elapsed` when the
+    /// frame was rendered).
+    pub elapsed: Duration,
+    /// When the frame was rendered, on the monotonic clock. A caller that gets the timing
+    /// later gets the moment of the frame by subtracting `recorded_at.elapsed()` from a
+    /// reading of its own clock.
+    pub recorded_at: Instant,
+}
+
 /// Definition to monitor performance in the HAR Framework.
 pub trait HarPerformanceMonitor: Send + Sync {
     /// Creates a new token to measure latency and rendering rate for given renderer.
@@ -73,4 +94,24 @@ pub trait HarPerformanceMonitor: Send + Sync {
 
     /// Returns a performance report for the Harry Looper.
     fn looper_performance(&self) -> Result<HarryLooperPerformanceReport, MonitoringError>;
+
+    /// The time to first frame: the time from the monitor's start to the first frame of
+    /// `document_id` on `renderer`, or on any renderer when it is None.
+    ///
+    /// Waits for that frame when it was not rendered yet, and may be called before the
+    /// document is loaded. Fails when no such frame came within `timeout`, or
+    /// `DEFAULT_FIRST_FRAME_TIMEOUT` when it is None. Monitors that do not record first frames
+    /// fail at once.
+    fn time_to_first_frame(
+        &self,
+        document_id: &str,
+        renderer: Option<&Renderer>,
+        timeout: Option<Duration>,
+    ) -> Result<FirstFrameTiming, MonitoringError> {
+        let _ = (renderer, timeout);
+        Err(MonitoringError::from(format!(
+            "This monitor does not record first frames (document {})",
+            document_id
+        )))
+    }
 }

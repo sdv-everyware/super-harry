@@ -19,8 +19,10 @@ use protobuf::SpecialFields;
 use crate::event_rate::EventRateCounter;
 use crate::event_rate::Seconds;
 use crate::frame_time::FrameTimeAccumulator;
+use crate::har_performance_monitor::FirstFrameTiming;
 use crate::har_performance_monitor::HarPerformanceMonitor;
 use crate::har_performance_monitor::Renderer;
+use crate::har_performance_monitor::DEFAULT_FIRST_FRAME_TIMEOUT;
 use crate::latency_histogram::LatencyHistogram;
 use crate::latency_tokens::resolution_token::ResolveLatencyToken;
 use crate::monitoring::HarryLooperPerformanceReport;
@@ -29,8 +31,11 @@ use crate::monitoring_error::MonitoringError;
 use crate::time_provider::TimeProvider;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::time::Duration;
+use std::time::Instant;
 
 /// The number of seconds retained in Rate Counters. e.g. if looking at FPS for a renderer, this
 /// defines the longest duration we can get the average frame rate for.
@@ -46,6 +51,61 @@ pub struct DefaultPerformanceMonitor {
     current_document: RwLock<Option<String>>,
 
     action_processing_rate: EventRateCounter,
+
+    /// The time to first frame of each document and renderer so far, for `time_to_first_frame`.
+    first_frames: Arc<FirstFrames>,
+}
+
+/// The time to first frame of each document on each renderer, and the threads waiting for one.
+#[derive(Default)]
+struct FirstFrames {
+    frames: Mutex<Vec<FirstFrameTiming>>,
+    recorded: Condvar,
+}
+
+impl FirstFrames {
+    /// Adds a first frame and wakes the waiters. Called once per document and renderer, on
+    /// the thread that resolves the frame's token: it holds the lock only to push.
+    fn record(&self, frame: FirstFrameTiming) {
+        match self.frames.lock() {
+            Ok(mut frames) => {
+                frames.push(frame);
+                self.recorded.notify_all();
+            }
+            Err(e) => log::error!("First frame of {} not recorded: {}", frame.document_id, e),
+        }
+    }
+
+    /// Waits for the first frame of `document_id` (on `renderer`, if given) until `timeout`.
+    fn wait(
+        &self,
+        document_id: &str,
+        renderer: Option<&Renderer>,
+        timeout: Duration,
+    ) -> Result<FirstFrameTiming, MonitoringError> {
+        let deadline = Instant::now() + timeout;
+        // The lock is held from the check to the wait, and `record` pushes and notifies
+        // under it: a frame recorded in between cannot be missed.
+        let mut frames = self.frames.lock()?;
+        loop {
+            let found = frames.iter().find(|frame| {
+                frame.document_id == document_id && renderer.is_none_or(|r| *r == frame.renderer)
+            });
+            if let Some(frame) = found {
+                return Ok(frame.clone());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(MonitoringError::from(format!(
+                    "No first frame of document {} on {:?} within {:?}",
+                    document_id,
+                    renderer.map_or("any renderer".to_string(), |r| format!("{:?}", r)),
+                    timeout
+                )));
+            }
+            frames = self.recorded.wait_timeout(frames, deadline - now)?.0;
+        }
+    }
 }
 
 /// Grouping of metrics which are measured per renderer.
@@ -112,6 +172,7 @@ impl DefaultPerformanceMonitor {
                 Arc::clone(&time_provider),
                 RATE_RETAINED_SECONDS,
             )?,
+            first_frames: Arc::default(),
         })
     }
 
@@ -140,16 +201,24 @@ impl DefaultPerformanceMonitor {
 impl HarPerformanceMonitor for Arc<DefaultPerformanceMonitor> {
     fn rendering_token(&self, renderer: &Renderer) -> Result<ResolveLatencyToken, MonitoringError> {
         let metrics_ref = self.get_or_create_rendering_metrics(renderer)?;
-        let current_doc_id = self.current_document.read().unwrap().clone();
+        let current_doc_id = self.current_document.read()?.clone();
         let time_provider_ref = Arc::clone(&self.time_provider);
+        let first_frames = Arc::clone(&self.first_frames);
         Ok(ResolveLatencyToken::new(Arc::clone(&self.time_provider), move |latency| {
             if let Ok(mut first_frame_ref) = metrics_ref.first_frame_rendered_millis.write() {
                 if let Some(current_doc_id) = &current_doc_id {
                     if !first_frame_ref.contains_key(current_doc_id.as_str()) {
                         let renderer = format!("{:?}", metrics_ref.renderer);
                         let doc = current_doc_id.as_str();
-                        let time = time_provider_ref.elapsed().as_millis();
+                        let elapsed = time_provider_ref.elapsed();
+                        let time = elapsed.as_millis();
                         first_frame_ref.insert(current_doc_id.clone(), time as u64);
+                        first_frames.record(FirstFrameTiming {
+                            document_id: current_doc_id.clone(),
+                            renderer: metrics_ref.renderer.clone(),
+                            elapsed,
+                            recorded_at: Instant::now(),
+                        });
                         #[cfg(not(feature = "tracing"))]
                         log::info!(
                             "First frame was rendered for {:?} \
@@ -208,6 +277,19 @@ impl HarPerformanceMonitor for Arc<DefaultPerformanceMonitor> {
             actions_per_second: self.action_processing_rate.event_rate(Seconds(3))? as f32,
             special_fields: SpecialFields::new(),
         })
+    }
+
+    fn time_to_first_frame(
+        &self,
+        document_id: &str,
+        renderer: Option<&Renderer>,
+        timeout: Option<Duration>,
+    ) -> Result<FirstFrameTiming, MonitoringError> {
+        self.first_frames.wait(
+            document_id,
+            renderer,
+            timeout.unwrap_or(DEFAULT_FIRST_FRAME_TIMEOUT),
+        )
     }
 }
 
@@ -394,6 +476,74 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    /// A monitor with fake time and `document` loaded.
+    fn monitor_with_document(document: &str) -> Arc<DefaultPerformanceMonitor> {
+        let time_provider = Arc::new(TimeProvider::new());
+        let mut monitor = Arc::new(DefaultPerformanceMonitor::new_internal(time_provider).unwrap());
+        monitor.document_swapped(document).unwrap();
+        monitor
+    }
+
+    const SHORT: Option<Duration> = Some(Duration::from_millis(20));
+
+    #[test]
+    fn the_first_frame_wait_returns_at_once_for_a_recorded_frame() {
+        let monitor = monitor_with_document("Document1");
+        monitor.rendering_token(&Renderer::DisplayId(0)).unwrap().resolve();
+
+        let frame = monitor.time_to_first_frame("Document1", None, SHORT).unwrap();
+        assert_eq!(frame.document_id, "Document1");
+        assert_eq!(frame.renderer, Renderer::DisplayId(0));
+    }
+
+    #[test]
+    fn the_first_frame_wait_returns_when_another_thread_resolves_the_token() {
+        let monitor = monitor_with_document("Document1");
+        let waiting = Arc::clone(&monitor);
+        let waiter = std::thread::spawn(move || {
+            waiting.time_to_first_frame("Document1", None, Some(Duration::from_secs(30)))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        monitor.rendering_token(&Renderer::DisplayId(0)).unwrap().resolve();
+
+        let frame = waiter.join().unwrap().unwrap();
+        assert_eq!(frame.document_id, "Document1");
+    }
+
+    #[test]
+    fn the_first_frame_wait_starts_before_the_document_is_loaded() {
+        let mut monitor = monitor_with_document("Splash");
+        let waiting = Arc::clone(&monitor);
+        let waiter = std::thread::spawn(move || {
+            waiting.time_to_first_frame("Document1", None, Some(Duration::from_secs(30)))
+        });
+        // A frame of another document does not count.
+        monitor.rendering_token(&Renderer::DisplayId(0)).unwrap().resolve();
+        monitor.document_swapped("Document1").unwrap();
+        monitor.rendering_token(&Renderer::DisplayId(0)).unwrap().resolve();
+
+        assert_eq!(waiter.join().unwrap().unwrap().document_id, "Document1");
+    }
+
+    #[test]
+    fn the_first_frame_wait_fails_after_its_time() {
+        let monitor = monitor_with_document("Document1");
+        monitor.rendering_token(&Renderer::DisplayId(0)).unwrap();
+        assert!(monitor.time_to_first_frame("Document1", None, SHORT).is_err());
+        assert!(monitor.time_to_first_frame("Document2", None, SHORT).is_err());
+    }
+
+    #[test]
+    fn the_first_frame_wait_can_name_the_display() {
+        let monitor = monitor_with_document("Document1");
+        monitor.rendering_token(&Renderer::DisplayId(1)).unwrap().resolve();
+
+        let on_display = |id| monitor.time_to_first_frame("Document1", Some(&id), SHORT);
+        assert!(on_display(Renderer::DisplayId(0)).is_err());
+        assert_eq!(on_display(Renderer::DisplayId(1)).unwrap().renderer, Renderer::DisplayId(1));
+        assert!(monitor.time_to_first_frame("Document1", None, SHORT).is_ok());
     }
 
     #[test]
