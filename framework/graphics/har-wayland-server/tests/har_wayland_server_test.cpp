@@ -350,4 +350,22 @@ INSTANTIATE_TEST_SUITE_P(Orders, DestroyOrderTest,
                                            std::vector<int>{1}, std::vector<int>{2},
                                            std::vector<int>{}));
 
+// ---- wl_seat ---------------------------------------------------------------------------------
+
+TEST_F(ServerTest, PointerAndKeyboardRequestsAreAnswered) {
+    // The seat offers touch only, but a client may still ask for the others and use them.
+    Client* c = Connect();
+    ASSERT_NE(c->seat, nullptr);
+    wl_pointer* pointer = wl_seat_get_pointer(c->seat);
+    wl_surface* cursor = wl_compositor_create_surface(c->compositor);
+    wl_pointer_set_cursor(pointer, 0, cursor, 0, 0);
+    wl_pointer_set_cursor(pointer, 0, nullptr, 0, 0);
+    wl_keyboard* keyboard = wl_seat_get_keyboard(c->seat);
+    ASSERT_TRUE(Roundtrip(c));
+    wl_pointer_release(pointer);
+    wl_keyboard_release(keyboard);
+    ASSERT_TRUE(Roundtrip(c));
+    EXPECT_EQ(c->ProtocolError(), 0u);
+}
+
 }  // namespace
