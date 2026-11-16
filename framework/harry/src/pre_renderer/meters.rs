@@ -240,6 +240,21 @@ pub fn maybe_get_progress_meter(
     }
 }
 
+/// Whether the layout y of a progress meter's node is the start of the meter.
+///
+/// The Figma plugin moves a vertical bar or marker to the value it shows in the file, so
+/// the bounds of its node start where that value is. `maybe_get_progress_meter` measures a
+/// vertical meter from the top of its track, so that start has to be taken out of the
+/// bounds again. A horizontal bar or marker moves along x only: its y is where the designer
+/// put it in its parent, and it stays.
+pub fn progress_meter_bounds_hold_start_y(style: &Style) -> bool {
+    matches!(
+        style.meter_data,
+        Some(MeterData::ProgressBar { is_enabled: true, is_vertical: true, .. })
+            | Some(MeterData::ProgressMarker { is_enabled: true, is_vertical: true, .. })
+    )
+}
+
 /// Truncates a vector path to represent a progress meter if configured.
 ///
 /// This function checks if the view has configured meter data of type `ProgressVector`.

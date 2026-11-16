@@ -16,7 +16,7 @@
 
 use crate::pre_renderer::meters::{
     maybe_get_arc_meter, maybe_get_progress_meter, maybe_get_progress_vector,
-    maybe_get_rotation_meter,
+    maybe_get_rotation_meter, progress_meter_bounds_hold_start_y,
 };
 use crate::pre_renderer::PreRenderer;
 use customizations::render_customizations::RenderCustomizations;
@@ -253,8 +253,9 @@ impl<'a> PreRenderer<'a> {
         // state of the meter (e.g.: if you create a meter and set it to 60% in
         // the plugin, the bounds of the meter will be set according to that value
         // here, and we need to cancel that out, so that the y coordinate of the
-        // meter rectangle ends up at the right place).
-        if override_rect.is_some() {
+        // meter rectangle ends up at the right place). Only a vertical meter has
+        // its start in the bounds: a horizontal one keeps its layout y.
+        if override_rect.is_some() && progress_meter_bounds_hold_start_y(style) {
             let xform = Transform::make_translate(0.0, -bounds.y, 0.0);
             dl.push(DisplayListEntry {
                 bounds,
@@ -851,7 +852,7 @@ mod tests {
     use dc_bundle::design_compose_definition::DesignComposeDefinition;
     use squoosh::drawable::bounds::Size;
     use squoosh::drawable::layout::Dimension;
-    use squoosh::drawable::style::{StrokeWeight, Style};
+    use squoosh::drawable::style::{MeterData, StrokeWeight, Style};
     use squoosh::repository::SquooshVariantRepository;
     use squoosh::view::SquooshViewBuilder;
     use squoosh::view_params::SquooshViewParams;
@@ -1172,5 +1173,107 @@ mod tests {
 
         // a new tree with the same content: new drawn versions, so no old picture is taken for it
         assert_ne!(pictures(&render(&two_widgets(), RenderCustomizations::new())), first);
+    }
+
+    /// A track at the origin with one meter rect in it, named "meter", at `bounds`.
+    fn track_with_meter(meter_data: MeterData, bounds: Rect) -> SquooshView {
+        let params = |r: Rect| SquooshViewParams {
+            bounds: Some(r),
+            view_size: Some(r.size()),
+            transform: None,
+            opacity: Some(1.0),
+            backgrounds: Some(vec![]),
+            stroke: Some(Default::default()),
+            container_shape: None,
+        };
+        let style = Style {
+            node_size: Size::new(bounds.width, bounds.height),
+            meter_data: Some(meter_data),
+            ..Default::default()
+        };
+        let meter = SquooshViewBuilder::new()
+            .node_name("meter".to_string())
+            .unique_id(2)
+            .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+            .style(style)
+            .layout_params(params(bounds))
+            .build();
+        SquooshViewBuilder::new()
+            .node_name("track".to_string())
+            .unique_id(1)
+            .children(vec![meter])
+            .layout_params(params(Rect::new(0.0, 0.0, 200.0, 100.0)))
+            .build()
+    }
+
+    /// Where the rect named `name` lands in the track: its rect moved by the translations
+    /// of the transforms pushed around it.
+    fn drawn_rect(dl: &DisplayList, name: &str) -> Rect {
+        let mut open: Vec<(f32, f32)> = Vec::new();
+        for entry in dl.iter() {
+            match &entry.appearance {
+                DisplayListAppearance::PushTransform3D { transform, .. } => {
+                    open.push((transform.m41, transform.m42))
+                }
+                DisplayListAppearance::PopTransform3D { .. } => {
+                    open.pop();
+                }
+                DisplayListAppearance::Rect { rect, .. } if entry.name.as_deref() == Some(name) => {
+                    let (x, y) = open.iter().fold((0.0, 0.0), |(x, y), (dx, dy)| (x + dx, y + dy));
+                    return Rect::new(x + rect.x, y + rect.y, rect.width, rect.height);
+                }
+                _ => {}
+            }
+        }
+        panic!("no rect named {name} in {dl:?}");
+    }
+
+    fn render_meter(meter_data: MeterData, bounds: Rect, value: f32) -> Rect {
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_meter_value("meter", value);
+        // Named entries only for interactive nodes in release builds.
+        customizations.set_interactive("meter", true);
+        drawn_rect(&render(&track_with_meter(meter_data, bounds), customizations), "meter")
+    }
+
+    #[test]
+    fn test_a_horizontal_progress_bar_keeps_its_layout_y() {
+        let bar = MeterData::ProgressBar {
+            is_enabled: true,
+            is_discrete: false,
+            discrete_value: 0.0,
+            is_vertical: false,
+            end_point: squoosh::drawable::bounds::Point { x: 160.0, y: 6.0 },
+        };
+        let drawn = render_meter(bar, Rect::new(20.0, 23.0, 160.0, 6.0), 50.0);
+        assert_eq!(drawn, Rect::new(20.0, 23.0, 80.0, 6.0));
+    }
+
+    #[test]
+    fn test_a_horizontal_progress_marker_keeps_its_layout_y() {
+        let marker = MeterData::ProgressMarker {
+            is_enabled: true,
+            is_discrete: false,
+            discrete_value: 0.0,
+            is_vertical: false,
+            start_point: squoosh::drawable::bounds::Point { x: 0.0, y: 13.0 },
+            end_point: squoosh::drawable::bounds::Point { x: 160.0, y: 13.0 },
+        };
+        let drawn = render_meter(marker, Rect::new(20.0, 13.0, 30.0, 30.0), 25.0);
+        assert_eq!(drawn.y, 13.0);
+    }
+
+    #[test]
+    fn test_a_vertical_progress_bar_is_measured_from_the_top_of_its_track() {
+        // Set to 60% in the plugin: the node starts 40 px down a 100 px track.
+        let bar = MeterData::ProgressBar {
+            is_enabled: true,
+            is_discrete: false,
+            discrete_value: 0.0,
+            is_vertical: true,
+            end_point: squoosh::drawable::bounds::Point { x: 6.0, y: 100.0 },
+        };
+        let drawn = render_meter(bar, Rect::new(10.0, 40.0, 6.0, 60.0), 25.0);
+        assert_eq!(drawn, Rect::new(10.0, 75.0, 6.0, 25.0));
     }
 }
