@@ -75,6 +75,8 @@ pub struct BridgeConfig {
 /// How long one server poll may block. Bounds the latency of looper and release messages,
 /// which arrive on channels the server loop cannot wait on.
 const POLL_MS: i32 = 4;
+/// The largest side of a wl_shm buffer a client may commit: no display this runs on is larger.
+const MAX_SHM_SIDE: u32 = 8192;
 /// A zone that asked for a frame callback but is not drawn (hidden, or the master is idle)
 /// gets its callback after this, so a client never stalls on the master.
 const FRAME_FALLBACK: Duration = Duration::from_millis(50);
@@ -385,6 +387,25 @@ impl Bridge {
             // CPU path: copy the pixels out now and hand the buffer straight back; the looper
             // uploads the copy into the node's texture.
             let stride = info.planes[0].stride;
+            // The compositor library checks only stride >= width. The upload reads 4 bytes a
+            // pixel from rows of `stride` bytes, and the copy is made for every commit: a
+            // client's numbers must not make that read past the copy or the copy huge.
+            let row = info.width as u64 * 4;
+            if info.width == 0
+                || info.height == 0
+                || info.width > MAX_SHM_SIDE
+                || info.height > MAX_SHM_SIDE
+                || (stride as u64) < row
+                || stride as u64 > row * 2
+            {
+                warn!(
+                    "zone {tag}: shm buffer {}x{} with stride {stride} refused",
+                    info.width, info.height
+                );
+                // SAFETY: `buffer` is live (see above); -1 means no release fence.
+                unsafe { hws::hws_buffer_release(buffer, -1) };
+                return;
+            }
             let mut data = vec![0u8; stride as usize * info.height as usize];
             // SAFETY: `buffer` is live (see above); `data` has the length passed.
             let n = unsafe { hws::hws_buffer_shm_read(buffer, data.as_mut_ptr().cast(), data.len() as u32) };
