@@ -112,6 +112,7 @@ struct hws_server {
     /* Answers the idle callbacks of every surface (IDLE_FRAME_MS); armed while any wait. */
     struct wl_event_source* idle_timer;
     int idle_timer_armed;
+    uint64_t next_buffer_serial; /* hws_buffer_info.serial of the next buffer, from 1 */
 };
 
 struct hws_buffer {
@@ -211,21 +212,19 @@ static void close_fd(int* fd) {
     }
 }
 
-static int push_event(hws_server* server, const hws_event* ev) {
+/* Queues an event of `type` with every other field empty, for the caller to fill in before it
+ * returns to the event loop. NULL when out of memory. The event lives in the queue, not on the
+ * stack of a request handler. */
+static hws_event* new_event(hws_server* server, uint32_t type) {
     struct event_node* node = calloc(1, sizeof(*node));
     if (node == NULL) {
-        ALOGE("out of memory queueing event %u", ev->type);
-        return -ENOMEM;
+        ALOGE("out of memory queueing event %u", type);
+        return NULL;
     }
-    node->ev = *ev;
+    node->ev.type = type;
+    node->ev.acquire_fence_fd = -1;
     wl_list_insert(server->events.prev, &node->link);
-    return 0;
-}
-
-static void event_init(hws_event* ev, uint32_t type) {
-    memset(ev, 0, sizeof(*ev));
-    ev->type = type;
-    ev->acquire_fence_fd = -1;
+    return &node->ev;
 }
 
 static uint32_t now_ms(void) {
@@ -314,14 +313,14 @@ static void zone_unbind(struct hws_zone* zone) {
         zone->surface = NULL;
     }
     zone_drop_callbacks(zone);
-    hws_event ev;
-    event_init(&ev, HWS_EVENT_ZONE_UNBOUND);
-    ev.zone = zone;
-    if (push_event(zone->server, &ev) != 0) {
+    hws_event* ev = new_event(zone->server, HWS_EVENT_ZONE_UNBOUND);
+    if (ev == NULL) {
         /* Without the event the caller never learns; mark drained so the
          * zone is still freed when the resource goes. */
         zone->unbound_drained = 1;
+        return;
     }
+    ev->zone = zone;
 }
 
 static void har_zone_destroy_request(struct wl_client* client, struct wl_resource* resource) {
@@ -388,14 +387,13 @@ static void zone_manager_bind_request(struct wl_client* client, struct wl_resour
     wl_resource_set_implementation(zone->resource, &har_zone_implementation, zone,
                                    har_zone_resource_destroy);
 
-    hws_event ev;
-    event_init(&ev, HWS_EVENT_ZONE_BOUND);
-    ev.zone = zone;
-    strncpy(ev.tag, zone->tag, HWS_MAX_TAG - 1);
-    if (push_event(server, &ev) != 0) {
+    hws_event* ev = new_event(server, HWS_EVENT_ZONE_BOUND);
+    if (ev == NULL) {
         wl_client_post_no_memory(client);
         return;
     }
+    ev->zone = zone;
+    strncpy(ev->tag, zone->tag, HWS_MAX_TAG - 1);
     ALOGI("zone bound: tag=%s surface=%p", zone->tag, (void*)surface);
 }
 
@@ -489,10 +487,11 @@ static void buffer_resource_gone(struct hws_buffer* buffer) {
     }
     if (buffer->announced && !buffer->destroy_queued) {
         buffer->destroy_queued = 1;
-        hws_event ev;
-        event_init(&ev, HWS_EVENT_BUFFER_DESTROYED);
-        ev.buffer = buffer;
-        if (push_event(server, &ev) != 0) {
+        hws_event* ev = new_event(server, HWS_EVENT_BUFFER_DESTROYED);
+        if (ev != NULL) {
+            ev->buffer = buffer;
+            ev->buffer_serial = buffer->info.serial;
+        } else {
             buffer->destroy_drained = 1;
         }
     }
@@ -530,6 +529,7 @@ static struct hws_buffer* shm_buffer_for_resource(hws_server* server,
     }
     b->server = server;
     b->resource = resource;
+    b->info.serial = server->next_buffer_serial++;
     b->info.kind = HWS_BUFFER_SHM;
     b->info.width = (uint32_t)wl_shm_buffer_get_width(shm);
     b->info.height = (uint32_t)wl_shm_buffer_get_height(shm);
@@ -647,6 +647,7 @@ static struct hws_buffer* params_make_buffer(struct wl_client* client, struct hw
     }
     buffer->server = params->server;
     wl_list_init(&buffer->shm_destroy.link);
+    buffer->info.serial = buffer->server->next_buffer_serial++;
     buffer->info.kind = HWS_BUFFER_DMABUF;
     buffer->info.width = (uint32_t)width;
     buffer->info.height = (uint32_t)height;
@@ -1020,12 +1021,10 @@ static void surface_commit_request(struct wl_client* client, struct wl_resource*
             wl_resource_destroy(surface->pending_release);
             surface->pending_release = NULL;
         }
-        if (frame_requested) {
-            hws_event ev;
-            event_init(&ev, HWS_EVENT_ZONE_COMMIT);
-            ev.zone = zone;
-            ev.frame_requested = 1;
-            push_event(server, &ev);
+        hws_event* ev = frame_requested ? new_event(server, HWS_EVENT_ZONE_COMMIT) : NULL;
+        if (ev != NULL) {
+            ev->zone = zone;
+            ev->frame_requested = 1;
         }
         return;
     }
@@ -1052,16 +1051,17 @@ static void surface_commit_request(struct wl_client* client, struct wl_resource*
     }
     surface->pending_release = NULL;
 
-    hws_event ev;
-    event_init(&ev, HWS_EVENT_ZONE_COMMIT);
-    ev.zone = zone;
-    ev.buffer = buffer;
-    ev.acquire_fence_fd = surface->pending_acquire_fd; /* ownership to the caller */
-    surface->pending_acquire_fd = -1;
-    ev.frame_requested = (uint32_t)frame_requested;
-    if (push_event(server, &ev) != 0) {
-        close_fd(&ev.acquire_fence_fd);
+    hws_event* ev = new_event(server, HWS_EVENT_ZONE_COMMIT);
+    if (ev == NULL) {
+        close_fd(&surface->pending_acquire_fd);
+        return;
     }
+    ev->zone = zone;
+    ev->buffer = buffer;
+    ev->buffer_serial = buffer != NULL ? buffer->info.serial : 0;
+    ev->acquire_fence_fd = surface->pending_acquire_fd; /* ownership to the caller */
+    surface->pending_acquire_fd = -1;
+    ev->frame_requested = (uint32_t)frame_requested;
 }
 
 static void surface_set_buffer_transform_request(struct wl_client* client,
@@ -1608,14 +1608,13 @@ static void xdg_bind_zone(struct hws_xdg* xdg) {
     wl_list_insert(&server->zones, &zone->link);
     xdg->surface->zone = zone;
 
-    hws_event ev;
-    event_init(&ev, HWS_EVENT_ZONE_BOUND);
-    ev.zone = zone;
-    strncpy(ev.tag, zone->tag, HWS_MAX_TAG - 1);
-    if (push_event(server, &ev) != 0) {
+    hws_event* ev = new_event(server, HWS_EVENT_ZONE_BOUND);
+    if (ev == NULL) {
         wl_client_post_no_memory(wl_resource_get_client(xdg->resource));
         return;
     }
+    ev->zone = zone;
+    strncpy(ev->tag, zone->tag, HWS_MAX_TAG - 1);
     ALOGI("xdg toplevel app_id=\"%s\" -> zone %s", xdg->app_id, zone->tag);
     /* The node size follows from the bridge (hws_zone_configure) once the scene
      * is known; until then 0x0 lets the client pick its own size. */
@@ -1957,6 +1956,7 @@ static hws_server* server_alloc(void) {
     wl_list_init(&server->zones);
     wl_list_init(&server->buffers);
     wl_list_init(&server->touches);
+    server->next_buffer_serial = 1;
     server->output_width = 1920;
     server->output_height = 1080;
     strcpy(server->render_node, DEFAULT_RENDER_NODE);

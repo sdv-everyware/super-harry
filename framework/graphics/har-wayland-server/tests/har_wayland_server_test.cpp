@@ -375,6 +375,53 @@ TEST_F(ServerTest, ACommitWithoutAttachIsNoNewFrame) {
     wl_callback_destroy(frame);
 }
 
+TEST_F(ServerTest, EveryBufferHasASerialOfItsOwn) {
+    Client* c = Connect();
+    wl_surface* surface = ZoneSurface(c, "#zone/a");
+    std::vector<uint64_t> serials;
+    for (int i = 0; i < 3; i++) {
+        // One buffer at a time: the next one may get the address of the destroyed one.
+        ShmBuffer b;
+        MakeShmBuffer(c, 4, 4, &b);
+        wl_surface_attach(surface, b.buffer, 0, 0);
+        wl_surface_commit(surface);
+        ASSERT_TRUE(Roundtrip(c));
+        wl_buffer_destroy(b.buffer);
+        ASSERT_TRUE(Roundtrip(c));
+        std::vector<hws_event> events = TakeEvents();
+        ASSERT_EQ(Count(events, HWS_EVENT_ZONE_COMMIT), 1u);
+        ASSERT_EQ(Count(events, HWS_EVENT_BUFFER_DESTROYED), 1u);
+        uint64_t committed = 0;
+        for (const hws_event& e : events) {
+            if (e.type == HWS_EVENT_ZONE_COMMIT) {
+                committed = e.buffer_serial;
+            } else if (e.type == HWS_EVENT_BUFFER_DESTROYED) {
+                EXPECT_EQ(e.buffer_serial, committed) << "destroyed under another serial";
+            }
+        }
+        EXPECT_NE(committed, 0u);
+        serials.push_back(committed);
+    }
+    EXPECT_LT(serials[0], serials[1]);
+    EXPECT_LT(serials[1], serials[2]);
+}
+
+TEST_F(ServerTest, TheBufferInfoCarriesTheSerial) {
+    Client* c = Connect();
+    wl_surface* surface = ZoneSurface(c, "#zone/a");
+    ShmBuffer b;
+    MakeShmBuffer(c, 4, 4, &b);
+    wl_surface_attach(surface, b.buffer, 0, 0);
+    wl_surface_commit(surface);
+    ASSERT_TRUE(Roundtrip(c));
+    std::vector<hws_event> events = TakeEvents();
+    ASSERT_EQ(Count(events, HWS_EVENT_ZONE_COMMIT), 1u);
+    const hws_event& commit = events.back();
+    hws_buffer_info info;
+    hws_buffer_get_info(commit.buffer, &info);
+    EXPECT_EQ(info.serial, commit.buffer_serial);
+}
+
 // ---- frame callbacks of surfaces that show nothing -------------------------------------------
 
 TEST_F(ServerTest, ASurfaceWithoutAZoneIsAnsweredLateNotAtOnce) {

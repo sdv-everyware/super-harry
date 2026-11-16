@@ -110,17 +110,21 @@ struct Bridge {
     min_frame_interval: Option<Duration>,
     /// Shim zone address -> zone. The address is the key the shim hands back in events.
     zones: HashMap<usize, Zone>,
-    /// Shim buffer address -> imported image, dropped on HWS_EVENT_BUFFER_DESTROYED.
-    images: HashMap<usize, Arc<ImportedImage>>,
+    /// The client buffers by serial (`hws_buffer_info::serial`), from their first commit until
+    /// their HWS_EVENT_BUFFER_DESTROYED. What is kept per buffer is keyed by the serial: a new
+    /// buffer may get the address of a destroyed one, never its serial.
+    buffers: HashMap<u64, *mut hws::hws_buffer>,
+    /// Buffer serial -> imported image, dropped on HWS_EVENT_BUFFER_DESTROYED.
+    images: HashMap<u64, Arc<ImportedImage>>,
     /// Last visibility and size the looper reported per tag; applied to late binders.
     scenes: HashMap<String, SceneState>,
     /// Tags already registered with the looper (a tag registers once per process).
     registered: HashSet<String>,
     release_tx: Sender<ReleaseNote>,
-    /// Shim buffer address -> the buffer as a KMS framebuffer (zones on planes).
-    fbs: HashMap<usize, Arc<KmsFb>>,
-    /// Releases held until their fence signals (ReleaseNote::defer).
-    deferred: Vec<(usize, OwnedFd)>,
+    /// Buffer serial -> the buffer as a KMS framebuffer (zones on planes).
+    fbs: HashMap<u64, Arc<KmsFb>>,
+    /// Releases held until their fence signals (ReleaseNote::defer), by buffer serial.
+    deferred: Vec<(u64, OwnedFd)>,
 }
 
 /// Starts the bridge thread. `display` must be the looper's EGL display
@@ -248,6 +252,7 @@ fn run(
             .filter(|fps| *fps > 0)
             .map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps))),
         zones: HashMap::new(),
+        buffers: HashMap::new(),
         images: HashMap::new(),
         scenes: HashMap::new(),
         registered: HashSet::new(),
@@ -314,12 +319,20 @@ impl Bridge {
                     } else {
                         None
                     };
-                    self.on_zone_commit(ev.zone, ev.buffer, acquire, ev.frame_requested != 0);
+                    self.on_zone_commit(
+                        ev.zone,
+                        ev.buffer,
+                        ev.buffer_serial,
+                        acquire,
+                        ev.frame_requested != 0,
+                    );
                 }
                 hws::HWS_EVENT_BUFFER_DESTROYED => {
-                    self.fbs.remove(&(ev.buffer as usize));
-                    if self.images.remove(&(ev.buffer as usize)).is_some() {
-                        debug!("client buffer {:#x} destroyed", ev.buffer as usize);
+                    let serial = ev.buffer_serial;
+                    self.buffers.remove(&serial);
+                    self.fbs.remove(&serial);
+                    if self.images.remove(&serial).is_some() {
+                        debug!("client buffer {serial} destroyed");
                     }
                 }
                 other => warn!("unknown server event {other}"),
@@ -361,6 +374,7 @@ impl Bridge {
         &mut self,
         zone: *mut hws::hws_zone,
         buffer: *mut hws::hws_buffer,
+        serial: u64,
         acquire: Option<OwnedFd>,
         frame_requested: bool,
     ) {
@@ -388,7 +402,7 @@ impl Bridge {
             hws::hws_buffer_get_info(buffer, &mut info);
             info
         };
-        let bkey = buffer as usize;
+        self.buffers.insert(serial, buffer);
 
         if info.kind == hws::HWS_BUFFER_SHM {
             // CPU path: copy the pixels out now and hand the buffer straight back; the looper
@@ -454,35 +468,35 @@ impl Bridge {
         match zone_plane::want(&tag) {
             Want::Texture => {}
             Want::Plane => {
-                if let Some(fb) = self.plane_fb(bkey, &info, &tag) {
-                    zone_plane::queue(&tag, self.plane_frame(fb, bkey, acquire.take()));
+                if let Some(fb) = self.plane_fb(serial, &info, &tag) {
+                    zone_plane::queue(&tag, self.plane_frame(fb, serial, acquire.take()));
                     return;
                 }
             }
             Want::Activate => {
-                if let Some(fb) = self.plane_fb(bkey, &info, &tag) {
+                if let Some(fb) = self.plane_fb(serial, &info, &tag) {
                     if zone_plane::activate(&tag, &fb) {
-                        zone_plane::queue(&tag, self.plane_frame(fb, bkey, acquire.take()));
+                        zone_plane::queue(&tag, self.plane_frame(fb, serial, acquire.take()));
                         // One more redraw, which draws the hole: a frame of the same buffer
                         // that releases nothing (the plane frame does).
-                        self.send_image_frame(&tag, &info, bkey, None, false);
+                        self.send_image_frame(&tag, &info, serial, None, false);
                         return;
                     }
                 }
             }
         }
 
-        self.send_image_frame(&tag, &info, bkey, acquire, true);
+        self.send_image_frame(&tag, &info, serial, acquire, true);
     }
 
-    /// The buffer `bkey` as a KMS framebuffer, imported once.
+    /// The buffer `serial` as a KMS framebuffer, imported once.
     fn plane_fb(
         &mut self,
-        bkey: usize,
+        serial: u64,
         info: &hws::hws_buffer_info,
         tag: &str,
     ) -> Option<Arc<KmsFb>> {
-        if let Some(fb) = self.fbs.get(&bkey) {
+        if let Some(fb) = self.fbs.get(&serial) {
             return Some(fb.clone());
         }
         if info.num_planes != 1 {
@@ -502,7 +516,7 @@ impl Bridge {
         };
         match zone_plane::import(&buffer) {
             Ok(fb) => {
-                self.fbs.insert(bkey, fb.clone());
+                self.fbs.insert(serial, fb.clone());
                 Some(fb)
             }
             Err(e) => {
@@ -512,43 +526,42 @@ impl Bridge {
         }
     }
 
-    /// A plane frame of `bkey`: once replaced on screen, the buffer goes back to the client
-    /// when the replacing commit is on screen.
-    fn plane_frame(&self, fb: Arc<KmsFb>, bkey: usize, acquire: Option<OwnedFd>) -> PlaneFrame {
+    /// A plane frame of the buffer `serial`: once replaced on screen, the buffer goes back to
+    /// the client when the replacing commit is on screen.
+    fn plane_frame(&self, fb: Arc<KmsFb>, serial: u64, acquire: Option<OwnedFd>) -> PlaneFrame {
         let release_tx = self.release_tx.clone();
         PlaneFrame::new(
             fb,
             acquire,
             Box::new(move |fence| {
-                let _ = release_tx.send(ReleaseNote { buffer: bkey, fence, defer: true });
+                let _ = release_tx.send(ReleaseNote { serial, fence, defer: true });
             }),
         )
     }
 
-    /// Sends the buffer `bkey` to the looper as the zone's texture. `release`: the looper
+    /// Sends the buffer `serial` to the looper as the zone's texture. `release`: the looper
     /// gives the buffer back when a newer frame replaces it (false: someone else does).
     fn send_image_frame(
         &mut self,
         tag: &str,
         info: &hws::hws_buffer_info,
-        bkey: usize,
+        serial: u64,
         acquire: Option<OwnedFd>,
         release: bool,
     ) {
-        let buffer = bkey as *mut hws::hws_buffer;
-        let image = match self.images.get(&bkey) {
+        let image = match self.images.get(&serial) {
             Some(image) => image.clone(),
             None => match ImportedImage::import(self.display.clone(), info) {
                 Ok(image) => {
                     let image = Arc::new(image);
-                    self.images.insert(bkey, image.clone());
+                    self.images.insert(serial, image.clone());
                     image
                 }
                 Err(e) => {
                     error!("zone {tag}: cannot import client buffer: {e}");
                     drop(acquire);
-                    if release {
-                        // SAFETY: `buffer` is live (the caller's event); -1: no release fence.
+                    if let Some(&buffer) = self.buffers.get(&serial).filter(|_| release) {
+                        // SAFETY: `buffer` is live (in `buffers`); -1: no release fence.
                         unsafe { hws::hws_buffer_release(buffer, -1) };
                     }
                     return;
@@ -562,7 +575,7 @@ impl Bridge {
             info.height,
             Backing::Image(image),
             acquire,
-            if release { bkey } else { 0 },
+            if release { serial } else { 0 },
             self.release_tx.clone(),
         );
         // force_redraw: the node's texture object does not change, only its backing, so the
@@ -624,20 +637,20 @@ impl Bridge {
 
     fn drain_releases(&mut self, release_rx: &Receiver<ReleaseNote>) {
         while let Ok(note) = release_rx.try_recv() {
-            if !self.images.contains_key(&note.buffer) && !self.fbs.contains_key(&note.buffer) {
+            let Some(buffer) = live_buffer(&self.buffers, note.serial) else {
                 // The client destroyed the buffer already; nothing to release.
                 continue;
-            }
+            };
             if note.defer {
                 if let Some(fence) = note.fence {
-                    self.deferred.push((note.buffer, fence));
+                    self.deferred.push((note.serial, fence));
                     continue;
                 }
             }
             let fd = note.fence.map_or(-1, |f| f.into_raw_fd()); // ownership to the shim
-                                                                 // SAFETY: the buffer is live: its destroy event has not been drained (it is still
-                                                                 // in `self.images`). The shim owns `fd` from here on.
-            unsafe { hws::hws_buffer_release(note.buffer as *mut hws::hws_buffer, fd) };
+            // SAFETY: the buffer is live: its destroy event has not been drained (it is still
+            // in `self.buffers`). The shim owns `fd` from here on.
+            unsafe { hws::hws_buffer_release(buffer, fd) };
         }
     }
 
@@ -649,13 +662,13 @@ impl Bridge {
                 i += 1;
                 continue;
             }
-            let (buffer, fence) = self.deferred.swap_remove(i);
-            if !self.images.contains_key(&buffer) && !self.fbs.contains_key(&buffer) {
+            let (serial, fence) = self.deferred.swap_remove(i);
+            let Some(buffer) = live_buffer(&self.buffers, serial) else {
                 continue; // destroyed meanwhile
-            }
+            };
             // SAFETY: the buffer is live: its destroy event has not been drained (it is still
-            // in a map). The shim owns the (signaled) fence fd from here on.
-            unsafe { hws::hws_buffer_release(buffer as *mut hws::hws_buffer, fence.into_raw_fd()) };
+            // in `self.buffers`). The shim owns the (signaled) fence fd from here on.
+            unsafe { hws::hws_buffer_release(buffer, fence.into_raw_fd()) };
         }
     }
 
@@ -686,6 +699,15 @@ impl Bridge {
     fn now_ms(&self) -> u32 {
         self.started.elapsed().as_millis() as u32
     }
+}
+
+/// The live buffer a release note of `serial` is for, None when that buffer is gone. A new
+/// buffer at the address of the gone one has another serial and is not found.
+fn live_buffer(
+    buffers: &HashMap<u64, *mut hws::hws_buffer>,
+    serial: u64,
+) -> Option<*mut hws::hws_buffer> {
+    buffers.get(&serial).copied()
 }
 
 /// Whether a zone's frame callback goes out now. A visible zone that the master showed is
@@ -720,6 +742,18 @@ mod tests {
 
     const NOW: Duration = Duration::ZERO;
     const MS_10: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn a_late_release_does_not_reach_a_new_buffer_at_the_old_address() {
+        let address = 0x1000 as *mut hws::hws_buffer;
+        let mut buffers = HashMap::new();
+        buffers.insert(1, address);
+        // the client destroys buffer 1, and its next buffer gets the same address
+        buffers.remove(&1);
+        buffers.insert(2, address);
+        assert_eq!(live_buffer(&buffers, 1), None, "the note of the destroyed buffer");
+        assert_eq!(live_buffer(&buffers, 2), Some(address));
+    }
 
     #[test]
     fn a_shown_zone_is_answered_at_once() {

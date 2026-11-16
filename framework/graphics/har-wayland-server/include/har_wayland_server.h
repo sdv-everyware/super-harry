@@ -86,13 +86,15 @@ typedef struct hws_buffer hws_buffer;
  * screen. A commit without a new buffer is reported only when it asks for one.
  */
 #define HWS_EVENT_ZONE_COMMIT 3u
-/* The client destroyed the wl_buffer (or disconnected). buffer. */
+/* The client destroyed the wl_buffer (or disconnected). buffer, buffer_serial. */
 #define HWS_EVENT_BUFFER_DESTROYED 4u
 
 typedef struct hws_event {
     uint32_t type;
     hws_zone* zone;
     hws_buffer* buffer;
+    /* The buffer's serial (hws_buffer_info.serial), 0 without a buffer. */
+    uint64_t buffer_serial;
     int32_t acquire_fence_fd;
     uint32_t frame_requested;
     char tag[HWS_MAX_TAG];
@@ -113,6 +115,12 @@ typedef struct hws_buffer_info {
     uint32_t flags; /* zwp_linux_buffer_params_v1 flags (y_invert, interlaced, bottom_first) */
     hws_plane planes[HWS_MAX_PLANES];
     uint32_t kind; /* HWS_BUFFER_DMABUF or HWS_BUFFER_SHM */
+    /*
+     * Names the buffer for the server's life, from 1: a buffer that gets the
+     * address of a destroyed one gets another serial. Key what is kept per
+     * buffer by it, not by the address.
+     */
+    uint64_t serial;
 } hws_buffer_info;
 
 /*
