@@ -155,8 +155,8 @@ int hws_get_fd(const hws_server* server);
 /*
  * Runs the event loop once: accepts connections, reads and dispatches client
  * requests, then flushes pending events to clients. `timeout_ms` 0 returns
- * immediately, -1 blocks until something arrives. Returns 0, or a negative
- * errno when the event loop failed.
+ * immediately, -1 blocks until something arrives. Returns 0 (also when a
+ * signal ended the wait), or a negative errno when the event loop failed.
  */
 int hws_dispatch(hws_server* server, int timeout_ms);
 
@@ -226,11 +226,6 @@ void hws_set_output_size(hws_server* server, int32_t width, int32_t height);
 void hws_zone_touch(hws_zone* zone, uint32_t phase, int32_t id, double x, double y,
                     uint32_t time_ms);
 
-/* 1 while the zone has frame callbacks waiting for hws_zone_frame_done. */
-int hws_zone_frame_pending(const hws_zone* zone);
-
-/* Buffer currently committed on the zone, or NULL. */
-hws_buffer* hws_zone_current_buffer(const hws_zone* zone);
 
 /* Planes, size, format, modifier of a buffer. Fds are owned by the shim. */
 void hws_buffer_get_info(const hws_buffer* buffer, hws_buffer_info* out);
@@ -247,10 +242,10 @@ int32_t hws_buffer_shm_read(hws_buffer* buffer, void* dst, uint32_t dst_len);
 /*
  * Tells the client it may reuse the buffer. If the client asked for a release
  * object (explicit sync) and `release_fence_fd` is >= 0 the shim sends
- * fenced_release(fd), with -1 immediate_release; without a release object it
- * sends wl_buffer.release and closes the fd. Ownership of the fd passes to
- * the shim. Safe to call once per commit of that buffer; later calls are
- * ignored until the buffer is committed again.
+ * fenced_release(fd), with -1 immediate_release. wl_buffer.release follows in
+ * either case, as the protocol wants; without a release object the fd is
+ * closed. Ownership of the fd passes to the shim. Safe to call once per commit
+ * of that buffer; later calls are ignored until the buffer is committed again.
  */
 void hws_buffer_release(hws_buffer* buffer, int release_fence_fd);
 

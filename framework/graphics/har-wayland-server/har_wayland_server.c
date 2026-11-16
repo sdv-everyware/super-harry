@@ -18,7 +18,9 @@
 
 #include <errno.h>
 #include <log/log.h>
+#include <stdarg.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -162,8 +164,6 @@ struct hws_surface {
     struct wl_list pending_callbacks; /* wl_callback resources */
     /* Committed callbacks of the surface while it has no zone, for the idle timer. */
     struct wl_list idle_callbacks;
-    /* Current state. */
-    struct hws_buffer* current_buffer;
 };
 
 struct hws_params {
@@ -174,6 +174,7 @@ struct hws_params {
     uint64_t modifier;
     int modifier_set;
     int used;
+    int wl_drm; /* a wl_drm prime buffer: errors go out as wl_drm's */
 };
 
 /* The role object an xdg_surface took. */
@@ -348,8 +349,7 @@ static void zone_manager_bind_request(struct wl_client* client, struct wl_resour
     hws_server* server = wl_resource_get_user_data(resource);
     struct hws_surface* surface = wl_resource_get_user_data(surface_resource);
     if (surface == NULL) {
-        wl_resource_post_error(resource, HAR_ZONE_MANAGER_ERROR_ALREADY_BOUND,
-                               "surface is not a har surface");
+        wl_client_post_implementation_error(client, "wl_surface without its state");
         return;
     }
     if (surface->xdg != NULL) {
@@ -449,7 +449,9 @@ static void buffer_send_release(struct hws_buffer* buffer, int release_fence_fd)
         }
         wl_resource_destroy(buffer->release);
         buffer->release = NULL;
-    } else if (buffer->resource != NULL) {
+    }
+    /* Also with a release object: explicit sync does not replace wl_buffer.release. */
+    if (buffer->resource != NULL) {
         wl_buffer_send_release(buffer->resource);
     }
     close_fd(&release_fence_fd);
@@ -473,9 +475,6 @@ static void buffer_resource_gone(struct hws_buffer* buffer) {
     wl_list_for_each(s, &server->surfaces, link) {
         if (s->pending_buffer == buffer) {
             s->pending_buffer = NULL;
-        }
-        if (s->current_buffer == buffer) {
-            s->current_buffer = NULL;
         }
     }
     if (buffer->release != NULL) {
@@ -589,6 +588,47 @@ static void params_add_request(struct wl_client* client, struct wl_resource* res
     params->plane_set[plane_idx] = 1;
 }
 
+/* Posts a buffer creation error (a ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_* code) on the object that
+ * asked for the buffer. wl_drm knows only invalid_format and invalid_name: a prime buffer gets
+ * the closer of the two. */
+__attribute__((format(printf, 3, 4))) static void params_error(struct hws_params* params,
+                                                               uint32_t code, const char* fmt,
+                                                               ...) {
+    char message[256];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+    if (params->wl_drm) {
+        code = code == ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT
+                       ? WL_DRM_ERROR_INVALID_FORMAT
+                       : WL_DRM_ERROR_INVALID_NAME;
+    }
+    wl_resource_post_error(params->resource, code, "%s", message);
+}
+
+/* True when every plane lies inside its dmabuf: plane 0 with all its rows, the others with one
+ * row at least (their rows may be subsampled). A file whose size cannot be told is left to the
+ * importer. Posts the error otherwise. */
+static bool params_in_bounds(struct hws_params* params, uint32_t num_planes, int32_t height) {
+    for (uint32_t i = 0; i < num_planes; i++) {
+        off_t size = lseek(params->planes[i].fd, 0, SEEK_END);
+        if (size < 0) {
+            continue;
+        }
+        uint64_t offset = params->planes[i].offset;
+        uint64_t stride = params->planes[i].stride;
+        uint64_t end = offset + stride * (i == 0 ? (uint64_t)height : 1u);
+        if (offset >= (uint64_t)size || end > (uint64_t)size) {
+            params_error(params, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_OUT_OF_BOUNDS,
+                         "plane %u ends at byte %llu of a %lld byte dmabuf", i,
+                         (unsigned long long)end, (long long)size);
+            return false;
+        }
+    }
+    return true;
+}
+
 /*
  * Builds the wl_buffer for `params`. `id` 0 means server allocated (the
  * `create` request, answered with the created event). Returns NULL after
@@ -599,8 +639,8 @@ static struct hws_buffer* params_make_buffer(struct wl_client* client, struct hw
                                              uint32_t format, uint32_t flags) {
     struct wl_resource* resource = params->resource;
     if (params->used) {
-        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
-                               "params already used to create a buffer");
+        params_error(params, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                     "params already used to create a buffer");
         return NULL;
     }
     params->used = 1;
@@ -608,30 +648,32 @@ static struct hws_buffer* params_make_buffer(struct wl_client* client, struct hw
     for (uint32_t i = 0; i < HWS_MAX_PLANES; i++) {
         if (params->plane_set[i]) {
             if (i != num_planes) {
-                wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
-                                       "plane %u set but plane %u missing", i, num_planes);
+                params_error(params, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
+                             "plane %u set but plane %u missing", i, num_planes);
                 return NULL;
             }
             num_planes++;
         }
     }
     if (num_planes == 0) {
-        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
-                               "no planes");
+        params_error(params, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE, "no planes");
         return NULL;
     }
     if (width <= 0 || height <= 0) {
-        wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS,
-                               "invalid size %dx%d", width, height);
+        params_error(params, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS,
+                     "invalid size %dx%d", width, height);
         return NULL;
     }
     if (!format_supported(params->server, format)) {
-        if (id == 0) {
+        if (id == 0 && !params->wl_drm) {
             zwp_linux_buffer_params_v1_send_failed(resource);
         } else {
-            wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT,
-                                   "format 0x%08x not advertised", format);
+            params_error(params, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT,
+                         "format 0x%08x not advertised", format);
         }
+        return NULL;
+    }
+    if (!params_in_bounds(params, num_planes, height)) {
         return NULL;
     }
     struct hws_buffer* buffer = calloc(1, sizeof(*buffer));
@@ -850,6 +892,9 @@ static void surface_sync_resource_destroy(struct wl_resource* resource) {
     struct hws_surface* surface = wl_resource_get_user_data(resource);
     if (surface != NULL && surface->sync == resource) {
         surface->sync = NULL;
+        /* A fence set since the last commit is discarded with the object, as the protocol
+         * says; kept, it would go with the next buffer as its acquire fence. */
+        close_fd(&surface->pending_acquire_fd);
     }
 }
 
@@ -927,8 +972,10 @@ static void surface_attach_request(struct wl_client* client, struct wl_resource*
             buffer = wl_resource_get_user_data(buffer_resource);
         }
         if (buffer == NULL) {
-            wl_resource_post_error(resource, WL_SURFACE_ERROR_INVALID_SIZE,
-                                   "only dmabuf and wl_shm buffers are accepted");
+            /* wl_surface has no error for it: the buffer is an object this server cannot use. */
+            wl_resource_post_error(wl_client_get_object(client, 1), WL_DISPLAY_ERROR_INVALID_OBJECT,
+                                   "wl_buffer@%u is neither a dmabuf nor a wl_shm buffer",
+                                   wl_resource_get_id(buffer_resource));
             return;
         }
     }
@@ -1032,7 +1079,6 @@ static void surface_commit_request(struct wl_client* client, struct wl_resource*
     struct hws_buffer* buffer = surface->pending_buffer;
     surface->pending_attached = 0;
     surface->pending_buffer = NULL;
-    surface->current_buffer = buffer;
 
     if (buffer != NULL) {
         if (buffer->release != NULL) {
@@ -1900,6 +1946,7 @@ static void drm_create_prime_buffer(struct wl_client* client, struct wl_resource
     params.plane_set[0] = 1;
     params.modifier = HWS_MODIFIER_INVALID;
     params.modifier_set = 1;
+    params.wl_drm = 1;
     if (params_make_buffer(client, &params, id, w, h, format, 0) == NULL) {
         close_fd(&params.planes[0].fd);
     }
@@ -2116,6 +2163,11 @@ int hws_get_fd(const hws_server* server) {
 int hws_dispatch(hws_server* server, int timeout_ms) {
     if (wl_event_loop_dispatch(server->loop, timeout_ms) != 0) {
         int err = errno != 0 ? errno : EIO;
+        if (err == EINTR) {
+            /* A signal ended the wait: nothing failed. */
+            wl_display_flush_clients(server->display);
+            return 0;
+        }
         ALOGE("wl_event_loop_dispatch failed: %s", strerror(err));
         return -err;
     }
@@ -2190,13 +2242,6 @@ void hws_zone_frame_done(hws_zone* zone, uint32_t time_ms) {
     send_done_and_destroy(&zone->frame_callbacks, time_ms);
 }
 
-int hws_zone_frame_pending(const hws_zone* zone) {
-    return wl_list_empty(&zone->frame_callbacks) ? 0 : 1;
-}
-
-hws_buffer* hws_zone_current_buffer(const hws_zone* zone) {
-    return zone->surface != NULL ? zone->surface->current_buffer : NULL;
-}
 
 void hws_buffer_get_info(const hws_buffer* buffer, hws_buffer_info* out) {
     *out = buffer->info;
