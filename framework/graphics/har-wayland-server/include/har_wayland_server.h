@@ -77,11 +77,13 @@ typedef struct hws_buffer hws_buffer;
 /* The binding is gone (destroy request or client disconnect). zone. */
 #define HWS_EVENT_ZONE_UNBOUND 2u
 /*
- * The client committed. buffer is the newly attached buffer, or NULL when the
- * client attached nothing (unmap: the node shows its document fallback).
- * acquire_fence_fd is the fence to wait for before sampling the buffer, or -1.
- * frame_requested is 1 when the client asked for a frame callback; answer it
- * with hws_zone_frame_done once the frame carrying this buffer is on screen.
+ * The client committed. buffer is the buffer attached since the last commit: a
+ * new frame. It is NULL when the client attached no buffer since then (a commit
+ * for a frame callback or damage only) or attached NULL (unmap); the node then
+ * keeps its last frame. acquire_fence_fd is the fence to wait for before
+ * sampling the buffer, or -1. frame_requested is 1 when the client asked for a
+ * frame callback; answer it with hws_zone_frame_done once the frame is on
+ * screen. A commit without a new buffer is reported only when it asks for one.
  */
 #define HWS_EVENT_ZONE_COMMIT 3u
 /* The client destroyed the wl_buffer (or disconnected). buffer. */

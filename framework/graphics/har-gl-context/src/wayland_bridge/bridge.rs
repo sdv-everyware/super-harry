@@ -374,7 +374,9 @@ impl Bridge {
             }
         }
         if buffer.is_null() {
-            // Unmap: nothing new to show; the last frame stays (see on_zone_unbound).
+            // No new frame (a commit for a frame callback only, or an unmap): the last frame
+            // stays (see on_zone_unbound), and the callback goes out with the next frame the
+            // master shows, or after FRAME_FALLBACK.
             return;
         }
 
