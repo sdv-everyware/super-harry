@@ -395,6 +395,13 @@ fn bounds_as_size(entry: &DisplayListEntry) -> ImpellerRect {
     ImpellerRect { x: 0.0, y: 0.0, width: relative_rect.width, height: relative_rect.height }
 }
 
+/// The whole of an image of `width` x `height` pixels, as the source of a draw. Drawn into a
+/// node's rect, an image of another size is scaled to fill the node (har-zone.xml: buffers of
+/// another size are scaled into the node).
+fn image_source_rect(width: u32, height: u32) -> ImpellerRect {
+    ImpellerRect { x: 0.0, y: 0.0, width: width as f32, height: height as f32 }
+}
+
 impl Renderer for ImpellerRenderer {
     /// Load all images used by a serialized design doc into the renderer.
     #[tracing::instrument(skip_all)]
@@ -843,12 +850,7 @@ impl Renderer for ImpellerRenderer {
                             }
                             dlb.draw_texture_rect(
                                 &img.texture,
-                                &ImpellerRect {
-                                    x: 0.0,
-                                    y: 0.0,
-                                    width: rect.width,
-                                    height: rect.height,
-                                },
+                                &image_source_rect(img.width, img.height),
                                 &squoosh_rect_2_impeller(rect),
                                 ImpellerTextureSampling::kImpellerTextureSamplingLinear,
                                 Some(&paint),
@@ -1573,6 +1575,16 @@ mod tests {
             &vector_image,
             1.0,
         );
+    }
+
+    #[test]
+    fn test_image_source_rect_is_the_whole_image() {
+        // A zone client's 320 x 200 buffer in a 1040 x 780 node: the source is the buffer, not
+        // the node's size (which sampled the buffer 1:1 into the node's top left corner).
+        let source = image_source_rect(320, 200);
+        assert_eq!((source.x, source.y, source.width, source.height), (0.0, 0.0, 320.0, 200.0));
+        let source = image_source_rect(1040, 780);
+        assert_eq!((source.width, source.height), (1040.0, 780.0));
     }
 }
 
