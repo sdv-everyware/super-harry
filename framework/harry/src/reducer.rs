@@ -371,7 +371,12 @@ where
                     if let Some(new_doc) = doc_opt {
                         debug!("A document switch available.");
                         new_doc_available = true;
-                        current_doc = Some(new_doc.clone());
+                        // The previous document is a tree of every view of the design: freeing
+                        // a large one takes longer than many frames. This thread has the first
+                        // frame of the new document to produce, so another thread frees it.
+                        if let Some(previous) = current_doc.replace(new_doc.clone()) {
+                            drop_in_background(previous);
+                        }
                         pre_render_caches.clear();
                         // Initialize the SquooshVariantRepository for all display roots.
                         let mut repository = squoosh::repository::SquooshVariantRepository::new(
@@ -810,6 +815,41 @@ impl<CustomActionsType> InputDispatcherCallback<CustomActionsType> {
         if let Err(err) = self.tx.send(Actions::PerformUserInputEvent(event)) {
             warn!("Error dispatching user input event to the looper: {err:?}");
         }
+    }
+}
+
+/// Drops `value` on a thread of its own and returns at once: for a value whose drop takes
+/// long, on a thread that has a frame to produce. Without a thread to give it to, the value
+/// is dropped here.
+fn drop_in_background<T: Send + 'static>(value: T) {
+    // A closure that could not be spawned is dropped inside `spawn`, with the value, on this
+    // thread.
+    if let Err(err) = thread::Builder::new().name("harry-drop".into()).spawn(move || drop(value)) {
+        warn!("Cannot spawn a thread to drop a value, it was dropped here: {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod drop_in_background_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::thread::ThreadId;
+
+    /// Says on which thread it is dropped.
+    struct Told(Sender<ThreadId>);
+
+    impl Drop for Told {
+        fn drop(&mut self) {
+            let _ = self.0.send(thread::current().id());
+        }
+    }
+
+    #[test]
+    fn a_value_is_dropped_on_another_thread() {
+        let (tx, rx) = channel();
+        drop_in_background(Told(tx));
+        let dropped_on = rx.recv_timeout(Duration::from_secs(5)).expect("the value is dropped");
+        assert_ne!(dropped_on, thread::current().id());
     }
 }
 
