@@ -1310,6 +1310,84 @@ mod reducer_tests {
         handle.join().unwrap();
     }
 
+    /// After a swap nothing keeps the previous document: the reducer hands its reference to
+    /// `drop_in_background` (tested on its own for the thread it drops on), and the looper had
+    /// the only other one.
+    #[test]
+    fn test_reducer_lets_the_previous_document_go_after_a_swap() {
+        let max_recv_duration = Duration::from_secs(25);
+        let (side_effects_tx, _side_effects_rx) = channel();
+        let (looper_tx, looper_rx) = channel();
+        let (actions_tx, actions_rx) = channel();
+        let reducer: DefaultReducer<
+            MyState,
+            MyActions,
+            MyUiModel,
+            MySideEffects,
+            MyPerformanceMonitor,
+            MyLayoutHelperManager,
+        > = DefaultReducer::new(
+            MyState::new("state_value".into()),
+            MyUiModel::default(),
+            side_effects_tx,
+            vec![DisplayId::new(0), DisplayId::new(1)],
+            actions_tx,
+            actions_rx,
+            /*animation_spec:*/ None,
+            None::<MyPerformanceMonitor>,
+            None::<MyLayoutHelperManager>,
+            2, // render_ahead_budget
+        );
+        let actions_tx = reducer.action_tx();
+        let handle =
+            reducer.execute::<MyPresenter, StubDocumentLoader>(looper_tx, StubDocumentLoader::new());
+
+        let mut responses = Vec::new();
+        // Swaps the document and gives the one the looper is sent with its first frame.
+        let mut swap = || {
+            let (responder, response_rx) = ChannelResponder::create_with_receiver();
+            responses.push(response_rx);
+            actions_tx
+                .send(Actions::SwapDocument(
+                    DocumentSwitch { document_id: "test_document".to_string() },
+                    responder,
+                ))
+                .expect("Cannot send action");
+            loop {
+                let message =
+                    looper_rx.recv_timeout(max_recv_duration).expect("Expected to receive message");
+                let (document, frame) = match message {
+                    LooperMessage::DocumentAndDisplayList(document, frame, _) => {
+                        (Some(document), frame)
+                    }
+                    LooperMessage::DisplayList(frame)
+                    | LooperMessage::DisplayListAndCamera(frame) => (None, frame),
+                    _ => continue,
+                };
+                // As the looper does when it has drawn a frame: without its token the reducer
+                // renders no further frame once its budget is used up.
+                actions_tx
+                    .send(Actions::FrameComplete(frame.into_render_token()))
+                    .expect("Cannot send action");
+                if let Some(document) = document {
+                    break document;
+                }
+            }
+        };
+
+        let first = std::sync::Arc::downgrade(&swap());
+        assert!(first.upgrade().is_some(), "the reducer draws from the first document");
+        let _second = swap();
+        let deadline = std::time::Instant::now() + max_recv_duration;
+        while first.upgrade().is_some() {
+            assert!(std::time::Instant::now() < deadline, "the first document is still alive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        actions_tx.send(Actions::Exit).expect("Cannot send action");
+        handle.join().unwrap();
+    }
+
     #[test]
     fn test_reducer_save_and_load_wrong_dc_version() {
         let max_recv_duration = Duration::from_secs(5);
