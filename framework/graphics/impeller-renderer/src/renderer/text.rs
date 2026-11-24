@@ -359,7 +359,7 @@ pub fn render_text(
     render_styled_text(
         dlb,
         tc,
-        &vec![StyledTextRun { text: text.to_string(), style: style_to_text_style(style) }],
+        &[StyledTextRun { text: text.to_string(), style: style_to_text_style(style) }],
         style,
         resources,
         rect,
@@ -369,7 +369,7 @@ pub fn render_text(
 pub fn render_styled_text(
     dlb: &mut DisplayListBuilder,
     tc: &TypographyContext,
-    text_runs: &Vec<StyledTextRun>,
+    text_runs: &[StyledTextRun],
     style: &Style,
     resources: &Resources,
     rect: &ImpellerRect,
@@ -411,7 +411,7 @@ struct BuiltParagraphs {
 
 fn build_paragraphs(
     tc: &TypographyContext,
-    text_runs: &Vec<StyledTextRun>,
+    text_runs: &[StyledTextRun],
     style: &Style,
     resources: &Resources,
     rect: &ImpellerRect,
@@ -535,7 +535,7 @@ pub fn measure_text(
 ) -> Option<Size> {
     measure_styled_text(
         tc,
-        &vec![StyledTextRun { text: text.to_string(), style: style_to_text_style(style) }],
+        &[StyledTextRun { text: text.to_string(), style: style_to_text_style(style) }],
         style,
         rect,
     )
@@ -544,7 +544,7 @@ pub fn measure_text(
 // Returns the bounding box which would be used when rendering the provided paragraph.
 pub fn measure_styled_text(
     tc: &TypographyContext,
-    text_runs: &Vec<StyledTextRun>,
+    text_runs: &[StyledTextRun],
     style: &Style,
     rect: &ImpellerRect,
 ) -> Option<Size> {
