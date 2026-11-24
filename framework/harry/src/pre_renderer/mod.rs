@@ -28,8 +28,8 @@ mod update_tests;
 use crate::design_tokens_and_variables::local_variable_collection::LocalVariableCollection;
 use crate::design_tokens_and_variables::DesignTokensAndVariables;
 use crate::pre_render_cache::{
-    customization_hashes, hash_local_variable_collection, structural_changes, PreRenderCache,
-    StructuralChange,
+    customization_hashes, followed_hashes, following_is_cheaper, hash_local_variable_collection,
+    structural_changes, PreRenderCache, StructuralChange,
 };
 use crate::pre_renderer::layout::DynamicLayout;
 use crate::text_helper::TextHelper;
@@ -137,7 +137,29 @@ impl<'a> PreRenderer<'a> {
     ) -> (DisplayList, UpdatePolicy) {
         let mut timer = pass_timing::FrameTimer::start();
         let mut squoosh_view;
-        let hashes = customization_hashes(&self.customizations);
+        let customizations = self.customizations.clone();
+        // The hashes of the frame's customizations. When the customizations of the last frame
+        // and their hashes are at hand, only the nodes that this frame customizes differently
+        // are hashed: a frame in which one opacity changed hashes one node, not every node
+        // and every item of every list.
+        let last_frame =
+            pre_render_cache.last_customizations.as_deref().zip(pre_render_cache.last_hashes);
+        let followed = last_frame.and_then(|(before, last)| {
+            let changed = customizations.changed_since(before);
+            following_is_cheaper(before, &customizations, &changed)
+                .then(|| followed_hashes(last, before, &customizations, &changed))
+        });
+        #[cfg(test)]
+        {
+            pre_render_cache.hashes_followed += followed.is_some() as u32;
+        }
+        let hashes = followed.unwrap_or_else(|| customization_hashes(&customizations));
+        #[cfg(test)]
+        assert_eq!(
+            hashes,
+            customization_hashes(&customizations),
+            "the hashes updated from the last frame's are the hashes of the frame"
+        );
         let (current_structural_layout_hash, current_display_hash) =
             (hashes.structural, hashes.display);
         let current_local_variable_collection_hash =
@@ -165,7 +187,6 @@ impl<'a> PreRenderer<'a> {
         // The nodes whose subtrees are built again in the tree of the last frame, when its
         // structural customizations differ from this frame's only in the variant or the list
         // items of some nodes. None: the tree is reused as it is, or built again.
-        let customizations = self.customizations.clone();
         let changes = if same_tree_inputs && !reuse_resolved_tree {
             Self::changes_in_place(pre_render_cache, &customizations)
         } else {
@@ -290,6 +311,7 @@ impl<'a> PreRenderer<'a> {
 
         pre_render_cache.last_display_hash = current_display_hash;
         pre_render_cache.last_customizations = Some(self.customizations.clone());
+        pre_render_cache.last_hashes = Some(hashes);
         timer.mark(pass_timing::Pass::Resolve);
 
         // PASS 3: Compute the layout.

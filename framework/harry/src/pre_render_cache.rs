@@ -82,6 +82,11 @@ pub struct PreRenderCache {
     /// tree again.
     pub last_customizations: Option<Arc<RenderCustomizations>>,
 
+    /// The hashes of `last_customizations`, written together with it. The next frame updates
+    /// them for the nodes whose customizations changed (`followed_hashes`); without them it
+    /// hashes every node.
+    pub(crate) last_hashes: Option<CustomizationHashes>,
+
     /// The next `unique_id` for a view cloned for a list item. A tree built again starts
     /// them over, a tree updated in place goes on from here.
     pub(crate) next_list_item_uid: u32,
@@ -90,6 +95,11 @@ pub struct PreRenderCache {
     /// updates it in place leaves the number as it is.
     #[cfg(test)]
     pub(crate) trees_built: u32,
+
+    /// For tests: how many frames updated the hashes of the frame before (`followed_hashes`)
+    /// instead of hashing every node.
+    #[cfg(test)]
+    pub(crate) hashes_followed: u32,
 }
 
 /// The hashes of a set of customizations, see `customization_hashes`.
@@ -115,136 +125,219 @@ pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u
     (hashes.structural, hashes.display)
 }
 
+impl CustomizationHashes {
+    /// Adds the part of one node (`node_hashes`) to each of the three hashes.
+    fn add(&mut self, node: CustomizationHashes) {
+        self.structural = self.structural.wrapping_add(node.structural);
+        self.display = self.display.wrapping_add(node.display);
+        self.content = self.content.wrapping_add(node.content);
+    }
+
+    /// Subtracts the part of one node that was added before.
+    fn remove(&mut self, node: CustomizationHashes) {
+        self.structural = self.structural.wrapping_sub(node.structural);
+        self.display = self.display.wrapping_sub(node.display);
+        self.content = self.content.wrapping_sub(node.content);
+    }
+}
+
 /// The structural, display and content hashes of the customizations (`CustomizationHashes`).
 ///
-/// Sorting is performed once to ensure stability and performance.
+/// Each of the three is the sum of the parts of the single nodes (`node_hashes`). Equal
+/// customizations give equal hashes in whatever order their nodes come, and the hashes of a
+/// frame can be updated from those of the frame before (`followed_hashes`).
+///
+/// Customizations that are equal with `==` have equal hashes: 0.0 and -0.0 are hashed alike.
+/// The one exception is in the display hash: an animation override is hashed by its debug
+/// text, in which the two zeros differ.
 pub fn customization_hashes(customizations: &RenderCustomizations) -> CustomizationHashes {
-    let mut structural_hasher = DefaultHasher::new();
-    let mut display_hasher = DefaultHasher::new();
-    let mut content_hasher = DefaultHasher::new();
+    let mut hashes = CustomizationHashes::default();
+    for (key, collection) in customizations.iter() {
+        hashes.add(node_hashes(key, collection));
+    }
+    hashes
+}
 
-    let mut entries: Vec<_> = customizations.iter().collect();
-    entries.sort_unstable_by_key(|(k, _)| *k);
+/// Returns the hashes of the customizations `now`, updated from `last`, the hashes of the
+/// customizations `before`: for every node in `changed`, the nodes that `now` and `before`
+/// customize differently (`RenderCustomizations::changed_since`), the part it had is
+/// subtracted and the part it has is added. The result is what `customization_hashes(now)`
+/// returns, for the cost of the changed nodes instead of every node of the frame.
+///
+/// The exception named at `customization_hashes` applies: a node whose animation override
+/// holds a 0.0 that became -0.0 is not among the changed nodes and keeps its part of the
+/// display hash.
+pub(crate) fn followed_hashes(
+    last: CustomizationHashes,
+    before: &RenderCustomizations,
+    now: &RenderCustomizations,
+    changed: &[&str],
+) -> CustomizationHashes {
+    let mut hashes = last;
+    for name in changed {
+        if let Some(was) = before.get(name) {
+            hashes.remove(node_hashes(name, was));
+        }
+        if let Some(is) = now.get(name) {
+            hashes.add(node_hashes(name, is));
+        }
+    }
+    hashes
+}
 
-    for (key, collection) in entries {
-        // --- Structural Layout Hashing ---
-        let mut node_structural_hasher = DefaultHasher::new();
-        let mut has_structural_layout = false;
+/// Whether updating the hashes for the nodes `changed` costs less than hashing every node of
+/// `now` (`followed_hashes` against `customization_hashes`). A changed node is hashed twice,
+/// as it was and as it is, and a list costs as much as it has items: a frame that changes
+/// the one long list of a few nodes is cheaper to hash in full.
+pub(crate) fn following_is_cheaper(
+    before: &RenderCustomizations,
+    now: &RenderCustomizations,
+    changed: &[&str],
+) -> bool {
+    fn cost(collection: Option<&impl Customized>) -> usize {
+        collection.map_or(0, |c| 1 + c.get_list_customization().map_or(0, |list| list.len()))
+    }
+    let following: usize =
+        changed.iter().map(|name| cost(before.get(name)) + cost(now.get(name))).sum();
+    let in_full: usize = now.iter().map(|(_, collection)| cost(Some(collection))).sum();
+    following <= in_full
+}
 
-        if let Some(v) = collection.get_override() {
-            v.hash(&mut node_structural_hasher);
+/// Returns the bits of `value` for a hash, the same for 0.0 and -0.0: the two are equal
+/// with `==`, which is how the customizations of two frames are compared.
+pub(crate) fn bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// What the customizations `collection` of the node `key` give to each of the three hashes:
+/// the node's name with a hash of the customizations of that kind, and 0 where it has none.
+fn node_hashes(key: &str, collection: &impl Customized) -> CustomizationHashes {
+    // --- Structural Layout Hashing ---
+    let mut node_structural_hasher = DefaultHasher::new();
+    let mut has_structural_layout = false;
+    // --- Content Hashing ---
+    let mut node_content_hasher = DefaultHasher::new();
+    let mut has_content = false;
+
+    if let Some(v) = collection.get_override() {
+        v.hash(&mut node_structural_hasher);
+        has_structural_layout = true;
+    }
+    // List items: which nodes get cloned, in which order, and each item's structural
+    // customizations (e.g. text) are structural. Their display customizations (opacity,
+    // position) and the content descriptor only need a new display list, so a list whose
+    // rows fade or slide does not rebuild the resolved tree every frame.
+    let mut list_display = None;
+    if let Some(v) = collection.get_list_customization() {
+        let mut items_display_hasher = DefaultHasher::new();
+        for item in v.items() {
+            item.unique_id().hash(&mut node_structural_hasher);
+            format!("{:?}", item.node_selector()).hash(&mut node_structural_hasher);
+            let item_hashes = customization_hashes(item.render_customization());
+            item_hashes.structural.hash(&mut node_structural_hasher);
+            item.content_descriptor().hash(&mut items_display_hasher);
+            item_hashes.display.hash(&mut items_display_hasher);
+            item.unique_id().hash(&mut node_content_hasher);
+            item_hashes.content.hash(&mut node_content_hasher);
+            has_content = true;
+        }
+        list_display = Some(items_display_hasher.finish());
+        has_structural_layout = true;
+    }
+    // A text: that the node has one is structural (the override pass sets it in the tree),
+    // what it says is content (set in place, laid out again).
+    if let Some(v) = collection.get_text() {
+        "text".hash(&mut node_structural_hasher);
+        has_structural_layout = true;
+        v.hash(&mut node_content_hasher);
+        has_content = true;
+    }
+    if let Some(v) = collection.get_image_content() {
+        format!("{:?}", v).hash(&mut node_structural_hasher);
+        has_structural_layout = true;
+    }
+    if let Some(v) = collection.get_node_size_override() {
+        v.width().map(bits).hash(&mut node_structural_hasher);
+        v.height().map(bits).hash(&mut node_structural_hasher);
+        has_structural_layout = true;
+    }
+
+    if let Some(v) = collection.get_display() {
+        if v == customizations::render_customizations::DisplayState::Gone {
+            "Gone".hash(&mut node_structural_hasher);
             has_structural_layout = true;
-        }
-        // List items: which nodes get cloned, in which order, and each item's structural
-        // customizations (e.g. text) are structural. Their display customizations (opacity,
-        // position) and the content descriptor only need a new display list, so a list whose
-        // rows fade or slide does not rebuild the resolved tree every frame.
-        let mut list_display = None;
-        if let Some(v) = collection.get_list_customization() {
-            let mut items_display_hasher = DefaultHasher::new();
-            for item in v.items() {
-                item.unique_id().hash(&mut node_structural_hasher);
-                format!("{:?}", item.node_selector()).hash(&mut node_structural_hasher);
-                let item_hashes = customization_hashes(item.render_customization());
-                item_hashes.structural.hash(&mut node_structural_hasher);
-                item.content_descriptor().hash(&mut items_display_hasher);
-                item_hashes.display.hash(&mut items_display_hasher);
-                key.hash(&mut content_hasher);
-                item.unique_id().hash(&mut content_hasher);
-                item_hashes.content.hash(&mut content_hasher);
-            }
-            list_display = Some(items_display_hasher.finish());
-            has_structural_layout = true;
-        }
-        // A text: that the node has one is structural (the override pass sets it in the tree),
-        // what it says is content (set in place, laid out again).
-        if let Some(v) = collection.get_text() {
-            "text".hash(&mut node_structural_hasher);
-            has_structural_layout = true;
-            key.hash(&mut content_hasher);
-            v.hash(&mut content_hasher);
-        }
-        if let Some(v) = collection.get_image_content() {
-            format!("{:?}", v).hash(&mut node_structural_hasher);
-            has_structural_layout = true;
-        }
-        if let Some(v) = collection.get_node_size_override() {
-            format!("{:?}", v).hash(&mut node_structural_hasher);
-            has_structural_layout = true;
-        }
-
-        if let Some(v) = collection.get_display() {
-            if v == customizations::render_customizations::DisplayState::Gone {
-                "Gone".hash(&mut node_structural_hasher);
-                has_structural_layout = true;
-            }
-        }
-
-        if has_structural_layout {
-            key.hash(&mut structural_hasher);
-            node_structural_hasher.finish().hash(&mut structural_hasher);
-        }
-
-        // --- Display Hashing ---
-        let mut node_display_hasher = DefaultHasher::new();
-        let mut has_display = false;
-
-        if let Some(v) = collection.get_visibility() {
-            v.hash(&mut node_display_hasher);
-            has_display = true;
-        }
-        if let Some(v) = collection.get_opacity() {
-            v.to_bits().hash(&mut node_display_hasher);
-            has_display = true;
-        }
-        if let Some(v) = collection.get_meter_value() {
-            v.to_bits().hash(&mut node_display_hasher);
-            has_display = true;
-        }
-        if let Some(v) = collection.get_background_clear() {
-            v.hash(&mut node_display_hasher);
-            has_display = true;
-        }
-        if let Some(v) = collection.is_interactive() {
-            v.hash(&mut node_display_hasher);
-            has_display = true;
-        }
-        if let Some(v) = collection.get_animation_customization() {
-            format!("{:?}", v).hash(&mut node_display_hasher);
-            has_display = true;
-        }
-        // Display, not structural: the position override is only applied as a translation
-        // when the display list is generated (generation.rs); the layout never reads it.
-        // Hashed as structural it made every frame of a moving panel rebuild the resolved
-        // tree and rerun the whole layout.
-        if let Some(v) = collection.get_node_position_override() {
-            v.x().map(f32::to_bits).hash(&mut node_display_hasher);
-            v.y().map(f32::to_bits).hash(&mut node_display_hasher);
-            has_display = true;
-        }
-        if let Some(v) = list_display {
-            v.hash(&mut node_display_hasher);
-            has_display = true;
-        }
-        // Display, not structural: only the display list reads an external image (an entry
-        // with its tag, generation.rs); the resolved tree and the layout never do. Hashed as
-        // structural, a zone that came or went built the whole tree again, also in the middle
-        // of an animation.
-        if let Some(v) = collection.get_external_image_content() {
-            v.tag.hash(&mut node_display_hasher);
-            has_display = true;
-        }
-
-        if has_display {
-            key.hash(&mut display_hasher);
-            node_display_hasher.finish().hash(&mut display_hasher);
         }
     }
 
+    // --- Display Hashing ---
+    let mut node_display_hasher = DefaultHasher::new();
+    let mut has_display = false;
+
+    if let Some(v) = collection.get_visibility() {
+        v.hash(&mut node_display_hasher);
+        has_display = true;
+    }
+    if let Some(v) = collection.get_opacity() {
+        bits(v).hash(&mut node_display_hasher);
+        has_display = true;
+    }
+    if let Some(v) = collection.get_meter_value() {
+        bits(v).hash(&mut node_display_hasher);
+        has_display = true;
+    }
+    if let Some(v) = collection.get_background_clear() {
+        v.hash(&mut node_display_hasher);
+        has_display = true;
+    }
+    if let Some(v) = collection.is_interactive() {
+        v.hash(&mut node_display_hasher);
+        has_display = true;
+    }
+    if let Some(v) = collection.get_animation_customization() {
+        format!("{:?}", v).hash(&mut node_display_hasher);
+        has_display = true;
+    }
+    // Display, not structural: the position override is only applied as a translation
+    // when the display list is generated (generation.rs); the layout never reads it.
+    // Hashed as structural it made every frame of a moving panel rebuild the resolved
+    // tree and rerun the whole layout.
+    if let Some(v) = collection.get_node_position_override() {
+        v.x().map(bits).hash(&mut node_display_hasher);
+        v.y().map(bits).hash(&mut node_display_hasher);
+        has_display = true;
+    }
+    if let Some(v) = list_display {
+        v.hash(&mut node_display_hasher);
+        has_display = true;
+    }
+    // Display, not structural: only the display list reads an external image (an entry
+    // with its tag, generation.rs); the resolved tree and the layout never do. Hashed as
+    // structural, a zone that came or went built the whole tree again, also in the middle
+    // of an animation.
+    if let Some(v) = collection.get_external_image_content() {
+        v.tag.hash(&mut node_display_hasher);
+        has_display = true;
+    }
+
+    // A node's part holds its name: the same customizations on another node are another
+    // part. The parts are summed, so a node without customizations of a kind gives 0.
+    let part = |has: bool, node_hasher: DefaultHasher| {
+        if !has {
+            return 0;
+        }
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        node_hasher.finish().hash(&mut hasher);
+        hasher.finish()
+    };
     CustomizationHashes {
-        structural: structural_hasher.finish(),
-        display: display_hasher.finish(),
-        content: content_hasher.finish(),
+        structural: part(has_structural_layout, node_structural_hasher),
+        display: part(has_display, node_display_hasher),
+        content: part(has_content, node_content_hasher),
     }
 }
 
@@ -272,12 +365,14 @@ pub(crate) fn same_list_item(
 
 /// The structural customizations of a node that the resolved tree cannot take in place: that
 /// it has a text, its image, its size, that it is gone. As `customization_hashes` hashes them.
-fn fixed_structure(collection: &impl Customized) -> (bool, String, String, bool) {
+fn fixed_structure(
+    collection: &impl Customized,
+) -> (bool, String, Option<(Option<u32>, Option<u32>)>, bool) {
     let describe = |value: Option<String>| value.unwrap_or_default();
     (
         collection.get_text().is_some(),
         describe(collection.get_image_content().map(|v| format!("{:?}", v))),
-        describe(collection.get_node_size_override().map(|v| format!("{:?}", v))),
+        collection.get_node_size_override().map(|v| (v.width().map(bits), v.height().map(bits))),
         collection.get_display() == Some(customizations::render_customizations::DisplayState::Gone),
     )
 }
@@ -350,6 +445,157 @@ mod tests {
         DisplayState, ListCustomization, NodePositionOverride, NodeSizeOverride,
         RenderCustomizations,
     };
+
+    #[test]
+    fn test_hashes_followed_from_the_last_frame_are_the_hashes_of_the_frame() {
+        use customizations::render_customizations::{ListItem, NodeSelector};
+        let list = |ids: &[&str], opacity: f32, label: &str| {
+            ListCustomization::new(
+                ids.iter()
+                    .map(|id| {
+                        let mut item = RenderCustomizations::new();
+                        item.set_opacity("dot", opacity);
+                        item.set_text_content("label", label);
+                        ListItem::new(
+                            id.to_string(),
+                            label.to_string(),
+                            NodeSelector::simple_node("row"),
+                            item,
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let kept = list(&["a", "b"], 1.0, "kept");
+        // frames that differ in every kind of customization, in the nodes they customize and
+        // in a list that is shared, made anew, or changed
+        let frames: Vec<RenderCustomizations> = vec![
+            RenderCustomizations::new(),
+            {
+                let mut c = RenderCustomizations::new();
+                c.set_text_content("title", "one");
+                c.set_opacity("bar", 1.0);
+                c.set_list_override("list", kept.clone());
+                c
+            },
+            {
+                let mut c = RenderCustomizations::new();
+                c.set_text_content("title", "one");
+                c.set_opacity("bar", 0.5);
+                c.set_list_override("list", kept.clone());
+                c
+            },
+            {
+                let mut c = RenderCustomizations::new();
+                c.set_text_content("title", "two");
+                c.set_opacity("bar", 0.5);
+                c.set_override("bar", "state=on");
+                c.set_list_override("list", list(&["a", "b"], 1.0, "kept"));
+                c.set_visibility("badge", false);
+                c
+            },
+            {
+                let mut c = RenderCustomizations::new();
+                c.set_override("bar", "state=off");
+                c.set_meter_value("needle", 30.0);
+                c.set_interactive("needle", true);
+                c.set_list_override("list", list(&["b", "a", "c"], 0.5, "other"));
+                c.set_display("badge", DisplayState::Gone);
+                c.set_node_position_override("card", NodePositionOverride::new(Some(4.0), None));
+                c.set_node_size_override("card", NodeSizeOverride::new(Some(10.0), Some(20.0)));
+                c
+            },
+            {
+                let mut c = RenderCustomizations::new();
+                c.set_text_content("needle", "a text on another node");
+                c.set_list_override("list", list(&[], 1.0, "kept"));
+                c.set_list_override("other list", kept.clone());
+                c
+            },
+        ];
+        for before in &frames {
+            for now in &frames {
+                let changed = now.changed_since(before);
+                assert_eq!(
+                    followed_hashes(customization_hashes(before), before, now, &changed),
+                    customization_hashes(now),
+                    "from {before:?} to {now:?}"
+                );
+            }
+        }
+        // one of the three stays where its kind of customization did not change
+        let (plain, faded) = (customization_hashes(&frames[1]), customization_hashes(&frames[2]));
+        assert_eq!((plain.structural, plain.content), (faded.structural, faded.content));
+        assert_ne!(plain.display, faded.display);
+        // and the content hash tells two texts apart
+        assert_ne!(customization_hashes(&frames[3]).content, faded.content);
+    }
+
+    #[test]
+    fn test_a_zero_of_either_sign_has_one_hash() {
+        // 0.0 and -0.0 are equal, so a node that goes from one to the other is not among the
+        // changed nodes: its part of the hashes must be the same, or the next change of the
+        // node would subtract a part that was never added.
+        let frame = |value: f32| {
+            let mut c = RenderCustomizations::new();
+            c.set_opacity("bar", value);
+            c.set_meter_value("needle", value);
+            c.set_node_position_override("card", NodePositionOverride::new(Some(value), None));
+            c.set_node_size_override("card", NodeSizeOverride::new(Some(value), Some(value)));
+            c
+        };
+        assert_eq!(customization_hashes(&frame(0.0)), customization_hashes(&frame(-0.0)));
+        assert_ne!(customization_hashes(&frame(0.0)), customization_hashes(&frame(5.0)));
+
+        let frames = [frame(0.0), frame(-0.0), frame(5.0), frame(-0.0), frame(0.0)];
+        let mut hashes = customization_hashes(&frames[0]);
+        for pair in frames.windows(2) {
+            let (before, now) = (&pair[0], &pair[1]);
+            hashes = followed_hashes(hashes, before, now, &now.changed_since(before));
+            assert_eq!(hashes, customization_hashes(now));
+        }
+    }
+
+    #[test]
+    fn test_following_is_weighed_by_the_items_of_the_changed_lists() {
+        use customizations::render_customizations::{ListItem, NodeSelector};
+        let list = |rows: usize, opacity: f32| {
+            ListCustomization::new(
+                (0..rows)
+                    .map(|row| {
+                        let mut item = RenderCustomizations::new();
+                        item.set_opacity("dot", opacity);
+                        ListItem::new(
+                            row.to_string(),
+                            row.to_string(),
+                            NodeSelector::simple_node("row"),
+                            item,
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let frame = |rows: usize, row_opacity: f32, bar: f32| {
+            let mut c = RenderCustomizations::new();
+            for node in ["a", "b", "c", "d"] {
+                c.set_visibility(node, true);
+            }
+            c.set_opacity("bar", bar);
+            c.set_list_override("list", list(rows, row_opacity));
+            c
+        };
+        let follows = |before: &RenderCustomizations, now: &RenderCustomizations| {
+            following_is_cheaper(before, now, &now.changed_since(before))
+        };
+        // one plain node of six changed
+        assert!(follows(&frame(20, 1.0, 1.0), &frame(20, 1.0, 0.5)));
+        // the long list changed: hashing it as it was and as it is costs more than the frame
+        assert!(!follows(&frame(20, 1.0, 1.0), &frame(20, 0.5, 1.0)));
+        // a short list among many nodes
+        assert!(follows(&frame(1, 1.0, 1.0), &frame(1, 0.5, 1.0)));
+        // nothing changed
+        assert!(follows(&frame(20, 1.0, 1.0), &frame(20, 1.0, 1.0)));
+    }
 
     #[test]
     fn test_hash_stability() {

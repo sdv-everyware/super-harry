@@ -330,7 +330,9 @@ fn structural_parts(collection: &impl Customized) -> Vec<(&'static str, u64)> {
         parts.push(("image", hash(&|h| format!("{image:?}").hash(h))));
     }
     if let Some(size) = collection.get_node_size_override() {
-        parts.push(("size", hash(&|h| format!("{size:?}").hash(h))));
+        use crate::pre_render_cache::bits;
+        let size = (size.width().map(bits), size.height().map(bits));
+        parts.push(("size", hash(&|h| size.hash(h))));
     }
     if collection.get_display() == Some(customizations::render_customizations::DisplayState::Gone) {
         parts.push(("gone", 0));

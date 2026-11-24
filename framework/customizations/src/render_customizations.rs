@@ -96,6 +96,53 @@ pub struct RenderCustomizationCollection {
     debug_outline: Option<Color>,
 }
 
+impl RenderCustomizationCollection {
+    /// Returns true if `self` and `other` hold the same customizations. As `==`, except that
+    /// two list customizations that share their items are the same without their items being
+    /// compared.
+    fn same_as(&self, other: &Self) -> bool {
+        // All fields are named: a field that is added does not compile until it is compared
+        // here.
+        let Self {
+            display,
+            text,
+            variant,
+            image_content,
+            external_image_content,
+            opacity,
+            background_clear,
+            animation,
+            meter_value,
+            resize_node,
+            interactive,
+            node_position,
+            list_customization,
+            debug_outline,
+        } = self;
+        let same_list = match (list_customization, &other.list_customization) {
+            (Some(list), Some(other_list)) => {
+                Arc::ptr_eq(&list.items, &other_list.items) || list == other_list
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        same_list
+            && *display == other.display
+            && *text == other.text
+            && *variant == other.variant
+            && *image_content == other.image_content
+            && *external_image_content == other.external_image_content
+            && *opacity == other.opacity
+            && *background_clear == other.background_clear
+            && *animation == other.animation
+            && *meter_value == other.meter_value
+            && *resize_node == other.resize_node
+            && *interactive == other.interactive
+            && *node_position == other.node_position
+            && *debug_outline == other.debug_outline
+    }
+}
+
 // Only print the values that were set.
 // Expected to print `RenderCustomizationCollection { text: "D" }`
 impl Debug for RenderCustomizationCollection {
@@ -444,6 +491,27 @@ impl RenderCustomizations {
     /// Returns the customization for the given node.
     pub fn get(&self, keyword: &str) -> Option<&impl Customized> {
         self.0.get(keyword)
+    }
+
+    /// Returns the names of the nodes that `self` and `before` customize differently, in no
+    /// particular order: a node that only one of the two customizes, and a node whose
+    /// customizations differ in any way (for a list, in its items or in any customization
+    /// inside an item). A node that is not returned has the same customizations in both.
+    ///
+    /// Customizations are compared with `==`: 0.0 and -0.0 are the same, and a NaN differs
+    /// from every value, itself included. Two list customizations that share their items, as
+    /// a clone does with its original, are the same without their items being compared.
+    pub fn changed_since<'a>(&'a self, before: &'a RenderCustomizations) -> Vec<&'a str> {
+        let mut changed: Vec<&str> = self
+            .0
+            .iter()
+            .filter(|(keyword, now)| !before.0.get(*keyword).is_some_and(|was| was.same_as(now)))
+            .map(|(keyword, _)| keyword.as_str())
+            .collect();
+        changed.extend(
+            before.0.keys().filter(|keyword| !self.0.contains_key(*keyword)).map(String::as_str),
+        );
+        changed
     }
 
     fn update_customization(
@@ -924,5 +992,120 @@ mod tests {
             first_clone.shared_render_customization()
         ));
         assert_eq!(first_clone.render_customization().get("dot").get_opacity(), Some(1.0));
+    }
+
+    #[test]
+    fn changed_since_names_changed_nodes() {
+        fn changed<'a>(
+            now: &'a RenderCustomizations,
+            before: &'a RenderCustomizations,
+        ) -> Vec<&'a str> {
+            let mut changed = now.changed_since(before);
+            changed.sort_unstable();
+            changed
+        }
+        let frame = |opacity: f32, meter: f32, row_opacity: f32| {
+            let mut customizations = RenderCustomizations::new();
+            customizations.set_text_content("title", "the same");
+            customizations.set_opacity("bar", opacity);
+            customizations.set_override("bar", "state=on");
+            customizations.set_meter_value("needle", meter);
+            customizations
+                .set_list_override("list", ListCustomization::new(vec![row(row_opacity)]));
+            customizations
+        };
+        let before = frame(1.0, 10.0, 1.0);
+
+        assert!(changed(&frame(1.0, 10.0, 1.0), &before).is_empty(), "the same customizations");
+        // one customization of a node that has two
+        assert_eq!(changed(&frame(0.5, 10.0, 1.0), &before), ["bar"]);
+        assert_eq!(changed(&frame(0.5, 20.0, 1.0), &before), ["bar", "needle"]);
+        // a customization inside a list item changes the list's node, not a node of its own
+        assert_eq!(changed(&frame(1.0, 10.0, 0.5), &before), ["list"]);
+
+        // a node that only one of the two customizes, either way
+        let mut more = frame(1.0, 10.0, 1.0);
+        more.set_visibility("badge", false);
+        assert_eq!(changed(&more, &before), ["badge"]);
+        assert_eq!(changed(&before, &more), ["badge"]);
+        // another kind of customization on a node that had one
+        let mut interactive = frame(1.0, 10.0, 1.0);
+        interactive.set_interactive("needle", true);
+        assert_eq!(changed(&interactive, &before), ["needle"]);
+
+        // every kind of customization is seen, one at a time
+        let single = |set: &dyn Fn(&mut RenderCustomizations)| {
+            let mut customizations = RenderCustomizations::new();
+            set(&mut customizations);
+            customizations
+        };
+        let image =
+            |width: u32| ImageContentData { width, height: 10, id: ResourceToken::new(1, 2) };
+        let animated = |ms: u64| {
+            AnimationOverride::Custom(AnimationSpec::new(
+                None,
+                Animations::Smooth(SmoothAnimation::new(
+                    Duration::from_millis(ms),
+                    RepeatType::NoRepeat,
+                    Easing::Linear,
+                )),
+            ))
+        };
+        let position = |x: f32| NodePositionOverride::new(Some(x), None);
+        let size = |width: f32| NodeSizeOverride::new(Some(width), None);
+        let colour = |r: f32| Color { r, g: 0.0, b: 0.0, a: 1.0 };
+        let kinds: Vec<(RenderCustomizations, RenderCustomizations)> = vec![
+            (
+                single(&|c| c.set_display(KEY, DisplayState::Visible)),
+                single(&|c| c.set_display(KEY, DisplayState::Gone)),
+            ),
+            (single(&|c| c.set_text_content(KEY, "a")), single(&|c| c.set_text_content(KEY, "b"))),
+            (single(&|c| c.set_override(KEY, "a")), single(&|c| c.set_override(KEY, "b"))),
+            (single(&|c| c.set_image(KEY, image(1))), single(&|c| c.set_image(KEY, image(2)))),
+            (
+                single(&|c| c.set_external_image(KEY, ExternalImageContent::new("a"))),
+                single(&|c| c.set_external_image(KEY, ExternalImageContent::new("b"))),
+            ),
+            (single(&|c| c.set_opacity(KEY, 0.1)), single(&|c| c.set_opacity(KEY, 0.2))),
+            (
+                single(&|c| c.set_background_clear(KEY, true)),
+                single(&|c| c.set_background_clear(KEY, false)),
+            ),
+            (
+                single(&|c| c.set_animation_override(KEY, animated(100))),
+                single(&|c| c.set_animation_override(KEY, animated(200))),
+            ),
+            (single(&|c| c.set_meter_value(KEY, 1.0)), single(&|c| c.set_meter_value(KEY, 2.0))),
+            (
+                single(&|c| c.set_node_size_override(KEY, size(1.0))),
+                single(&|c| c.set_node_size_override(KEY, size(2.0))),
+            ),
+            (single(&|c| c.set_interactive(KEY, true)), single(&|c| c.set_interactive(KEY, false))),
+            (
+                single(&|c| c.set_node_position_override(KEY, position(1.0))),
+                single(&|c| c.set_node_position_override(KEY, position(2.0))),
+            ),
+            (
+                single(&|c| c.set_list_override(KEY, ListCustomization::new(vec![row(1.0)]))),
+                single(&|c| c.set_list_override(KEY, ListCustomization::new(vec![]))),
+            ),
+            (
+                single(&|c| c.set_debug_outline(KEY, colour(0.0))),
+                single(&|c| c.set_debug_outline(KEY, colour(1.0))),
+            ),
+        ];
+        for (one, other) in &kinds {
+            assert_eq!(changed(one, other), [KEY], "{one:?} against {other:?}");
+            assert!(changed(one, one).is_empty(), "{one:?} against itself");
+        }
+
+        // a list that shares its items with the one before is the same, also when an item
+        // holds a NaN, which no comparison of the items finds equal to itself
+        let odd = ListCustomization::new(vec![row(f32::NAN)]);
+        let shared = single(&|c| c.set_list_override(KEY, odd.clone()));
+        assert!(changed(&shared, &single(&|c| c.set_list_override(KEY, odd.clone()))).is_empty());
+        let created_apart =
+            single(&|c| c.set_list_override(KEY, ListCustomization::new(vec![row(f32::NAN)])));
+        assert_eq!(changed(&created_apart, &shared), [KEY]);
     }
 }

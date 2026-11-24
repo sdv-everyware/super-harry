@@ -953,3 +953,36 @@ fn test_a_view_hidden_while_it_animates_shows_what_changed_meanwhile() {
     );
     assert!(shown_next == expected_next, "the next frame asked for differs from a fresh run's");
 }
+
+#[test]
+fn test_a_frame_updates_the_hashes_of_the_frame_before() {
+    let frame = |step: &str, rows: &[(&str, &str, &str)], header: f32, footer: f32| {
+        let mut customizations = screen(step, rows);
+        customizations.set_opacity("Header", header);
+        customizations.set_opacity("Footer", footer);
+        customizations
+    };
+    let mut run = Run::new(Instant::now());
+
+    let first = frame("a", &TWO_ROWS, 1.0, 1.0);
+    run.frame(&first, 0);
+    assert_eq!(run.cache.hashes_followed, 0, "the first frame hashes every node");
+    assert_eq!(run.cache.last_hashes, Some(customization_hashes(&first)));
+
+    // one opacity of four nodes changed: the hashes of the frame before are updated
+    let faded = frame("a", &TWO_ROWS, 0.5, 1.0);
+    run.frame(&faded, 16);
+    assert_eq!(run.cache.hashes_followed, 1);
+    assert_eq!(run.cache.last_hashes, Some(customization_hashes(&faded)));
+
+    // nothing changed
+    run.frame(&faded, 32);
+    assert_eq!(run.cache.hashes_followed, 2);
+
+    // every node changed, the list with more rows: hashing the frame in full costs less
+    let four_rows = [TWO_ROWS[0], TWO_ROWS[1], ("3", "default", "three"), ("4", "default", "four")];
+    let other = frame("b", &four_rows, 0.3, 0.9);
+    run.frame(&other, 48);
+    assert_eq!(run.cache.hashes_followed, 2);
+    assert_eq!(run.cache.last_hashes, Some(customization_hashes(&other)));
+}
