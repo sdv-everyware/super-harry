@@ -199,11 +199,40 @@ impl SquooshViewBuilder {
             should_animate_children: false,
             drawn_style: None,
             drawn_version: next_drawn_version(),
+            applied: None,
+            #[cfg(test)]
+            applied_in_full: 0,
             update_request: UpdateRequest::None,
             list_data: self.list_data,
             variable_bindings: self.variable_bindings,
             explicit_variable_modes: self.explicit_variable_modes,
             component_info: self.component_info,
+        }
+    }
+}
+
+/// What `SquooshView::apply_customization` makes a view's drawn state from, besides the view's
+/// resolved style, the shape of its drawable and a running animation: the opacity its
+/// customization gives it, its parent's opacity and its layout bounds. Held bit by bit: 0.0
+/// and -0.0 are two values here, as they are in the drawn state that is made from them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppliedInputs {
+    customized_opacity: Option<u32>,
+    parent_opacity: u32,
+    layout_bounds: [u32; 4],
+}
+
+impl AppliedInputs {
+    fn new(customized_opacity: Option<f32>, parent_opacity: f32, layout_bounds: &Rect) -> Self {
+        Self {
+            customized_opacity: customized_opacity.map(f32::to_bits),
+            parent_opacity: parent_opacity.to_bits(),
+            layout_bounds: [
+                layout_bounds.x.to_bits(),
+                layout_bounds.y.to_bits(),
+                layout_bounds.width.to_bits(),
+                layout_bounds.height.to_bits(),
+            ],
         }
     }
 }
@@ -244,6 +273,16 @@ pub struct SquooshView {
     /// text or its layout bounds. Unique across every view and tree (a global counter), so a
     /// picture hashed from (unique id, drawn version) of its views names one drawing exactly.
     drawn_version: u64,
+    /// The inputs the drawn state was last made from (`apply_customization`), when making it
+    /// again from the same inputs would change nothing. None when an animation was part of
+    /// it, when it holds a NaN, and after anything else wrote the style, the shape of the
+    /// drawable or the drawn state: every method that writes one of them clears it. A new
+    /// text (`set_text`) leaves it, the drawn state does not depend on the text.
+    applied: Option<AppliedInputs>,
+    /// For tests: how many times `apply_customization` made the drawn state of this view. A
+    /// call that returns because the inputs are those of the last call does not count.
+    #[cfg(test)]
+    applied_in_full: u32,
     list_data: ListViewData,
     /// Bindings that link style properties to variables.
     variable_bindings: Vec<VariableBinding>,
@@ -279,6 +318,9 @@ impl SquooshView {
             should_animate_children: false,
             drawn_style: None,
             drawn_version: next_drawn_version(),
+            applied: None,
+            #[cfg(test)]
+            applied_in_full: 0,
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -310,6 +352,9 @@ impl SquooshView {
             should_animate_children: false,
             drawn_style: None,
             drawn_version: next_drawn_version(),
+            applied: None,
+            #[cfg(test)]
+            applied_in_full: 0,
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -331,6 +376,8 @@ impl SquooshView {
     where
         F: Fn(&str) -> Option<VariableValue>,
     {
+        // The bindings write the style and the shape that the drawn state is made from.
+        self.applied = None;
         for binding in &self.variable_bindings {
             if let Some(value) = resolver(&binding.var_id) {
                 match binding.target_field {
@@ -561,12 +608,29 @@ impl SquooshView {
     /// - `original_view_transform`: The transformation object of the view of the node in the
     ///   design that was replaced. None if it wasn't replaced and in that case, the view's
     ///   parameters to be used.
+    ///
+    /// A call with the opacities and the bounds of the last call does nothing when no
+    /// animation runs and nothing wrote the view since: the drawn state is the one it has.
     pub fn apply_customization(
         &mut self,
         view_customization: Option<&impl Customized>,
         parent_opacity: f32,
         layout_bounds: &Rect,
     ) {
+        // Without an animation the drawn state follows from the resolved style, the shape of
+        // the drawable and the three inputs below. With the inputs of the last call and
+        // nothing written to the view since, the rest of this function would compute the
+        // state the view already has: return before the style is copied.
+        let inputs =
+            AppliedInputs::new(view_customization.get_opacity(), parent_opacity, layout_bounds);
+        if self.running_animation.is_none() && self.applied == Some(inputs) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.applied_in_full += 1;
+        }
+
         // Fetch the current animated parameters.
         let output_layout_params = self.animation_layout_params();
 
@@ -704,12 +768,22 @@ impl SquooshView {
             self.bump_drawn_version();
         }
 
+        // Bounds or a style with a NaN in them are equal to nothing, themselves included:
+        // made again from the same, they count as changed again.
+        let equal_to_itself =
+            is_equal_to_itself(&bounds_override) && is_equal_to_itself(&customized_style);
+
         // The style to draw this frame; the resolved `style` stays as it is. Shared: the
         // display list entries of the view carry it without a copy.
         if self.drawn_style.as_deref() != Some(&customized_style) {
             self.drawn_style = Some(Arc::new(customized_style));
             self.bump_drawn_version();
         }
+
+        // The same three again give this state again, and the view keeps it, unless an
+        // animation is part of it (its value changes from frame to frame) or the state is
+        // not equal to itself (it then gets a new drawn version every time it is made).
+        self.applied = (self.running_animation.is_none() && equal_to_itself).then_some(inputs);
     }
 
     /// The drawn style to share (`drawn_style()`), a copy of the resolved style before any frame.
@@ -736,6 +810,7 @@ impl SquooshView {
         self.should_animate_children = false;
         self.update_request = UpdateRequest::None;
         self.drawn_style = None;
+        self.applied = None;
         self.bump_drawn_version();
     }
 
@@ -836,6 +911,7 @@ impl SquooshView {
     pub fn set_layout_bounds(&mut self, bounds: Rect) {
         if self.layout_params.bounds != Some(bounds) {
             self.layout_params.bounds = Some(bounds);
+            self.applied = None;
             self.bump_drawn_version();
         }
     }
@@ -868,6 +944,8 @@ impl SquooshView {
     /// overrides. Modifying style directly can have unintended side effects
     /// on layout and rendering behavior.
     pub fn style_mut(&mut self) -> &mut Style {
+        // Whatever the caller writes, the drawn state is made from it again.
+        self.applied = None;
         &mut self.style
     }
 
@@ -908,6 +986,8 @@ impl SquooshView {
     pub fn set_text(&mut self, text: String) {
         if let Drawable::Text { content, .. } = &mut self.drawable {
             if *content != text {
+                // The drawn state is not made from the text: what the view was applied with
+                // stays.
                 *content = text;
                 self.bump_drawn_version();
             }
@@ -936,6 +1016,7 @@ impl SquooshView {
     /// Applies a style override to the view's current style.
 
     pub fn apply_style_override(&mut self, style_override: StyleOverride) {
+        self.applied = None;
         if let Some(layout_override) = style_override.layout {
             if let Some(display) = layout_override.display {
                 self.style.layout.display = display;
@@ -1176,6 +1257,9 @@ impl SquooshView {
         self.unique_id = original_id;
         self.node_name = original_name;
         self.component_info = original_component_info;
+        // Another style, another drawable and other drawn parameters: the drawn state is
+        // made again.
+        self.applied = None;
     }
 
     /// Sets the unique ID for this view.
@@ -1187,6 +1271,12 @@ impl SquooshView {
     pub fn set_node_name(&mut self, name: String) {
         self.node_name = name;
     }
+}
+
+/// Whether `value` is equal to itself: false for a value with a NaN in it.
+#[allow(clippy::eq_op)]
+fn is_equal_to_itself<T: PartialEq>(value: &T) -> bool {
+    value == value
 }
 
 /// Resolves which `AnimationSpec` to apply by checking for an override before using a default.
@@ -1482,6 +1572,273 @@ mod tests {
         let mut disabled = RenderCustomizations::new();
         disabled.set_animation_override(name, AnimationOverride::DisableAnimation);
         assert!(!with_default.animates_changes(disabled.get(name)), "disabled by customization");
+    }
+
+    /// What `apply_customization` leaves of a view for the next frame and the display list.
+    fn drawn_state(view: &SquooshView) -> (String, String) {
+        (format!("{:?}", view.layout_params()), format!("{:?}", view.drawn_style()))
+    }
+
+    /// A frame on a view kept from the last frame, with the opacity `customized` from its
+    /// customization. Returns how many times it made the view's drawn state: 1, or 0 when the
+    /// view kept the one it had.
+    fn frame(
+        view: &mut SquooshView,
+        now: Instant,
+        customized: Option<f32>,
+        parent_opacity: f32,
+        layout_bounds: &Rect,
+    ) -> u32 {
+        use customizations::render_customizations::RenderCustomizations;
+        let mut customizations = RenderCustomizations::new();
+        if let Some(opacity) = customized {
+            customizations.set_opacity("view", opacity);
+        }
+        let customization = customizations.get("view");
+        view.animate_changes(now, &mut None, false, customization, layout_bounds, &None);
+        let before = view.applied_in_full;
+        view.apply_customization(customization, parent_opacity, layout_bounds);
+        view.applied_in_full - before
+    }
+
+    #[test]
+    fn test_a_view_applied_with_the_same_again_keeps_its_drawn_state() {
+        let now = Instant::now();
+        let at = Rect::new(10.0, 20.0, 100.0, 50.0);
+        let mut view = SquooshViewBuilder::new().node_name("view".into()).build();
+        assert_eq!(frame(&mut view, now, None, 1.0, &at), 1, "the first frame makes it");
+        let (state, version) = (drawn_state(&view), view.drawn_version());
+        assert_eq!(frame(&mut view, now, None, 1.0, &at), 0, "the same again: it is kept");
+        assert_eq!((drawn_state(&view), view.drawn_version()), (state, version));
+
+        // each of the three it is made from, changed alone
+        assert_eq!(frame(&mut view, now, Some(0.5), 1.0, &at), 1, "another opacity of its own");
+        assert_eq!(frame(&mut view, now, Some(0.5), 0.5, &at), 1, "another one of its parent");
+        let moved = Rect::new(30.0, 20.0, 100.0, 50.0);
+        assert_eq!(frame(&mut view, now, Some(0.5), 0.5, &moved), 1, "other layout bounds");
+        assert_eq!(frame(&mut view, now, Some(0.5), 0.5, &moved), 0);
+        assert_eq!(view.drawn_style().opacity, 0.25);
+        assert_eq!(view.layout_params().bounds(), Some(&moved));
+
+        // a drawn state with a NaN in it is equal to nothing: such a view is made again
+        // every time and gets a new drawn version every time, as it did before
+        assert_eq!(frame(&mut view, now, Some(f32::NAN), 0.5, &moved), 1);
+        let version = view.drawn_version();
+        assert_eq!(frame(&mut view, now, Some(f32::NAN), 0.5, &moved), 1);
+        assert_ne!(view.drawn_version(), version);
+        // also when the NaN comes from the style and not from the three
+        assert_eq!(frame(&mut view, now, None, 0.5, &moved), 1);
+        view.style_mut().opacity = f32::NAN;
+        assert_eq!(frame(&mut view, now, None, 0.5, &moved), 1);
+        assert_eq!(frame(&mut view, now, None, 0.5, &moved), 1);
+
+        // 0.0 and -0.0 are two values: the view gets the zero of the frame
+        let mut view = SquooshViewBuilder::new().node_name("view".into()).build();
+        let (plus, minus) = (Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(-0.0, 0.0, 10.0, 10.0));
+        assert_eq!(frame(&mut view, now, None, 1.0, &plus), 1);
+        assert_eq!(frame(&mut view, now, None, 1.0, &minus), 1);
+        assert!(view.layout_params().bounds().is_some_and(|bounds| bounds.x.is_sign_negative()));
+
+        // the text of a text view is no part of its drawn state
+        let mut text = SquooshViewBuilder::new()
+            .node_name("view".into())
+            .drawable(Drawable::Text { content: "one".to_string(), res_name: None })
+            .build();
+        assert_eq!(frame(&mut text, now, None, 1.0, &at), 1);
+        let state = drawn_state(&text);
+        text.set_text("two".to_string());
+        assert_eq!(frame(&mut text, now, None, 1.0, &at), 0, "a new text: the state is kept");
+        assert_eq!(drawn_state(&text), state);
+    }
+
+    #[test]
+    fn test_a_view_that_keeps_its_drawn_state_is_drawn_as_one_made_again_every_time() {
+        // Two views take the same steps. One forgets before every frame what it was applied
+        // with, so its drawn state is made again every time. After every step the other one
+        // has the same drawn state, and a new drawn version in the same steps.
+        let subject = || {
+            SquooshViewBuilder::new()
+                .node_name("view".into())
+                .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+                .style(Style { opacity: 1.0, ..Style::default() })
+                .variable_bindings(vec![VariableBinding {
+                    var_id: "alpha".to_string(),
+                    target_field: BindingTarget::Opacity,
+                }])
+                .build()
+        };
+        let mut variant = SquooshViewBuilder::new()
+            .node_name("variant".into())
+            .style(Style { opacity: 0.6, ..Style::default() })
+            .build();
+        let start = Instant::now();
+        let (a, b) = (Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(5.0, 0.0, 10.0, 10.0));
+        // The variant was applied with what the view is applied with after the swap: the view
+        // that takes its place must not take what it was applied with.
+        assert_eq!(frame(&mut variant, start, None, 0.5, &b), 1);
+        let moving = move |view: &mut SquooshView| {
+            let params = |x: f32| {
+                SquooshViewParams::new(
+                    Some(Rect::new(x, 0.0, 10.0, 10.0)),
+                    None,
+                    None,
+                    Some(1.0),
+                    None,
+                    None,
+                    None,
+                )
+            };
+            view.running_animation = Some(create_transition_animation(
+                start + Duration::from_millis(300),
+                params(0.0),
+                params(100.0),
+                create_custom_spec(100),
+            ));
+        };
+        type Change = Box<dyn Fn(&mut SquooshView)>;
+        /// A step of the table: something is done to the view, then a frame follows.
+        struct Step {
+            what: &'static str,
+            change: Change,
+            /// The time of the frame, in ms after the start.
+            at_ms: u64,
+            /// The opacity of the customization, the parent's opacity and the layout bounds
+            /// that the frame applies.
+            customized: Option<f32>,
+            parent_opacity: f32,
+            bounds: Rect,
+            /// How many times the frame makes the drawn state of the view that keeps it.
+            made: u32,
+        }
+        fn step(
+            what: &'static str,
+            change: Change,
+            at_ms: u64,
+            customized: Option<f32>,
+            parent_opacity: f32,
+            bounds: Rect,
+            made: u32,
+        ) -> Step {
+            Step { what, change, at_ms, customized, parent_opacity, bounds, made }
+        }
+        let nothing = || -> Change { Box::new(|_: &mut SquooshView| {}) };
+        let steps = vec![
+            step("the first frame", nothing(), 0, None, 1.0, a, 1),
+            step("the same", nothing(), 16, None, 1.0, a, 0),
+            step("an opacity of its own", nothing(), 32, Some(0.5), 1.0, a, 1),
+            step("its parent's opacity", nothing(), 48, Some(0.5), 0.5, a, 1),
+            step("other bounds", nothing(), 64, Some(0.5), 0.5, b, 1),
+            step("the same", nothing(), 80, Some(0.5), 0.5, b, 0),
+            step("no opacity of its own", nothing(), 96, None, 0.5, b, 1),
+            step(
+                "its style written",
+                Box::new(|view: &mut SquooshView| view.style_mut().opacity = 0.3),
+                112,
+                None,
+                0.5,
+                b,
+                1,
+            ),
+            step("the same", nothing(), 128, None, 0.5, b, 0),
+            step(
+                "a style override",
+                Box::new(|view: &mut SquooshView| {
+                    view.apply_style_override(StyleOverride {
+                        opacity: Some(0.7),
+                        ..Default::default()
+                    })
+                }),
+                144,
+                None,
+                0.5,
+                b,
+                1,
+            ),
+            step("the same", nothing(), 160, None, 0.5, b, 0),
+            step(
+                "a variable",
+                Box::new(|view: &mut SquooshView| {
+                    view.apply_variable_bindings(&|_: &str| {
+                        Some(VariableValue {
+                            Value: Some(Value::Number(0.25)),
+                            ..Default::default()
+                        })
+                    })
+                }),
+                176,
+                None,
+                0.5,
+                b,
+                1,
+            ),
+            step("the same", nothing(), 192, None, 0.5, b, 0),
+            // the layout puts the view elsewhere, and the frame applies the bounds it had
+            step(
+                "bounds set by a layout",
+                Box::new(move |view: &mut SquooshView| view.set_layout_bounds(a)),
+                208,
+                None,
+                0.5,
+                b,
+                1,
+            ),
+            step(
+                "bounds set to what they are",
+                Box::new(move |view: &mut SquooshView| view.set_layout_bounds(b)),
+                224,
+                None,
+                0.5,
+                b,
+                0,
+            ),
+            step(
+                "its drawn state reset",
+                Box::new(|view: &mut SquooshView| view.reset_drawn_state()),
+                240,
+                None,
+                0.5,
+                b,
+                1,
+            ),
+            step("the same", nothing(), 256, None, 0.5, b, 0),
+            step(
+                "another variant",
+                Box::new(move |view: &mut SquooshView| view.swap_with_variant(&variant)),
+                272,
+                None,
+                0.5,
+                b,
+                1,
+            ),
+            step("the same", nothing(), 288, None, 0.5, b, 0),
+            step("an animation starts", Box::new(moving), 300, None, 0.5, b, 1),
+            step("half way", nothing(), 350, None, 0.5, b, 1),
+            step("after its end: it is dropped", nothing(), 420, None, 0.5, b, 1),
+            step("the frame after", nothing(), 436, None, 0.5, b, 0),
+            step("the same", nothing(), 452, None, 0.5, b, 0),
+        ];
+
+        let (mut kept, mut made_again) = (subject(), subject());
+        for Step { what, change, at_ms, customized, parent_opacity, bounds, made } in &steps {
+            let now = start + Duration::from_millis(*at_ms);
+            let versions = (kept.drawn_version(), made_again.drawn_version());
+            change(&mut kept);
+            change(&mut made_again);
+            made_again.applied = None;
+            assert_eq!(
+                frame(&mut kept, now, *customized, *parent_opacity, bounds),
+                *made,
+                "{what} at {at_ms} ms: the drawn state made"
+            );
+            assert_eq!(frame(&mut made_again, now, *customized, *parent_opacity, bounds), 1);
+            assert_eq!(drawn_state(&kept), drawn_state(&made_again), "{what} at {at_ms} ms");
+            assert_eq!(
+                kept.drawn_version() != versions.0,
+                made_again.drawn_version() != versions.1,
+                "{what} at {at_ms} ms: a new drawn version"
+            );
+            assert_eq!(kept.update_request(), made_again.update_request(), "{what} at {at_ms} ms");
+        }
     }
 
     /// A view with a transition of 100 ms that moves it from x = 0 to x = 100.
