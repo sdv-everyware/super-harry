@@ -631,14 +631,16 @@ impl<'a> PreRenderer<'a> {
             // Also, enter the subtree on the text helper, so it will apply the correct
             // customizations.
             if let Some(child_customizations) = child_customization {
-                self.text_helper.enter_customized_subtree(child_customizations);
+                // The helper shares the item's customizations: no copy per drawn item and
+                // frame.
+                self.text_helper.enter_shared_customized_subtree(child_customizations.clone());
             }
 
             self.generate_dl_recursive(
                 dl,
                 child,
                 Some(view),
-                child_customization.unwrap_or(customizations),
+                child_customization.map_or(customizations, |shared| &**shared),
                 level + 1,
                 Some(absolute_bounds),
                 pictures,
@@ -734,10 +736,12 @@ fn node_content_hash(
     hasher.finish()
 }
 
+/// Returns the children of `view`, each with the customizations of its list item when `view`
+/// is a list: the customizations as the item shares them, for the text helper to keep.
 fn get_customized_children<'a, T: Customized>(
     view: &'a SquooshView,
     view_customization: Option<&'a T>,
-) -> impl Iterator<Item = (&'a SquooshView, Option<&'a RenderCustomizations>)> {
+) -> impl Iterator<Item = (&'a SquooshView, Option<&'a Arc<RenderCustomizations>>)> {
     let item_customizations = view_customization
         .and_then(|cust| cust.get_list_customization())
         .map(|list_customization| list_customization.items());
@@ -745,7 +749,7 @@ fn get_customized_children<'a, T: Customized>(
     view.children().iter().enumerate().map(move |(index, child)| {
         let render_customization = item_customizations
             .and_then(|items| items.get(index))
-            .map(|list_item: &_| list_item.render_customization());
+            .map(|list_item: &_| list_item.shared_render_customization());
 
         (child, render_customization)
     })
@@ -922,7 +926,7 @@ mod tests {
             ),
         ];
         let list_customization = ListCustomization::new(list_items);
-        customizations.set_list_override("parent", list_customization);
+        customizations.set_list_override("parent", list_customization.clone());
 
         // Iterate (children, children's effective customization).
         let child_customization = customizations.get(view.node_name());
@@ -931,6 +935,11 @@ mod tests {
         // Confirm the children are customized with the list item customization we passed.
         assert_eq!(c1.node_name(), "child1");
         assert_eq!(cust1.unwrap().get("child1").get_opacity(), Some(0.5));
+        // The item's own customizations, shared, not a copy of them.
+        assert!(Arc::ptr_eq(
+            cust1.unwrap(),
+            list_customization.items()[0].shared_render_customization()
+        ));
         let (c2, cust2) = iter.next().unwrap();
         assert_eq!(c2.node_name(), "child2");
         assert_eq!(cust2.unwrap().get("child2").get_opacity(), Some(0.8));

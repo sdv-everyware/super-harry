@@ -543,6 +543,9 @@ mod tests {
             _ => None,
         });
         assert_eq!(opacity, Some(1.0), "the item's opacity, not the 0 of the design");
+        // The walk that made the list gave the text helper the item's customizations as the
+        // item shares them: the helper copied none.
+        assert_eq!(prerenderer.text_helper.subtrees_copied, 0);
     }
 
     #[test]

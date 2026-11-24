@@ -45,6 +45,10 @@ pub struct TextHelper {
     localized_content_provider: Arc<Mutex<dyn LocalizedContentProvider + Send>>,
     locale: Locale,
     layout_helper: Option<Arc<Mutex<dyn LayoutHelper + Send>>>,
+    /// For tests: how many times this helper copied the customizations of a subtree it
+    /// entered (`enter_customized_subtree`).
+    #[cfg(test)]
+    pub(crate) subtrees_copied: u32,
 }
 
 impl TextHelper {
@@ -57,7 +61,20 @@ impl TextHelper {
         &mut self,
         subtree_customization: &RenderCustomizations,
     ) {
+        #[cfg(test)]
+        {
+            self.subtrees_copied += 1;
+        }
         self.subtree_customization = Some(Arc::new(subtree_customization.clone()));
+    }
+    /// Notifies the helper that it has entered a subtree with its own customizations, which
+    /// the caller shares (`ListItem::shared_render_customization`). The helper keeps the
+    /// shared customizations and copies nothing.
+    pub(crate) fn enter_shared_customized_subtree(
+        &mut self,
+        subtree_customization: Arc<RenderCustomizations>,
+    ) {
+        self.subtree_customization = Some(subtree_customization);
     }
 
     /// Returns the base render customizations.
@@ -115,6 +132,8 @@ impl TextHelper {
             locale,
             layout_helper,
             subtree_customization: None,
+            #[cfg(test)]
+            subtrees_copied: 0,
         }
     }
 
@@ -466,6 +485,24 @@ mod tests {
         let helper = create_test_text_helper_with_customizations(provider, customizations);
         let text = helper.localize_text("test_node", &Some("hello_key".to_string()), "Default");
         assert_eq!(text, "Custom Text");
+    }
+
+    #[test]
+    fn test_a_shared_subtree_customization_is_held_without_a_copy() {
+        let provider = MockProvider::new(Locale::LocaleString("en-US".to_string()));
+        let mut helper =
+            create_test_text_helper_with_customizations(provider, RenderCustomizations::new());
+        let mut item = RenderCustomizations::new();
+        item.set_text_content("test_node", "Item Text");
+        let item = Arc::new(item);
+
+        helper.enter_shared_customized_subtree(item.clone());
+        assert_eq!(Arc::strong_count(&item), 2, "the helper holds the item's own customizations");
+        let text = helper.localize_text("test_node", &Some("hello_key".to_string()), "Default");
+        assert_eq!(text, "Item Text");
+
+        helper.exit_customized_subtree();
+        assert_eq!(Arc::strong_count(&item), 1);
     }
 
     #[test]
