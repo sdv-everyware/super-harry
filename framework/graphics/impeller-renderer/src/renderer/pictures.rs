@@ -147,11 +147,14 @@ mod tests {
         assert_eq!(cache.end_frame(), FrameStats { kept: 1, hits: 0, records: 2 });
         assert_eq!(cache.get(1, 11), Some(&"row one, changed"));
 
+        assert_eq!(cache.end_frame(), FrameStats { kept: 1, hits: 1, records: 0 });
+
         // a frame that draws it without recording it puts back what it took: not counted
-        // as recorded, and kept as a picture the frame mentioned
+        // as recorded, and kept as a picture the frame mentioned, also when the frame did
+        // not look it up
         let (hash, picture) = cache.take(1).expect("kept");
         cache.put_back(1, hash, picture);
-        assert_eq!(cache.end_frame(), FrameStats { kept: 1, hits: 1, records: 0 });
+        assert_eq!(cache.end_frame(), FrameStats { kept: 1, hits: 0, records: 0 });
         assert_eq!(cache.get(1, 11), Some(&"row one, changed"));
     }
 

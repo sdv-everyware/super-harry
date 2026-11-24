@@ -391,7 +391,7 @@ pub fn render_styled_text(
 /// A text is laid out to the width of its rect, but nothing cuts it to the rect: more lines
 /// than the rect has room for, or a line that cannot be broken, are drawn outside it. The
 /// part of the screen that a frame draws again is found from the rect of a text and its
-/// font size around it (`damage`), so a text that reaches further is told to the caller.
+/// font size around it (`damage`), so the caller is told of a text that reaches further.
 fn reaches_beyond(
     rect: &ImpellerRect,
     top: f32,
@@ -403,7 +403,7 @@ fn reaches_beyond(
     let fits = top >= rect.y - slack
         && top + height <= rect.y + rect.height + slack
         && longest_line <= rect.width + slack;
-    // not fits, and not `!fits` of a comparison with a NaN that would call it fitting
+    // A comparison with a NaN is false, so a text whose size is not a number does not fit.
     !fits
 }
 
@@ -481,8 +481,9 @@ pub(crate) struct BuiltParagraphs {
     text: Paragraph,
     strokes: Vec<Paragraph>,
     shadows: Option<(Paragraph, ImpellerPoint)>,
-    /// The height of all lines of `text`, and the width of its longest line.
+    /// The height of all lines of `text`.
     height: f32,
+    /// The width of the longest line of `text`.
     longest_line: f32,
 }
 
@@ -826,6 +827,16 @@ mod tests {
         let flat = ImpellerRect { height: -100.0, ..roomy };
         assert!(beyond(flat));
         assert!(beyond(flat));
+        // A rect one pixel high: told from the height of the lines that were built. With
+        // fonts a line of this size is higher than the rect and half the font size; without
+        // fonts it has no height and reaches nowhere.
+        let lines = measure_text(&tc, "speed", &style, &roomy).map_or(0.0, |size| size.height);
+        let low = ImpellerRect { height: 1.0, ..roomy };
+        assert_eq!(beyond(low), lines > low.height + style.font_size / 2.0);
+        // A rect too narrow for the word: told from the width of its longest line.
+        let width = measure_text(&tc, "speed", &style, &roomy).map_or(0.0, |size| size.width);
+        let narrow = ImpellerRect { width: 1.0, ..roomy };
+        assert_eq!(beyond(narrow), width > narrow.width + style.font_size / 2.0);
         // a text that is not drawn reaches nowhere
         let hidden = Arc::new(Style { opacity: 0.0, ..(*style).clone() });
         let mut dlb = DisplayListBuilder::new(None);

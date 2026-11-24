@@ -20,6 +20,7 @@ use crate::renderer::damage::damage;
 use crate::renderer::damage::Damage;
 use crate::renderer::damage::Reason;
 use crate::renderer::damage::ScreenRect;
+use crate::renderer::damage::DEBUG_OUTLINE_WIDTH;
 use crate::renderer::debug::DebugActions;
 use crate::renderer::image::create_texture;
 use crate::renderer::image::create_texture_from_ktx;
@@ -143,8 +144,9 @@ struct FrameCounts {
 
 /// A recorded picture, with the paragraphs of its texts for the next time it is recorded.
 struct Picture {
-    /// None for a picture that was only recorded straight into a part of a frame so far:
-    /// its paragraphs are kept, and it is recorded when a frame draws it from the cache.
+    /// None for a picture that so far was only recorded straight into a part of a frame:
+    /// only its paragraphs are kept. The next frame that does not record it straight into
+    /// itself records it into the cache.
     display_list: Option<impeller::DisplayList>,
     paragraphs: ParagraphCache<BuiltParagraphs>,
     /// A text of the picture reached beyond its rect when the picture was recorded last
@@ -173,6 +175,9 @@ pub struct ImpellerRenderer {
     /// Something changed what the display list that is shown draws: the next frame is drawn
     /// in full.
     repaint_whole: bool,
+    /// Frames are drawn in part where the GL context keeps the last frame
+    /// (HAR_PARTIAL_REPAINT=1).
+    partial_repaint: bool,
     /// The pictures whose content the frame being drawn changed (`damage`).
     changed_pictures: Vec<u32>,
     /// A text outside any picture reached beyond its rect in the last frame recorded.
@@ -312,6 +317,7 @@ impl Default for ImpellerRenderer {
             reference: None,
             shown: None,
             repaint_whole: true,
+            partial_repaint: false,
             changed_pictures: Vec::new(),
             text_beyond_outside: false,
             text_beyond_in_part: false,
@@ -373,6 +379,7 @@ impl ImpellerRenderer {
             reference: None,
             shown: None,
             repaint_whole: true,
+            partial_repaint: partial_repaint_enabled(),
             changed_pictures: Vec::new(),
             text_beyond_outside: false,
             text_beyond_in_part: false,
@@ -583,7 +590,9 @@ impl ImpellerRenderer {
         // The texts of a reference frame outside any picture: built for it alone.
         let mut reference_paragraphs = ParagraphCache::default();
         let mut text_beyond_outside = false;
-        self.text_beyond_in_part = false;
+        if !reference {
+            self.text_beyond_in_part = false;
+        }
         let mut skipping: Option<(u32, usize)> = None;
         for entry in display_list {
             if let Some((skipped_id, depth)) = skipping.as_mut() {
@@ -920,7 +929,7 @@ impl ImpellerRenderer {
                 DisplayListAppearance::DebugOutline { rect, color } => {
                     let mut paint = Paint::new();
                     paint.set_color(&ImpellerColor::from_rgba(color.r, color.g, color.b, color.a));
-                    paint.set_stroke_width(10.0);
+                    paint.set_stroke_width(DEBUG_OUTLINE_WIDTH);
                     paint.set_draw_style(ImpellerDrawStyle::kImpellerDrawStyleStroke);
                     dlb.draw_rect(&squoosh_rect_2_impeller(rect), &paint);
                 }
@@ -976,11 +985,64 @@ impl ImpellerRenderer {
         self.paragraphs.clear();
     }
 
-    /// Drops what was recorded, and marks what the framebuffer shows as not what the next
-    /// frame can build on: something changed what the same display list draws.
+    /// Drops the recorded pictures and has the next frame drawn in full: something changed
+    /// what the same display list draws.
     fn forget_what_was_drawn(&mut self) {
         self.pictures.clear();
         self.repaint_whole = true;
+    }
+
+    /// Returns true if a frame may draw only a part of the screen on top of the frame the
+    /// framebuffer shows.
+    fn draws_in_part(&self) -> bool {
+        // `part_of` takes a row of the screen for a row of the framebuffer, which holds
+        // with the canvas flipped only. A screenshot reads the frame from a surface of its
+        // own, which holds no frame before.
+        cfg!(feature = "flip-canvas")
+            && self.partial_repaint
+            && self.context.gl_context.keeps_frame()
+            && self.screenshot.is_none()
+    }
+
+    /// Returns what the frame for `display_list` has to draw: all of the screen, or, when
+    /// the framebuffer keeps the last frame, the part of the screen in which the list
+    /// differs from the one that is shown. `holes_changed`: an external image moved to a
+    /// display plane or back since the last frame.
+    fn find_damage(&mut self, display_list: &[DisplayListEntry], holes_changed: bool) -> Damage {
+        let partial = self.draws_in_part();
+        let found = match &self.shown {
+            Some(shown) if partial && !self.repaint_whole && !holes_changed => {
+                // As `record_frame` draws them: by the holes found for this frame.
+                let (resources, holes) = (&self.resources, &self.holes);
+                let is_drawn = |tag: &str| {
+                    resources.external_image_backing(tag).is_some() && !holes.contains(tag)
+                };
+                let to_screen = screen_transform(self.dpi, self.display_rotation);
+                let screen = (self.width, self.height);
+                let changed = &mut self.changed_pictures;
+                damage(shown, display_list, to_screen, screen, &is_drawn, changed)
+            }
+            _ => Damage::Whole(Reason::NoLastFrame),
+        };
+        // Before the frame is recorded: what the recording finds (a texture made for an
+        // image) is for the next frame.
+        self.repaint_whole = false;
+        self.limited(found)
+    }
+
+    /// Remembers `display_list` as the one the framebuffer shows, after a frame that drew
+    /// `drawn` of it.
+    fn frame_shown(&mut self, display_list: &[DisplayListEntry], drawn: Damage) {
+        match drawn {
+            _ if !self.draws_in_part() => self.shown = None,
+            // The list that is shown draws the same on the screen: it stays.
+            Damage::Nothing => {}
+            _ => {
+                let shown = self.shown.get_or_insert_with(Vec::new);
+                shown.clear();
+                shown.extend_from_slice(display_list);
+            }
+        }
     }
 
     /// Returns what a frame draws of the damage `found`: the whole screen instead of a rect
@@ -1011,14 +1073,19 @@ impl ImpellerRenderer {
         // SAFETY: The caller made the renderer's GL context current.
         let (dlb, _, _) = unsafe { self.record_frame(display_list, Recording::Whole) };
         let frame = dlb.create_display_list();
-        if let Some(surface) = &mut self.impeller_surface {
-            surface.draw_display_list(&frame);
+        let drawn = match &mut self.impeller_surface {
+            Some(surface) => surface.draw_display_list(&frame),
+            None => false,
+        };
+        if !drawn {
+            // The framebuffer does not show this frame: the next one is drawn in full.
+            self.repaint_whole = true;
         }
     }
 
     /// Draws the rect `rect` of the frame for `display_list` into the renderer's
     /// framebuffer and leaves the rest of the framebuffer as the last frame drew it.
-    /// Tells why when it could not; the framebuffer is then as it was.
+    /// Returns the reason when it could not; the framebuffer is then unchanged.
     ///
     /// Impeller clears the framebuffer of a surface before it draws, so the rect is drawn
     /// on a surface of its own and copied from there. What is outside the rect is dropped
@@ -1032,27 +1099,20 @@ impl ImpellerRenderer {
         display_list: &[DisplayListEntry],
         rect: ScreenRect,
     ) -> Result<(), Reason> {
-        // A few sizes of framebuffers serve every rect.
-        const STEP: i32 = 64;
-        let rounded = |pixels: i32| (pixels + STEP - 1) / STEP * STEP;
-        let (width, height) = (rounded(rect.width), rounded(rect.height));
-        // SAFETY: The caller made the renderer's GL context current.
-        let Some(index) = (unsafe { self.scratch(width, height) }) else {
-            return Err(Reason::NotDrawn);
-        };
-        // A row of the screen is a row of the framebuffer, counted from the framebuffer's
-        // row 0. Impeller counts the rows of a surface from the other end. So the rect lies
-        // in the first rows and columns of the framebuffer it is drawn into, which are the
-        // last rows of that surface.
-        let origin = (rect.x as f32, (self.height as i32 - rect.y - height) as f32);
-        let cull = [0.0, (height - rect.height) as f32, rect.width as f32, rect.height as f32];
-        let part = Recording::Part { origin, cull };
+        let ((width, height), part) = part_of(rect, self.height);
         // SAFETY: The caller made the renderer's GL context current.
         let (dlb, _, _) = unsafe { self.record_frame(display_list, part) };
         if self.text_beyond_in_part {
             // The rect was found from the rects of the texts: it may not hold this one.
             return Err(Reason::TextOverflow);
         }
+        // SAFETY: The caller made the renderer's GL context current.
+        let Some(index) = (unsafe { self.scratch(width, height) }) else {
+            // Not tried again in every frame.
+            log::error!("Frames are drawn in full from now on");
+            self.partial_repaint = false;
+            return Err(Reason::NotDrawn);
+        };
         let frame = dlb.create_display_list();
         let scratch = &mut self.scratches[index];
         if !scratch.surface.draw_display_list(&frame) {
@@ -1150,7 +1210,8 @@ impl ImpellerRenderer {
             Some(surface) if complete => {
                 Some(Scratch { width, height, framebuffer, renderbuffers, surface, used: 0 })
             }
-            _ => {
+            surface => {
+                drop(surface);
                 log::error!("No framebuffer of {width} x {height} for a part of a frame");
                 // SAFETY: The context is current; the objects were made above.
                 unsafe {
@@ -1340,6 +1401,22 @@ impl TakeScreenshot for ImpellerRenderer {
     }
 }
 
+/// Returns the size of the framebuffer the rect `rect` of a screen of `screen_height` rows
+/// is drawn into, and how the frame is recorded for it.
+fn part_of(rect: ScreenRect, screen_height: u32) -> ((i32, i32), Recording) {
+    // A few sizes of framebuffers serve every rect.
+    const STEP: i32 = 64;
+    let rounded = |pixels: i32| (pixels + STEP - 1) / STEP * STEP;
+    let (width, height) = (rounded(rect.width), rounded(rect.height));
+    // A row of the screen is a row of the framebuffer, counted from the framebuffer's row
+    // 0. Impeller counts the rows of a surface from the other end. So the rect lies in the
+    // first rows and columns of the framebuffer it is drawn into, which are the last rows
+    // of that surface.
+    let origin = (rect.x as f32, (screen_height as i32 - rect.y - height) as f32);
+    let cull = [0.0, (height - rect.height) as f32, rect.width as f32, rect.height as f32];
+    ((width, height), Recording::Part { origin, cull })
+}
+
 impl Scratch {
     /// Deletes the framebuffer and its renderbuffers.
     ///
@@ -1357,15 +1434,16 @@ impl Scratch {
     }
 }
 
-/// Returns true if HAR_PARTIAL_REPAINT=1 is set: a frame then draws only the part of the
-/// screen that changed, when the GL context keeps the last frame.
+/// Returns true if HAR_PARTIAL_REPAINT=1 is set: a renderer made then draws only the part
+/// of the screen that changed, when its GL context keeps the last frame.
 fn partial_repaint_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("HAR_PARTIAL_REPAINT").is_ok_and(|v| v == "1"))
 }
 
-/// Returns true if HAR_PARTIAL_CHECK=1 is set: every frame is compared with the same frame
-/// drawn in full (`check_frame`). For tests on a device, it reads the framebuffer back.
+/// Returns true if HAR_PARTIAL_CHECK=1 is set: every frame of a renderer that draws in part
+/// (HAR_PARTIAL_REPAINT=1) is compared with the same frame drawn in full (`check_frame`).
+/// For tests on a device, it reads the framebuffer back.
 fn partial_check_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("HAR_PARTIAL_CHECK").is_ok_and(|v| v == "1"))
@@ -1403,8 +1481,9 @@ impl Renderer for ImpellerRenderer {
         doc: &DesignComposeDefinition,
         image_keys: Option<std::collections::HashSet<String>>,
     ) -> Result<(), HarError> {
-        // What the same display list draws can change: the next frame is drawn in full.
-        self.repaint_whole = true;
+        // A kept picture that draws one of these images holds the texture its key had
+        // before: recorded again.
+        self.forget_what_was_drawn();
         let startup = Instant::now();
 
         let image_count = if let Some(keys) = image_keys {
@@ -1546,26 +1625,10 @@ impl Renderer for ImpellerRenderer {
         // frame, the part of the screen in which its display list differs from the one that
         // is shown.
         let holes_changed = self.place_external_images(display_list);
-        let partial = partial_repaint_enabled()
-            && self.context.gl_context.keeps_frame()
-            && self.screenshot.is_none();
-        let found = match &self.shown {
-            Some(shown) if partial && !self.repaint_whole && !holes_changed => {
-                let resources = &self.resources;
-                let is_drawn = |tag: &str| {
-                    resources.external_image_backing(tag).is_some_and(|image| !image.on_plane())
-                };
-                let to_screen = screen_transform(self.dpi, self.display_rotation);
-                let screen = (self.width, self.height);
-                let changed = &mut self.changed_pictures;
-                damage(shown, display_list, to_screen, screen, &is_drawn, changed)
-            }
-            _ => Damage::Whole(Reason::NoLastFrame),
-        };
-        self.repaint_whole = false;
+        let found = self.find_damage(display_list, holes_changed);
 
         let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
-        let drawn = match self.limited(found) {
+        let drawn = match found {
             Damage::Nothing => Damage::Nothing,
             Damage::Rect(rect) => {
                 // SAFETY: The caller made the renderer's GL context current.
@@ -1585,9 +1648,9 @@ impl Renderer for ImpellerRenderer {
             }
         };
         drop(draw_span);
-        self.shown = partial.then(|| display_list.to_vec());
+        self.frame_shown(display_list, drawn);
         self.count_frame(drawn);
-        if partial && partial_check_enabled() {
+        if self.draws_in_part() && partial_check_enabled() {
             // SAFETY: The caller made the renderer's GL context current.
             unsafe { self.check_frame(display_list, drawn) };
         }
@@ -1835,8 +1898,9 @@ impl Renderer for ImpellerRenderer {
                             resource.width,
                             resource.height,
                         );
-                        // The same display list draws an image it did not draw before.
-                        self.repaint_whole = true;
+                        // A kept picture that draws the image was recorded without this
+                        // texture, or with the one the key had before: recorded again.
+                        self.forget_what_was_drawn();
                         log::info!("Texture created for {name:?}");
                     } else {
                         log::error!(
@@ -1950,10 +2014,10 @@ impl Renderer for ImpellerRenderer {
                     #[allow(clippy::arc_with_non_send_sync)]
                     let image =
                         Image { texture: Arc::new(texture), width, height, is_dirty: false };
-                    // A kept picture that draws the tag holds the old texture: recorded again.
-                    if self.resources.get_external_image(&tag).is_some() {
-                        self.forget_what_was_drawn();
-                    }
+                    // A kept picture that draws the tag was recorded with the texture the tag
+                    // had before, or with none, when this is the first buffer of the image:
+                    // recorded again.
+                    self.forget_what_was_drawn();
                     self.resources.add_external_image(tag, image, external_image);
                 } else {
                     log::error!("Failed to create texture for external image '{}'", tag);
@@ -2632,5 +2696,284 @@ mod record_frame_tests {
         renderer.height = 1080;
         renderer.changed_pictures.clear();
         assert_eq!(renderer.limited(small), Damage::Whole(Reason::TextOverflow));
+
+        // the next frame has no such text outside its pictures
+        record_as(&mut renderer, frame(13, text("fits again")), PART);
+        assert!(!renderer.text_beyond_in_part);
+        assert_eq!(renderer.limited(small), small);
+    }
+
+    /// Runs of text with an area that no line fits into.
+    fn flat_styled_text(text: &str) -> DisplayListEntry {
+        let mut entry = styled_text(text);
+        if let DisplayListAppearance::StyledText { area, .. } = &mut entry.appearance {
+            *area = Rect::new(0.0, 0.0, 2000.0, -100.0);
+        }
+        entry
+    }
+
+    #[test]
+    fn runs_of_text_beyond_their_rect_are_told_of_as_a_string_is() {
+        let mut renderer = ImpellerRenderer::default();
+        (renderer.width, renderer.height) = (1920, 1080);
+        let small = Damage::Rect(ScreenRect { x: 100, y: 100, width: 300, height: 200 });
+
+        // in a picture
+        record(&mut renderer, picture(1, 30, vec![styled_text("fits")]));
+        renderer.changed_pictures = vec![1];
+        assert_eq!(renderer.limited(small), small);
+        record(&mut renderer, picture(1, 31, vec![flat_styled_text("does not fit")]));
+        assert_eq!(renderer.limited(small), Damage::Whole(Reason::TextOverflow));
+
+        // outside any picture, in a whole frame and in a part of one
+        renderer.changed_pictures.clear();
+        record(&mut renderer, vec![styled_text("fits")]);
+        assert_eq!(renderer.limited(small), small);
+        record(&mut renderer, vec![flat_styled_text("does not fit")]);
+        assert_eq!(renderer.limited(small), Damage::Whole(Reason::TextOverflow));
+        record_as(&mut renderer, vec![styled_text("fits")], PART);
+        assert!(!renderer.text_beyond_in_part);
+        record_as(&mut renderer, vec![flat_styled_text("does not fit")], PART);
+        assert!(renderer.text_beyond_in_part);
+    }
+
+    #[test]
+    fn a_reference_frame_leaves_the_texts_outside_the_pictures_as_they_are_kept() {
+        let mut renderer = ImpellerRenderer::default();
+        let list = || vec![text("a"), styled_text("b")];
+        assert_eq!(record(&mut renderer, list()).1, text_stats(0, 2));
+        assert_eq!(record(&mut renderer, list()).1, text_stats(2, 0));
+        // nothing of it is counted, and what the frames keep stays as it was
+        assert_eq!(record_as(&mut renderer, list(), Recording::Reference).1, text_stats(0, 0));
+        assert_eq!(record_as(&mut renderer, list(), Recording::Reference).1, text_stats(0, 0));
+        assert_eq!(record(&mut renderer, list()).1, text_stats(2, 0));
+        // nor does it change what a part of a frame found
+        record_as(&mut renderer, vec![flat_text("does not fit")], PART);
+        assert!(renderer.text_beyond_in_part);
+        record_as(&mut renderer, list(), Recording::Reference);
+        assert!(renderer.text_beyond_in_part);
+    }
+
+    #[test]
+    fn a_part_of_a_frame_keeps_the_paragraphs_of_a_changed_picture_it_never_recorded() {
+        let mut renderer = ImpellerRenderer::default();
+        let frame = |hash: u64| picture(1, hash, vec![text("a")]);
+        renderer.changed_pictures = vec![1];
+        let first = record_as(&mut renderer, frame(10), PART);
+        assert_eq!(first.1, text_stats(0, 1));
+        let again = record_as(&mut renderer, frame(11), PART);
+        assert_eq!(again.1, text_stats(1, 0));
+    }
+
+    /// A GL context whose framebuffer keeps the last frame.
+    struct KeepingGLContext;
+
+    // SAFETY: Nothing is resolved (null) and no GL is called.
+    unsafe impl GLContext for KeepingGLContext {
+        fn resolve_symbol(&self, _name: &str) -> *const std::ffi::c_void {
+            std::ptr::null()
+        }
+
+        unsafe fn swap_buffers(&mut self) -> bool {
+            true
+        }
+
+        fn get_egl_display(&self) -> Option<har_platform_api::looper::HarGlDisplay> {
+            None
+        }
+
+        fn keeps_frame(&self) -> bool {
+            true
+        }
+    }
+
+    /// A renderer of a screen of 1920 x 1080 that draws its frames in part.
+    fn partial_renderer() -> ImpellerRenderer {
+        let mut renderer = ImpellerRenderer::default();
+        *renderer.context = RendererGLContext { gl_context: Box::new(KeepingGLContext) };
+        renderer.partial_repaint = true;
+        (renderer.width, renderer.height) = (1920, 1080);
+        renderer
+    }
+
+    /// What `render` does with the list of a frame, without the drawing: what the frame has
+    /// to draw, and the list as the one that is shown after it.
+    fn next_frame(renderer: &mut ImpellerRenderer, list: &[DisplayListEntry]) -> Damage {
+        let found = renderer.find_damage(list, false);
+        renderer.frame_shown(list, found);
+        found
+    }
+
+    const NO_LAST_FRAME: Damage = Damage::Whole(Reason::NoLastFrame);
+
+    #[test]
+    fn a_frame_draws_the_part_of_the_screen_in_which_its_list_differs() {
+        let mut renderer = partial_renderer();
+        let list = |width: f32| {
+            let rect = Rect::new(0.0, 0.0, width, 40.0);
+            vec![entry(DisplayListAppearance::Rect { rect, style: Default::default() })]
+        };
+        assert_eq!(next_frame(&mut renderer, &list(200.0)), NO_LAST_FRAME, "the first frame");
+        assert_eq!(next_frame(&mut renderer, &list(200.0)), Damage::Nothing);
+        let part = Damage::Rect(ScreenRect { x: 0, y: 0, width: 302, height: 42 });
+        assert_eq!(next_frame(&mut renderer, &list(300.0)), part);
+        // compared with the list of the frame before, not with an older one
+        assert_eq!(next_frame(&mut renderer, &list(300.0)), Damage::Nothing);
+        let part = Damage::Rect(ScreenRect { x: 0, y: 0, width: 302, height: 42 });
+        assert_eq!(next_frame(&mut renderer, &list(100.0)), part);
+
+        // the scale of the screen is applied
+        renderer.dpi = 2.0 * DEFAULT_DPI;
+        assert_eq!(next_frame(&mut renderer, &list(100.0)), Damage::Nothing);
+        let part = Damage::Rect(ScreenRect { x: 0, y: 0, width: 602, height: 82 });
+        assert_eq!(next_frame(&mut renderer, &list(300.0)), part);
+
+        // most of the screen: all of it (`limited`)
+        let most = Damage::Whole(Reason::MostOfTheScreen);
+        let large = vec![rect_entry(Rect::new(0.0, 0.0, 900.0, 400.0))];
+        assert_eq!(next_frame(&mut renderer, &large), most);
+    }
+
+    #[test]
+    fn a_frame_is_drawn_in_full_unless_the_framebuffer_keeps_the_last_frame() {
+        let list = vec![rect()];
+        // a context that does not say that it keeps its frame
+        let mut renderer = partial_renderer();
+        *renderer.context = RendererGLContext::default();
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME);
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME);
+        assert!(renderer.shown.is_none(), "no list is kept for nothing");
+        // the switch is off
+        let mut renderer = partial_renderer();
+        renderer.partial_repaint = false;
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME);
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME);
+        assert!(renderer.shown.is_none());
+        assert!(!ImpellerRenderer::default().partial_repaint, "off unless asked for");
+        // screenshots are taken of whole frames
+        let mut renderer = partial_renderer();
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME);
+        renderer.set_screenshots(true);
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME);
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME);
+        renderer.set_screenshots(false);
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME);
+        assert_eq!(next_frame(&mut renderer, &list), Damage::Nothing);
+    }
+
+    #[test]
+    fn a_frame_is_drawn_in_full_after_what_changes_what_its_list_draws() {
+        let mut renderer = partial_renderer();
+        let list = vec![rect()];
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME, "the first frame");
+        assert_eq!(next_frame(&mut renderer, &list), Damage::Nothing);
+        let changes: [(&str, fn(&mut ImpellerRenderer)); 6] = [
+            ("rotation", |r| r.set_display_rotation(DisplayRotation::CW0)),
+            ("image", |r| r.invalidate_image("key")),
+            ("fonts", |r| r.fonts_changed()),
+            ("screenshots", |r| r.set_screenshots(false)),
+            ("storage", |r| drop(r.replace_raw_image_storage(ResourceManager::default()))),
+            ("recorded pictures", |r| r.forget_what_was_drawn()),
+        ];
+        for (what, change) in changes {
+            change(&mut renderer);
+            assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME, "{what}");
+            assert_eq!(next_frame(&mut renderer, &list), Damage::Nothing, "{what}");
+        }
+
+        // an external image moved to a display plane, or back
+        assert_eq!(renderer.find_damage(&list, true), NO_LAST_FRAME);
+        renderer.frame_shown(&list, NO_LAST_FRAME);
+        assert_eq!(next_frame(&mut renderer, &list), Damage::Nothing);
+
+        // found while the frame is recorded (a texture made for an image): the frame after
+        // it is drawn in full
+        let found = renderer.find_damage(&list, false);
+        renderer.forget_what_was_drawn();
+        renderer.frame_shown(&list, found);
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME);
+        assert_eq!(next_frame(&mut renderer, &list), Damage::Nothing);
+
+        // a rotated screen
+        renderer.set_display_rotation(DisplayRotation::CW90);
+        assert_eq!(next_frame(&mut renderer, &list), NO_LAST_FRAME);
+        let rotated = Damage::Whole(Reason::RotatedScreen);
+        assert_eq!(next_frame(&mut renderer, &list), rotated);
+    }
+
+    #[test]
+    fn a_frame_that_draws_nothing_keeps_the_list_that_is_shown() {
+        // What differs lies off the screen: nothing is drawn, and the list of the frame
+        // before stays the one the next frame is compared with.
+        let mut renderer = partial_renderer();
+        let list = |x: f32, width: f32| {
+            let rect = Rect::new(x, 0.0, width, 40.0);
+            vec![rect_entry(Rect::new(0.0, 0.0, 200.0, 40.0)), rect_entry(rect)]
+        };
+        assert_eq!(next_frame(&mut renderer, &list(3000.0, 10.0)), NO_LAST_FRAME);
+        assert_eq!(next_frame(&mut renderer, &list(3000.0, 20.0)), Damage::Nothing);
+        let width = |renderer: &ImpellerRenderer| {
+            let shown = renderer.shown.as_ref().expect("a list");
+            match &shown[1].appearance {
+                DisplayListAppearance::Rect { rect, .. } => rect.width,
+                _ => panic!("a rect"),
+            }
+        };
+        assert_eq!(width(&renderer), 10.0);
+        // a frame that drew: its list is the one that is shown
+        let part = Damage::Rect(ScreenRect { x: 1798, y: 0, width: 122, height: 42 });
+        assert_eq!(next_frame(&mut renderer, &list(1800.0, 300.0)), part);
+        assert_eq!(width(&renderer), 300.0);
+    }
+
+    fn rect_entry(rect: Rect) -> DisplayListEntry {
+        entry(DisplayListAppearance::Rect { rect, style: Default::default() })
+    }
+
+    #[test]
+    fn a_frame_with_a_changed_text_beyond_its_rect_is_drawn_in_full() {
+        // The rule of `limited` at the place a frame is decided at: a rect found from the
+        // areas of the texts is no bound for a picture whose text reached beyond its area
+        // when it was recorded.
+        let mut renderer = partial_renderer();
+        let frame = |hash: u64, content: DisplayListEntry, width: f32| {
+            picture(1, hash, vec![content, rect_entry(Rect::new(0.0, 0.0, width, 40.0))])
+        };
+        let first = frame(10, text("fits"), 200.0);
+        assert_eq!(next_frame(&mut renderer, &first), NO_LAST_FRAME);
+        record(&mut renderer, first);
+        // the picture that is kept holds a text that fits: a part of the screen
+        let second = frame(11, flat_text("does not fit"), 300.0);
+        let part = Damage::Rect(ScreenRect { x: 0, y: 0, width: 1920, height: 58 });
+        assert_eq!(next_frame(&mut renderer, &second), part);
+        record(&mut renderer, second);
+        // now it holds one that does not
+        let third = frame(12, flat_text("nor does this"), 200.0);
+        assert_eq!(next_frame(&mut renderer, &third), Damage::Whole(Reason::TextOverflow));
+    }
+
+    #[test]
+    fn a_part_lies_in_the_last_rows_of_the_surface_it_is_drawn_on() {
+        // 300 x 70 pixels at (100, 200) of a screen 1080 high, on a surface of 320 x 128:
+        // the rows 200..270 of the screen are the rows 58..128 of that surface, and the
+        // frame is moved so that the screen's row 200 is the surface's row 58.
+        let rect = ScreenRect { x: 100, y: 200, width: 300, height: 70 };
+        let part = Recording::Part { origin: (100.0, 752.0), cull: [0.0, 58.0, 300.0, 70.0] };
+        assert_eq!(part_of(rect, 1080), ((320, 128), part));
+        // a rect of whole steps
+        let rect = ScreenRect { x: 0, y: 0, width: 64, height: 128 };
+        let part = Recording::Part { origin: (0.0, 952.0), cull: [0.0, 0.0, 64.0, 128.0] };
+        assert_eq!(part_of(rect, 1080), ((64, 128), part));
+    }
+
+    #[test]
+    fn a_gl_context_keeps_no_frame_unless_it_says_so() {
+        assert!(!DefaultGLContext.keeps_frame());
+        assert!(KeepingGLContext.keeps_frame());
+    }
+
+    #[test]
+    fn every_reason_has_a_slot_of_its_own() {
+        assert_eq!(Reason::NotDrawn as usize + 1, Reason::COUNT, "the last reason");
     }
 }
