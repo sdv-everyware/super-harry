@@ -792,8 +792,8 @@ unsafe impl GLContext for HarDirectRenderingContext {
         Some((self.width(), self.height()))
     }
 
-    /// The draw buffer is a framebuffer of this context's own: `swap_buffers` copies it to
-    /// the scanout buffer and leaves it as it is. A multisampled one cannot be copied into.
+    /// The draw buffer belongs to this context: `swap_buffers` copies it to the scanout
+    /// buffer and does not change it. A multisampled one cannot be the target of a blit.
     fn keeps_frame(&self) -> bool {
         self.draw_buffer_samples <= 1
     }

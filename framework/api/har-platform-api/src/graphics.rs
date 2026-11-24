@@ -83,8 +83,16 @@ pub unsafe trait GLContext {
         None
     }
 
-    /// Whether the framebuffer the context draws into still holds the last frame after
-    /// `swap_buffers`. A renderer may then draw only the part of a frame that changed.
+    /// Returns true if the framebuffer the context draws into still holds the last frame
+    /// after `swap_buffers`. A renderer may then draw only the part of a frame that changed:
+    /// it copies that part into the framebuffer and leaves the rest as it is.
+    ///
+    /// # Implementation Safety
+    ///
+    /// An implementation that returns true guarantees that the framebuffer bound while a
+    /// frame is drawn is the same object for every frame, that `swap_buffers` leaves its
+    /// content as it is, and that it can be the target of a blit (it is not multisampled).
+    /// Returning true without that leaves old pixels on the screen.
     fn keeps_frame(&self) -> bool {
         false
     }
