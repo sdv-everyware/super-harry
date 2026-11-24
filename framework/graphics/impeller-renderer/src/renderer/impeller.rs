@@ -390,16 +390,18 @@ impl TakeScreenshot for ImpellerRenderer {
     }
 }
 
-/// Converts bounds for an enrtry to size at origin (0, 0).
-///
-/// Using bounds as size is incorrect, as the bounds changes when an element is rotated,
-/// this function should only exists until previous issue with incorrect bounds is fixed.
-/// TODO: b/351757317 - Remove this function when all incorrect bounds use is fixed.
+/// Returns true if HAR_PICTURE_STATS=1 is set: the renderer then logs what its frames kept
+/// and recorded.
 fn picture_stats_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("HAR_PICTURE_STATS").is_ok_and(|v| v == "1"))
 }
 
+/// Converts bounds for an enrtry to size at origin (0, 0).
+///
+/// Using bounds as size is incorrect, as the bounds changes when an element is rotated,
+/// this function should only exists until previous issue with incorrect bounds is fixed.
+/// TODO: b/351757317 - Remove this function when all incorrect bounds use is fixed.
 fn bounds_as_size(entry: &DisplayListEntry) -> ImpellerRect {
     let relative_rect = squoosh_rect_2_impeller(&entry.bounds);
     ImpellerRect { x: 0.0, y: 0.0, width: relative_rect.width, height: relative_rect.height }
