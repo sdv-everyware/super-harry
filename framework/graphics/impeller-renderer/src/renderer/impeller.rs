@@ -359,205 +359,19 @@ impl ImpellerRenderer {
         });
         image
     }
-}
 
-impl Drop for ImpellerRenderer {
-    fn drop(&mut self) {
-        // The fields drop after this, in declaration order. Impeller frees GL objects of this
-        // renderer's context, which may not be the current one: another display's renderer
-        // may have drawn last.
-        // SAFETY: A renderer is dropped on the thread that renders with it, where no other
-        // thread uses its context.
-        if let Err(e) = unsafe { self.context.gl_context.make_current() } {
-            log::error!("Dropping a renderer whose GL context cannot be made current: {:?}", e);
-        }
-    }
-}
-
-impl TakeScreenshot for ImpellerRenderer {
-    /// Extract a screenshot of the last render.
-    /// Requires the `set_screenshots` method to be called before render.
-    fn screenshot(&mut self) -> Result<Screenshot, HarError> {
-        self.screenshot
-            .as_ref()
-            .ok_or_else(|| HarError::Msg("No screenshot available".to_string()))
-            .map(|pixels| {
-                let w = self.width as usize;
-                let h = self.height as usize;
-                log::info!("Impeller screenshot: {}x{}", w, h);
-                Screenshot { bytes: pixels.clone(), width: w, height: h }
-            })
-    }
-}
-
-/// Returns true if HAR_PICTURE_STATS=1 is set: the renderer then logs what its frames kept
-/// and recorded.
-fn picture_stats_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("HAR_PICTURE_STATS").is_ok_and(|v| v == "1"))
-}
-
-/// Converts bounds for an enrtry to size at origin (0, 0).
-///
-/// Using bounds as size is incorrect, as the bounds changes when an element is rotated,
-/// this function should only exists until previous issue with incorrect bounds is fixed.
-/// TODO: b/351757317 - Remove this function when all incorrect bounds use is fixed.
-fn bounds_as_size(entry: &DisplayListEntry) -> ImpellerRect {
-    let relative_rect = squoosh_rect_2_impeller(&entry.bounds);
-    ImpellerRect { x: 0.0, y: 0.0, width: relative_rect.width, height: relative_rect.height }
-}
-
-/// The whole of an image of `width` x `height` pixels, as the source of a draw. Drawn into a
-/// node's rect, an image of another size is scaled to fill the node (har-zone.xml: buffers of
-/// another size are scaled into the node).
-fn image_source_rect(width: u32, height: u32) -> ImpellerRect {
-    ImpellerRect { x: 0.0, y: 0.0, width: width as f32, height: height as f32 }
-}
-
-impl Renderer for ImpellerRenderer {
-    /// Load all images used by a serialized design doc into the renderer.
-    #[tracing::instrument(skip_all)]
-    fn load_images(
-        &mut self,
-        doc: &DesignComposeDefinition,
-        image_keys: Option<std::collections::HashSet<String>>,
-    ) -> Result<(), HarError> {
-        let startup = Instant::now();
-
-        let image_count = if let Some(keys) = image_keys {
-            // A set of image keys was provided, so only load those images.
-            for key in &keys {
-                if let Some(bytes) = doc.images.get(key) {
-                    if is_ktx2(bytes) {
-                        log::info!("Loading KTX2 image: key:{}", key);
-                        if let Some((texture, width, height)) =
-                            create_texture_from_ktx(&self.impeller_context, bytes)
-                        {
-                            log::info!("Upload complete: {}x{}", width, height);
-                            self.resources.add_image(key.clone(), texture, width, height);
-                        } else {
-                            log::error!("Failed to create texture for KTX2 image '{}'", key);
-                        }
-                    } else {
-                        let image_data =
-                            load_image(bytes).map_err(|e| HarError::Msg(e.to_string()))?;
-                        let width = image_data.width();
-                        let height = image_data.height();
-                        let image_bytes = image_data.into_vec();
-                        log::info!(
-                            "Uploading image: key:{} w:{} h:{} size in bytes: {}",
-                            key,
-                            width,
-                            height,
-                            image_bytes.len()
-                        );
-                        if let Some(texture) =
-                            create_texture(&self.impeller_context, width, height, &image_bytes)
-                        {
-                            log::info!("Upload complete");
-                            self.resources.add_image(key.clone(), texture, width, height);
-                        } else {
-                            log::error!("Failed to create texture for image '{}'", key);
-                        }
-                    }
-                }
-            }
-            keys.len()
-        } else {
-            // Load all images in the document.
-            for (key, bytes) in doc.images.iter() {
-                if is_ktx2(bytes) {
-                    log::info!("Loading KTX2 image: key:{}", key);
-                    if let Some((texture, width, height)) =
-                        create_texture_from_ktx(&self.impeller_context, bytes)
-                    {
-                        log::info!("Upload complete: {}x{}", width, height);
-                        self.resources.add_image(key.clone(), texture, width, height);
-                    } else {
-                        log::error!("Failed to create texture for KTX2 image '{}'", key);
-                    }
-                } else {
-                    let image_data = load_image(bytes).map_err(|e| HarError::Msg(e.to_string()))?;
-                    let width = image_data.width();
-                    let height = image_data.height();
-                    let image_bytes = image_data.into_vec();
-                    log::info!(
-                        "Uploading image: key:{} w:{} h:{} size in bytes: {}",
-                        key,
-                        width,
-                        height,
-                        image_bytes.len()
-                    );
-                    if let Some(texture) =
-                        create_texture(&self.impeller_context, width, height, &image_bytes)
-                    {
-                        log::info!("Upload complete");
-                        self.resources.add_image(key.clone(), texture, width, height);
-                    } else {
-                        log::error!("Failed to create texture for image '{}'", key);
-                    }
-                }
-            }
-            doc.images.len()
-        };
-
-        log::info!(
-            "{:?} / {} images decoded and uploaded",
-            Instant::now().duration_since(startup),
-            image_count
-        );
-        Ok(())
-    }
-
-    /// Load a font into the renderer.
+    /// Records the frame that draws `display_list`. Returns the frame's builder and what the
+    /// frame did with its pictures. Nothing is drawn here: `render` draws the recorded frame
+    /// on the surface.
     ///
     /// # Safety
     ///
-    /// The provided Font data must be a valid TrueType font, or OpenType font or font collection.
-    unsafe fn load_font(
+    /// The Renderer's GL context must be current on the thread when the display list holds
+    /// an image: the texture of an image that has none yet is created here.
+    unsafe fn record_frame(
         &mut self,
-        _fonts: Vec<FontInfo>,
-        data: &'static [u8],
-    ) -> Result<(), HarError> {
-        let mapping = ImpellerMapping {
-            data: data.as_ptr(),
-            length: data.len() as u64,
-            // No release needed for static data.
-            // TODO: b/374387252 - Handle dynamic font data properly to enable
-            // runtime asset loading.
-            on_release: None,
-        };
-
-        // # Safety: The ImpellerMapping is properly created with valid font data and the
-        // correct size. No release callback (or release callback user data) is provided, which
-        // is permitted by Impeller.
-
-        let result =
-            unsafe { self.typography_context.register_font(&mapping, std::ptr::null_mut(), None) };
-
-        if result {
-            Ok(())
-        } else {
-            Err(HarError::Msg("Failed to register font".to_string()))
-        }
-    }
-
-    fn loaded_fonts(&self) -> Result<HashSet<FontInfo>, HarError> {
-        // TODO: b/323232323 - Implement this method on ImpellerRenderer to return loaded fonts.
-        Err(HarError::Msg("loaded_fonts not implemented".to_string()))
-    }
-
-    /// Renders a DisplayList using Impeller.
-    ///
-    /// # Safety
-    ///
-    /// The Renderer's GL context must be current on the thread.
-    #[tracing::instrument(skip_all)]
-    unsafe fn render(&mut self, display_list: &[DisplayListEntry]) {
-        if self.impeller_surface.is_none() {
-            return;
-        };
-
+        display_list: &[DisplayListEntry],
+    ) -> (DisplayListBuilder, pictures::FrameStats) {
         // External images that a display plane can show learn where they are drawn on the
         // screen, also when they are in a kept picture whose entries are skipped below: their
         // rect under the transforms this frame applies to it (the nodes' own, the dpi scale).
@@ -924,11 +738,214 @@ impl Renderer for ImpellerRenderer {
                 }
             }
         }
-        let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
         let dlb = builders.pop().expect("the frame's builder");
         if !builders.is_empty() {
             log::error!("{} pictures without EndPicture", builders.len());
         }
+        (dlb, stats)
+    }
+}
+
+impl Drop for ImpellerRenderer {
+    fn drop(&mut self) {
+        // The fields drop after this, in declaration order. Impeller frees GL objects of this
+        // renderer's context, which may not be the current one: another display's renderer
+        // may have drawn last.
+        // SAFETY: A renderer is dropped on the thread that renders with it, where no other
+        // thread uses its context.
+        if let Err(e) = unsafe { self.context.gl_context.make_current() } {
+            log::error!("Dropping a renderer whose GL context cannot be made current: {:?}", e);
+        }
+    }
+}
+
+impl TakeScreenshot for ImpellerRenderer {
+    /// Extract a screenshot of the last render.
+    /// Requires the `set_screenshots` method to be called before render.
+    fn screenshot(&mut self) -> Result<Screenshot, HarError> {
+        self.screenshot
+            .as_ref()
+            .ok_or_else(|| HarError::Msg("No screenshot available".to_string()))
+            .map(|pixels| {
+                let w = self.width as usize;
+                let h = self.height as usize;
+                log::info!("Impeller screenshot: {}x{}", w, h);
+                Screenshot { bytes: pixels.clone(), width: w, height: h }
+            })
+    }
+}
+
+/// Returns true if HAR_PICTURE_STATS=1 is set: the renderer then logs what its frames kept
+/// and recorded.
+fn picture_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("HAR_PICTURE_STATS").is_ok_and(|v| v == "1"))
+}
+
+/// Converts bounds for an enrtry to size at origin (0, 0).
+///
+/// Using bounds as size is incorrect, as the bounds changes when an element is rotated,
+/// this function should only exists until previous issue with incorrect bounds is fixed.
+/// TODO: b/351757317 - Remove this function when all incorrect bounds use is fixed.
+fn bounds_as_size(entry: &DisplayListEntry) -> ImpellerRect {
+    let relative_rect = squoosh_rect_2_impeller(&entry.bounds);
+    ImpellerRect { x: 0.0, y: 0.0, width: relative_rect.width, height: relative_rect.height }
+}
+
+/// The whole of an image of `width` x `height` pixels, as the source of a draw. Drawn into a
+/// node's rect, an image of another size is scaled to fill the node (har-zone.xml: buffers of
+/// another size are scaled into the node).
+fn image_source_rect(width: u32, height: u32) -> ImpellerRect {
+    ImpellerRect { x: 0.0, y: 0.0, width: width as f32, height: height as f32 }
+}
+
+impl Renderer for ImpellerRenderer {
+    /// Load all images used by a serialized design doc into the renderer.
+    #[tracing::instrument(skip_all)]
+    fn load_images(
+        &mut self,
+        doc: &DesignComposeDefinition,
+        image_keys: Option<std::collections::HashSet<String>>,
+    ) -> Result<(), HarError> {
+        let startup = Instant::now();
+
+        let image_count = if let Some(keys) = image_keys {
+            // A set of image keys was provided, so only load those images.
+            for key in &keys {
+                if let Some(bytes) = doc.images.get(key) {
+                    if is_ktx2(bytes) {
+                        log::info!("Loading KTX2 image: key:{}", key);
+                        if let Some((texture, width, height)) =
+                            create_texture_from_ktx(&self.impeller_context, bytes)
+                        {
+                            log::info!("Upload complete: {}x{}", width, height);
+                            self.resources.add_image(key.clone(), texture, width, height);
+                        } else {
+                            log::error!("Failed to create texture for KTX2 image '{}'", key);
+                        }
+                    } else {
+                        let image_data =
+                            load_image(bytes).map_err(|e| HarError::Msg(e.to_string()))?;
+                        let width = image_data.width();
+                        let height = image_data.height();
+                        let image_bytes = image_data.into_vec();
+                        log::info!(
+                            "Uploading image: key:{} w:{} h:{} size in bytes: {}",
+                            key,
+                            width,
+                            height,
+                            image_bytes.len()
+                        );
+                        if let Some(texture) =
+                            create_texture(&self.impeller_context, width, height, &image_bytes)
+                        {
+                            log::info!("Upload complete");
+                            self.resources.add_image(key.clone(), texture, width, height);
+                        } else {
+                            log::error!("Failed to create texture for image '{}'", key);
+                        }
+                    }
+                }
+            }
+            keys.len()
+        } else {
+            // Load all images in the document.
+            for (key, bytes) in doc.images.iter() {
+                if is_ktx2(bytes) {
+                    log::info!("Loading KTX2 image: key:{}", key);
+                    if let Some((texture, width, height)) =
+                        create_texture_from_ktx(&self.impeller_context, bytes)
+                    {
+                        log::info!("Upload complete: {}x{}", width, height);
+                        self.resources.add_image(key.clone(), texture, width, height);
+                    } else {
+                        log::error!("Failed to create texture for KTX2 image '{}'", key);
+                    }
+                } else {
+                    let image_data = load_image(bytes).map_err(|e| HarError::Msg(e.to_string()))?;
+                    let width = image_data.width();
+                    let height = image_data.height();
+                    let image_bytes = image_data.into_vec();
+                    log::info!(
+                        "Uploading image: key:{} w:{} h:{} size in bytes: {}",
+                        key,
+                        width,
+                        height,
+                        image_bytes.len()
+                    );
+                    if let Some(texture) =
+                        create_texture(&self.impeller_context, width, height, &image_bytes)
+                    {
+                        log::info!("Upload complete");
+                        self.resources.add_image(key.clone(), texture, width, height);
+                    } else {
+                        log::error!("Failed to create texture for image '{}'", key);
+                    }
+                }
+            }
+            doc.images.len()
+        };
+
+        log::info!(
+            "{:?} / {} images decoded and uploaded",
+            Instant::now().duration_since(startup),
+            image_count
+        );
+        Ok(())
+    }
+
+    /// Load a font into the renderer.
+    ///
+    /// # Safety
+    ///
+    /// The provided Font data must be a valid TrueType font, or OpenType font or font collection.
+    unsafe fn load_font(
+        &mut self,
+        _fonts: Vec<FontInfo>,
+        data: &'static [u8],
+    ) -> Result<(), HarError> {
+        let mapping = ImpellerMapping {
+            data: data.as_ptr(),
+            length: data.len() as u64,
+            // No release needed for static data.
+            // TODO: b/374387252 - Handle dynamic font data properly to enable
+            // runtime asset loading.
+            on_release: None,
+        };
+
+        // # Safety: The ImpellerMapping is properly created with valid font data and the
+        // correct size. No release callback (or release callback user data) is provided, which
+        // is permitted by Impeller.
+
+        let result =
+            unsafe { self.typography_context.register_font(&mapping, std::ptr::null_mut(), None) };
+
+        if result {
+            Ok(())
+        } else {
+            Err(HarError::Msg("Failed to register font".to_string()))
+        }
+    }
+
+    fn loaded_fonts(&self) -> Result<HashSet<FontInfo>, HarError> {
+        // TODO: b/323232323 - Implement this method on ImpellerRenderer to return loaded fonts.
+        Err(HarError::Msg("loaded_fonts not implemented".to_string()))
+    }
+
+    /// Renders a DisplayList using Impeller.
+    ///
+    /// # Safety
+    ///
+    /// The Renderer's GL context must be current on the thread.
+    #[tracing::instrument(skip_all)]
+    unsafe fn render(&mut self, display_list: &[DisplayListEntry]) {
+        if self.impeller_surface.is_none() {
+            return;
+        };
+
+        // SAFETY: The caller made the renderer's GL context current.
+        let (dlb, _) = unsafe { self.record_frame(display_list) };
+        let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
         let dl = dlb.create_display_list();
         if let Some(surface) = &mut self.impeller_surface {
             surface.draw_display_list(&dl);
@@ -1614,5 +1631,70 @@ mod screen_rect_tests {
         let flipped = Transform::make_scale(1.0, -1.0, 1.0);
         assert_eq!(placed(DEFAULT_DPI, &[flipped], rect), None);
         assert!(screen_transform(DEFAULT_DPI, DisplayRotation::CW90).is_none());
+    }
+}
+
+#[cfg(test)]
+mod record_frame_tests {
+    use super::*;
+    use crate::renderer::pictures::FrameStats;
+
+    fn entry(appearance: DisplayListAppearance) -> DisplayListEntry {
+        let bounds = Rect::new(0.0, 0.0, 200.0, 40.0);
+        DisplayListEntry {
+            bounds,
+            absolute_bounds: bounds,
+            appearance,
+            name: None,
+            interactive: false,
+        }
+    }
+
+    fn rect() -> DisplayListEntry {
+        let rect = Rect::new(0.0, 0.0, 200.0, 40.0);
+        entry(DisplayListAppearance::Rect { rect, style: Default::default() })
+    }
+
+    fn picture(id: u32, content_hash: u64, inside: Vec<DisplayListEntry>) -> Vec<DisplayListEntry> {
+        let mut entries = vec![entry(DisplayListAppearance::BeginPicture { id, content_hash })];
+        entries.extend(inside);
+        entries.push(entry(DisplayListAppearance::EndPicture { id }));
+        entries
+    }
+
+    /// Records `list` as one frame. Returns what the frame did with its pictures.
+    fn record(renderer: &mut ImpellerRenderer, list: Vec<DisplayListEntry>) -> FrameStats {
+        // SAFETY: The lists of these tests hold no image, so nothing here needs a GL context.
+        unsafe { renderer.record_frame(&list) }.1
+    }
+
+    fn picture_stats(kept: usize, hits: u32, records: u32) -> FrameStats {
+        FrameStats { kept, hits, records }
+    }
+
+    #[test]
+    fn a_picture_is_recorded_again_only_when_its_hash_changed() {
+        let mut renderer = ImpellerRenderer::default();
+        let frame = |hash: u64| picture(1, hash, vec![rect()]);
+
+        assert_eq!(record(&mut renderer, frame(10)), picture_stats(1, 0, 1));
+        assert_eq!(record(&mut renderer, frame(10)), picture_stats(1, 1, 0));
+        assert_eq!(record(&mut renderer, frame(11)), picture_stats(1, 0, 1));
+        assert_eq!(record(&mut renderer, frame(11)), picture_stats(1, 1, 0));
+
+        // a picture inside it: recorded with it the first time, kept when only the outer
+        // one changed
+        let nested = |outer: u64, inner: u64| {
+            let mut inside = vec![rect()];
+            inside.extend(picture(2, inner, vec![rect()]));
+            picture(1, outer, inside)
+        };
+        assert_eq!(record(&mut renderer, nested(12, 20)), picture_stats(2, 0, 2));
+        assert_eq!(record(&mut renderer, nested(13, 20)), picture_stats(2, 1, 1));
+        assert_eq!(record(&mut renderer, nested(14, 21)), picture_stats(2, 0, 2));
+
+        // a frame that does not mention a picture drops it
+        assert_eq!(record(&mut renderer, vec![rect()]), picture_stats(0, 0, 0));
+        assert_eq!(record(&mut renderer, frame(11)), picture_stats(1, 0, 1));
     }
 }
