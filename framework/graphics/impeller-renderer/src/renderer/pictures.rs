@@ -65,6 +65,12 @@ impl<T> PictureCache<T> {
         }
     }
 
+    /// The picture `id` as kept, whatever content it was recorded from. Looking at it
+    /// does not count as the frame mentioning it.
+    pub fn peek(&self, id: u32) -> Option<&T> {
+        self.pictures.get(&id).map(|(_, picture)| picture)
+    }
+
     /// Keeps the picture `id` recorded from entries with `content_hash`.
     pub fn insert(&mut self, id: u32, content_hash: u64, picture: T) -> &T {
         self.seen.insert(id);
@@ -130,7 +136,9 @@ mod tests {
         let mut cache = PictureCache::<&str>::default();
         cache.insert(1, 10, "row one");
         assert!(cache.get(1, 11).is_none(), "the content changed");
+        assert_eq!(cache.peek(1), Some(&"row one"), "kept, whatever its content was");
         assert_eq!(cache.take(1), Some((10, "row one")));
+        assert_eq!(cache.peek(1), None);
         assert_eq!(cache.take(1), None, "taken once");
         assert_eq!(cache.take(2), None, "never recorded");
 

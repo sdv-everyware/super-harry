@@ -86,13 +86,16 @@ pub enum Reason {
     Unbounded,
     /// What differs covers most of the screen.
     MostOfTheScreen,
+    /// A picture that changed holds a text that reaches beyond its area: where the text
+    /// was or is drawn is not bounded by its area.
+    TextOverflow,
     /// The part could not be drawn.
     NotDrawn,
 }
 
 impl Reason {
     /// The number of reasons.
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 11;
 }
 
 /// Pixels added around what was computed: an edge that is drawn smoothly reaches into the

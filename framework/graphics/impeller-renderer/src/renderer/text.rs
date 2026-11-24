@@ -354,6 +354,8 @@ fn max_paragraph_width(layout: &Layout, rect: &ImpellerRect) -> Option<f32> {
 ///
 /// The paragraphs built for the string are kept in `cache`, and reused from there when the
 /// string, the style and the rect are the ones of an entry `cache` holds.
+///
+/// Returns true if the text reaches beyond `rect` (`reaches_beyond`).
 pub fn render_text(
     dlb: &mut DisplayListBuilder,
     tc: &TypographyContext,
@@ -362,13 +364,15 @@ pub fn render_text(
     resources: &Resources,
     rect: &ImpellerRect,
     cache: &mut ParagraphCache<BuiltParagraphs>,
-) {
-    render_entry_text(dlb, tc, EntryText::Plain(text), style, resources, rect, cache);
+) -> bool {
+    render_entry_text(dlb, tc, EntryText::Plain(text), style, resources, rect, cache)
 }
 
 /// Render the given runs of text within a given rect using impeller.
 ///
 /// The paragraphs built for the runs are kept in `cache`, as `render_text` keeps them.
+///
+/// Returns true if the text reaches beyond `rect` (`reaches_beyond`).
 pub fn render_styled_text(
     dlb: &mut DisplayListBuilder,
     tc: &TypographyContext,
@@ -377,8 +381,30 @@ pub fn render_styled_text(
     resources: &Resources,
     rect: &ImpellerRect,
     cache: &mut ParagraphCache<BuiltParagraphs>,
-) {
-    render_entry_text(dlb, tc, EntryText::Styled(text_runs), style, resources, rect, cache);
+) -> bool {
+    render_entry_text(dlb, tc, EntryText::Styled(text_runs), style, resources, rect, cache)
+}
+
+/// Returns true if lines of `height` in all and `longest_line` wide, drawn from `top`, reach
+/// beyond `rect` by more than half the font size of `style` at a side.
+///
+/// A text is laid out to the width of its rect, but nothing cuts it to the rect: more lines
+/// than the rect has room for, or a line that cannot be broken, are drawn outside it. The
+/// part of the screen that a frame draws again is found from the rect of a text and its
+/// font size around it (`damage`), so a text that reaches further is told to the caller.
+fn reaches_beyond(
+    rect: &ImpellerRect,
+    top: f32,
+    height: f32,
+    longest_line: f32,
+    style: &Style,
+) -> bool {
+    let slack = style.font_size.abs() / 2.0;
+    let fits = top >= rect.y - slack
+        && top + height <= rect.y + rect.height + slack
+        && longest_line <= rect.width + slack;
+    // not fits, and not `!fits` of a comparison with a NaN that would call it fitting
+    !fits
 }
 
 /// Returns true if a fill or a stroke of the text is an image. A paragraph of such a text
@@ -394,6 +420,7 @@ fn is_drawn_with_image(text: EntryText, style: &Style) -> bool {
 }
 
 /// Draws `text` within `rect`, with the paragraphs `cache` holds for it or with new ones.
+/// Returns true if the text reaches beyond `rect` (`reaches_beyond`).
 fn render_entry_text(
     dlb: &mut DisplayListBuilder,
     tc: &TypographyContext,
@@ -402,7 +429,7 @@ fn render_entry_text(
     resources: &Resources,
     rect: &ImpellerRect,
     cache: &mut ParagraphCache<BuiltParagraphs>,
-) {
+) -> bool {
     let build = || match text {
         EntryText::Plain(text) => {
             let run = StyledTextRun { text: text.to_string(), style: style_to_text_style(style) };
@@ -418,9 +445,11 @@ fn render_entry_text(
         cache.get_or_build(text, style, [rect.x, rect.y, rect.width, rect.height], build)
     };
     let Some(paragraphs) = paragraphs else {
-        return;
+        return false;
     };
     let position = compute_text_position(&paragraphs.text, rect, style);
+    let beyond =
+        reaches_beyond(rect, position.y, paragraphs.height, paragraphs.longest_line, style);
 
     dlb.save();
 
@@ -444,6 +473,7 @@ fn render_entry_text(
         }
     }
     dlb.restore();
+    beyond
 }
 
 /// The paragraphs that draw one text: its glyphs, its strokes and its shadow.
@@ -451,6 +481,9 @@ pub(crate) struct BuiltParagraphs {
     text: Paragraph,
     strokes: Vec<Paragraph>,
     shadows: Option<(Paragraph, ImpellerPoint)>,
+    /// The height of all lines of `text`, and the width of its longest line.
+    height: f32,
+    longest_line: f32,
 }
 
 fn build_paragraphs(
@@ -567,7 +600,14 @@ fn build_paragraphs(
         Some((shadow.unwrap(), point))
     };
 
-    Some(BuiltParagraphs { text: text_p, strokes: stroke_ps, shadows: shadow_p })
+    let (height, longest_line) = (text_p.get_height(), text_p.get_longest_line_width());
+    Some(BuiltParagraphs {
+        text: text_p,
+        strokes: stroke_ps,
+        shadows: shadow_p,
+        height,
+        longest_line,
+    })
 }
 
 // Returns the bounding box which would be used when rendering the provided paragraph.
@@ -735,6 +775,61 @@ mod tests {
             render_styled_text(&mut dlb, &tc, &mixed_runs, &solid, &resources, &rect, &mut cache);
             assert_eq!(cache.finish_recording(), RecordingStats { reused: 0, built: 3 });
         }
+    }
+
+    #[test]
+    fn test_a_text_reaches_beyond_a_rect_it_does_not_fit_into() {
+        let rect = ImpellerRect { x: 10.0, y: 20.0, width: 200.0, height: 40.0 };
+        let style = text_style(1.0);
+        assert_eq!(style.font_size, 16.0, "half of it is allowed at every side");
+        // (top, height, longest line) of the lines
+        let fits = [(20.0, 40.0, 200.0), (12.0, 56.0, 208.0), (30.0, 10.0, 5.0)];
+        for (top, height, longest_line) in fits {
+            assert!(!reaches_beyond(&rect, top, height, longest_line, &style), "{top} {height}");
+        }
+        let beyond = [
+            ("starts above", (11.0, 40.0, 200.0)),
+            ("ends below", (20.0, 49.0, 200.0)),
+            ("more lines than there is room for", (20.0, 120.0, 200.0)),
+            ("a line that is too long", (20.0, 40.0, 209.0)),
+            ("not a number", (f32::NAN, 40.0, 200.0)),
+            ("no height that is a number", (20.0, f32::NAN, 200.0)),
+        ];
+        for (what, (top, height, longest_line)) in beyond {
+            assert!(reaches_beyond(&rect, top, height, longest_line, &style), "{what}");
+        }
+    }
+
+    #[test]
+    fn test_render_text_tells_of_a_text_that_reaches_beyond_its_rect() {
+        let tc = TypographyContext::new();
+        let resources = Resources::new();
+        // lines begin at the top of the rect
+        let style = Arc::new(Style {
+            text_align_vertical: TextAlignVertical::Top,
+            font_size: 40.0,
+            ..(*text_style(1.0)).clone()
+        });
+        let mut cache = ParagraphCache::default();
+        let mut beyond = |rect: ImpellerRect| {
+            let mut dlb = DisplayListBuilder::new(None);
+            let beyond = render_text(&mut dlb, &tc, "speed", &style, &resources, &rect, &mut cache);
+            cache.finish_recording();
+            beyond
+        };
+        let roomy = ImpellerRect { x: 0.0, y: 0.0, width: 2000.0, height: 400.0 };
+        assert!(!beyond(roomy));
+        // again, with the paragraphs that were kept
+        assert!(!beyond(roomy));
+        // A rect that no line fits into, whatever fonts the machine has: on one without
+        // fonts a line has no height.
+        let flat = ImpellerRect { height: -100.0, ..roomy };
+        assert!(beyond(flat));
+        assert!(beyond(flat));
+        // a text that is not drawn reaches nowhere
+        let hidden = Arc::new(Style { opacity: 0.0, ..(*style).clone() });
+        let mut dlb = DisplayListBuilder::new(None);
+        assert!(!render_text(&mut dlb, &tc, "speed", &hidden, &resources, &flat, &mut cache));
     }
 
     #[test]

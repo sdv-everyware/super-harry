@@ -108,6 +108,8 @@ struct OpenPicture {
     /// For an inline picture: the hash and the display list that were kept for it, and are
     /// kept on.
     kept: (u64, Option<impeller::DisplayList>),
+    /// A text of the picture reaches beyond its rect.
+    text_beyond: bool,
 }
 
 /// A framebuffer of the renderer's own, with the surface that draws into it.
@@ -145,6 +147,9 @@ struct Picture {
     /// its paragraphs are kept, and it is recorded when a frame draws it from the cache.
     display_list: Option<impeller::DisplayList>,
     paragraphs: ParagraphCache<BuiltParagraphs>,
+    /// A text of the picture reached beyond its rect when the picture was recorded last
+    /// (`render_text`): what the text draws is not bounded by its rect.
+    text_beyond: bool,
 }
 
 /// Manages the Impeller rendering context, surface, and resources.
@@ -170,6 +175,11 @@ pub struct ImpellerRenderer {
     repaint_whole: bool,
     /// The pictures whose content the frame being drawn changed (`damage`).
     changed_pictures: Vec<u32>,
+    /// A text outside any picture reached beyond its rect in the last frame recorded.
+    text_beyond_outside: bool,
+    /// The part of a frame recorded last holds a text that reaches beyond its rect, in a
+    /// picture that changed or outside any picture: the part may be too small.
+    text_beyond_in_part: bool,
     /// What the frames did, for the statistics.
     frames: FrameCounts,
     /// The pictures of the last frame, drawn again while their content is the same.
@@ -303,6 +313,8 @@ impl Default for ImpellerRenderer {
             shown: None,
             repaint_whole: true,
             changed_pictures: Vec::new(),
+            text_beyond_outside: false,
+            text_beyond_in_part: false,
             frames: FrameCounts::default(),
             pictures: pictures::PictureCache::default(),
             paragraphs: ParagraphCache::default(),
@@ -362,6 +374,8 @@ impl ImpellerRenderer {
             shown: None,
             repaint_whole: true,
             changed_pictures: Vec::new(),
+            text_beyond_outside: false,
+            text_beyond_in_part: false,
             frames: FrameCounts::default(),
             pictures: pictures::PictureCache::default(),
             paragraphs: ParagraphCache::default(),
@@ -568,6 +582,8 @@ impl ImpellerRenderer {
         let mut texts = RecordingStats::default();
         // The texts of a reference frame outside any picture: built for it alone.
         let mut reference_paragraphs = ParagraphCache::default();
+        let mut text_beyond_outside = false;
+        self.text_beyond_in_part = false;
         let mut skipping: Option<(u32, usize)> = None;
         for entry in display_list {
             if let Some((skipped_id, depth)) = skipping.as_mut() {
@@ -607,7 +623,15 @@ impl ImpellerRenderer {
                         Some((hash, picture)) => ((hash, picture.display_list), picture.paragraphs),
                         None => ((0, None), ParagraphCache::default()),
                     };
-                    open_pictures.push(OpenPicture { id, content_hash, paragraphs, inline, kept });
+                    let text_beyond = false;
+                    open_pictures.push(OpenPicture {
+                        id,
+                        content_hash,
+                        paragraphs,
+                        inline,
+                        kept,
+                        text_beyond,
+                    });
                     if !inline {
                         builders.push(DisplayListBuilder::new(None));
                     }
@@ -627,19 +651,23 @@ impl ImpellerRenderer {
                         // recording. Nothing of a reference frame is kept.
                         if !reference {
                             let (hash, display_list) = open.kept;
-                            let picture = Picture { display_list, paragraphs: open.paragraphs };
+                            let (paragraphs, text_beyond) = (open.paragraphs, open.text_beyond);
+                            let picture = Picture { display_list, paragraphs, text_beyond };
                             self.pictures.put_back(open_id, hash, picture);
+                            // A picture is inline in a part because it changed.
+                            self.text_beyond_in_part |= text_beyond;
                         }
                         continue;
                     }
-                    let paragraphs = open.paragraphs;
+                    let (paragraphs, text_beyond) = (open.paragraphs, open.text_beyond);
                     let recorded = builders.pop().expect("the picture's builder");
                     let display_list = recorded.create_display_list();
                     builders
                         .last_mut()
                         .expect("the frame's builder")
                         .draw_display_list(&display_list, 1.0);
-                    let picture = Picture { display_list: Some(display_list), paragraphs };
+                    let picture =
+                        Picture { display_list: Some(display_list), paragraphs, text_beyond };
                     self.pictures.insert(open_id, content_hash, picture);
                 }
                 DisplayListAppearance::PushTransform3D { transform, .. } => {
@@ -723,7 +751,7 @@ impl ImpellerRenderer {
                     );
                 }
                 DisplayListAppearance::Text { text, style, area } => {
-                    render_text(
+                    let beyond = render_text(
                         dlb,
                         &self.typography_context,
                         text,
@@ -736,9 +764,13 @@ impl ImpellerRenderer {
                             None => &mut self.paragraphs,
                         },
                     );
+                    match open_pictures.last_mut() {
+                        Some(open) => open.text_beyond |= beyond,
+                        None => text_beyond_outside |= beyond,
+                    }
                 }
                 DisplayListAppearance::StyledText { text, style, area } => {
-                    render_styled_text(
+                    let beyond = render_styled_text(
                         dlb,
                         &self.typography_context,
                         text,
@@ -751,6 +783,10 @@ impl ImpellerRenderer {
                             None => &mut self.paragraphs,
                         },
                     );
+                    match open_pictures.last_mut() {
+                        Some(open) => open.text_beyond |= beyond,
+                        None => text_beyond_outside |= beyond,
+                    }
                 }
                 DisplayListAppearance::Path { path, stroke, style } => {
                     let rect = bounds_as_size(entry);
@@ -898,6 +934,8 @@ impl ImpellerRenderer {
             return (dlb, pictures::FrameStats::default(), RecordingStats::default());
         }
         texts += self.paragraphs.finish_recording();
+        self.text_beyond_outside = text_beyond_outside;
+        self.text_beyond_in_part |= text_beyond_outside;
         let stats = self.pictures.end_frame();
         log::trace!("pictures: {stats:?}, texts: {texts:?}");
         // HAR_PICTURE_STATS=1: a line every 60 frames, for measuring on a device.
@@ -945,6 +983,25 @@ impl ImpellerRenderer {
         self.repaint_whole = true;
     }
 
+    /// Returns what a frame draws of the damage `found`: the whole screen instead of a rect
+    /// when drawing the rect costs more than that, or when the rect may be too small.
+    fn limited(&self, found: Damage) -> Damage {
+        let Damage::Rect(rect) = found else {
+            return found;
+        };
+        // Drawing most of the screen in part costs more than drawing all of it.
+        if rect.area() * 2 > self.width as i64 * self.height as i64 {
+            return Damage::Whole(Reason::MostOfTheScreen);
+        }
+        // The rect covers the rect of every text that changed, with its font size around
+        // it. A text that reached further when it was drawn last is not covered.
+        let beyond = |id: &u32| self.pictures.peek(*id).is_some_and(|picture| picture.text_beyond);
+        if self.text_beyond_outside || self.changed_pictures.iter().any(beyond) {
+            return Damage::Whole(Reason::TextOverflow);
+        }
+        found
+    }
+
     /// Draws the whole frame for `display_list` on the renderer's surface.
     ///
     /// # Safety
@@ -961,7 +1018,7 @@ impl ImpellerRenderer {
 
     /// Draws the rect `rect` of the frame for `display_list` into the renderer's
     /// framebuffer and leaves the rest of the framebuffer as the last frame drew it.
-    /// Returns false when it could not; the framebuffer is then as it was.
+    /// Tells why when it could not; the framebuffer is then as it was.
     ///
     /// Impeller clears the framebuffer of a surface before it draws, so the rect is drawn
     /// on a surface of its own and copied from there. What is outside the rect is dropped
@@ -970,14 +1027,18 @@ impl ImpellerRenderer {
     /// # Safety
     ///
     /// The Renderer's GL context must be current on the thread.
-    unsafe fn draw_part(&mut self, display_list: &[DisplayListEntry], rect: ScreenRect) -> bool {
+    unsafe fn draw_part(
+        &mut self,
+        display_list: &[DisplayListEntry],
+        rect: ScreenRect,
+    ) -> Result<(), Reason> {
         // A few sizes of framebuffers serve every rect.
         const STEP: i32 = 64;
         let rounded = |pixels: i32| (pixels + STEP - 1) / STEP * STEP;
         let (width, height) = (rounded(rect.width), rounded(rect.height));
         // SAFETY: The caller made the renderer's GL context current.
         let Some(index) = (unsafe { self.scratch(width, height) }) else {
-            return false;
+            return Err(Reason::NotDrawn);
         };
         // A row of the screen is a row of the framebuffer, counted from the framebuffer's
         // row 0. Impeller counts the rows of a surface from the other end. So the rect lies
@@ -988,10 +1049,14 @@ impl ImpellerRenderer {
         let part = Recording::Part { origin, cull };
         // SAFETY: The caller made the renderer's GL context current.
         let (dlb, _, _) = unsafe { self.record_frame(display_list, part) };
+        if self.text_beyond_in_part {
+            // The rect was found from the rects of the texts: it may not hold this one.
+            return Err(Reason::TextOverflow);
+        }
         let frame = dlb.create_display_list();
         let scratch = &mut self.scratches[index];
         if !scratch.surface.draw_display_list(&frame) {
-            return false;
+            return Err(Reason::NotDrawn);
         }
         // SAFETY: The context is current; both framebuffers are its objects.
         unsafe {
@@ -1002,7 +1067,7 @@ impl ImpellerRenderer {
             gl::BlitFramebuffer(0, 0, w, h, x, y, x + w, y + h, gl::COLOR_BUFFER_BIT, gl::NEAREST);
             gl::BindFramebuffer(gl::FRAMEBUFFER, self.framebuffer);
         }
-        true
+        Ok(())
     }
 
     /// Returns the index in `scratches` of a framebuffer of `width` x `height` pixels, made
@@ -1500,28 +1565,23 @@ impl Renderer for ImpellerRenderer {
         self.repaint_whole = false;
 
         let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
-        let screen = self.width as i64 * self.height as i64;
-        let drawn = match found {
-            Damage::Nothing => found,
-            // Drawing most of the screen in part costs more than drawing all of it.
-            Damage::Rect(rect) if rect.area() * 2 <= screen => {
+        let drawn = match self.limited(found) {
+            Damage::Nothing => Damage::Nothing,
+            Damage::Rect(rect) => {
                 // SAFETY: The caller made the renderer's GL context current.
-                let in_part = unsafe { self.draw_part(display_list, rect) };
-                if in_part {
-                    found
-                } else {
-                    // SAFETY: The caller made the renderer's GL context current.
-                    unsafe { self.draw_whole(display_list) };
-                    Damage::Whole(Reason::NotDrawn)
+                match unsafe { self.draw_part(display_list, rect) } {
+                    Ok(()) => Damage::Rect(rect),
+                    Err(reason) => {
+                        // SAFETY: The caller made the renderer's GL context current.
+                        unsafe { self.draw_whole(display_list) };
+                        Damage::Whole(reason)
+                    }
                 }
             }
-            found => {
+            Damage::Whole(reason) => {
                 // SAFETY: The caller made the renderer's GL context current.
                 unsafe { self.draw_whole(display_list) };
-                match found {
-                    Damage::Whole(reason) => Damage::Whole(reason),
-                    _ => Damage::Whole(Reason::MostOfTheScreen),
-                }
+                Damage::Whole(reason)
             }
         };
         drop(draw_span);
@@ -2486,5 +2546,91 @@ mod record_frame_tests {
             record(&mut renderer, frame(10, "a")),
             (picture_stats(1, 1, 0), text_stats(1, 0))
         );
+    }
+
+    /// A text entry with an area that no line fits into, whatever fonts the machine has: on
+    /// one without fonts a line has no height.
+    fn flat_text(text: &str) -> DisplayListEntry {
+        let style = Arc::new(Style {
+            text_align_vertical: squoosh::drawable::text::TextAlignVertical::Top,
+            font_size: 40.0,
+            ..(*text_style()).clone()
+        });
+        entry(DisplayListAppearance::Text {
+            area: Rect::new(0.0, 0.0, 2000.0, -100.0),
+            text: text.to_string(),
+            style,
+        })
+    }
+
+    #[test]
+    fn a_changed_picture_with_a_text_beyond_its_rect_is_not_drawn_in_part() {
+        let mut renderer = ImpellerRenderer::default();
+        renderer.width = 1920;
+        renderer.height = 1080;
+        let small = Damage::Rect(ScreenRect { x: 100, y: 100, width: 300, height: 200 });
+        let most = Damage::Rect(ScreenRect { x: 0, y: 0, width: 1920, height: 541 });
+        let half = Damage::Rect(ScreenRect { x: 0, y: 0, width: 1920, height: 540 });
+
+        // picture 1 holds a text that fits, picture 2 one that does not
+        let frame = |second: DisplayListEntry| {
+            let mut list = picture(1, 10, vec![text("fits")]);
+            list.extend(picture(2, 20, vec![second]));
+            list
+        };
+        record(&mut renderer, frame(flat_text("does not fit")));
+        assert_eq!(renderer.limited(Damage::Nothing), Damage::Nothing);
+        assert_eq!(renderer.limited(small), small, "no picture changed");
+        assert_eq!(renderer.limited(half), half);
+        assert_eq!(renderer.limited(most), Damage::Whole(Reason::MostOfTheScreen));
+        let whole = Damage::Whole(Reason::OtherEntries);
+        assert_eq!(renderer.limited(whole), whole);
+
+        renderer.changed_pictures = vec![1];
+        assert_eq!(renderer.limited(small), small, "its text fits its rect");
+        renderer.changed_pictures = vec![1, 2];
+        assert_eq!(renderer.limited(small), Damage::Whole(Reason::TextOverflow));
+        renderer.changed_pictures = vec![3];
+        assert_eq!(renderer.limited(small), small, "a picture that is not kept");
+
+        // the text was replaced by one that fits: known after the picture was recorded
+        renderer.changed_pictures = vec![2];
+        let mut fitting = frame(text("fits now"));
+        fitting[3] = entry(DisplayListAppearance::BeginPicture { id: 2, content_hash: 21 });
+        record(&mut renderer, fitting);
+        assert_eq!(renderer.limited(small), small);
+    }
+
+    #[test]
+    fn a_part_of_a_frame_tells_of_a_text_beyond_its_rect_in_what_changed() {
+        let mut renderer = ImpellerRenderer::default();
+        let frame = |hash: u64, first: DisplayListEntry| {
+            let mut list = picture(1, hash, vec![first]);
+            list.extend(picture(2, 20, vec![flat_text("in a picture that stays")]));
+            list
+        };
+        record(&mut renderer, frame(10, text("fits")));
+        assert!(!renderer.text_beyond_in_part);
+
+        // picture 1 changed, its text fits; the text of picture 2 is not asked for
+        renderer.changed_pictures = vec![1];
+        record_as(&mut renderer, frame(11, text("fits too")), PART);
+        assert!(!renderer.text_beyond_in_part);
+        // its new text does not fit: the rect of the part may be too small
+        record_as(&mut renderer, frame(12, flat_text("does not fit")), PART);
+        assert!(renderer.text_beyond_in_part);
+        record_as(&mut renderer, frame(13, text("fits again")), PART);
+        assert!(!renderer.text_beyond_in_part);
+
+        // a text outside any picture
+        let mut outside = frame(13, text("fits again"));
+        outside.push(flat_text("outside"));
+        record_as(&mut renderer, outside, PART);
+        assert!(renderer.text_beyond_in_part);
+        let small = Damage::Rect(ScreenRect { x: 0, y: 0, width: 1, height: 1 });
+        renderer.width = 1920;
+        renderer.height = 1080;
+        renderer.changed_pictures.clear();
+        assert_eq!(renderer.limited(small), Damage::Whole(Reason::TextOverflow));
     }
 }
