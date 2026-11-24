@@ -945,4 +945,9 @@ unsafe impl GLContext for ImpellerGLContext {
     fn size(&self) -> Option<(u32, u32)> {
         self.context_manager.borrow_mut().get_context(&self.context_id).ok()?.size()
     }
+
+    fn keeps_frame(&self) -> bool {
+        let mut manager = self.context_manager.borrow_mut();
+        manager.get_context(&self.context_id).is_ok_and(|context| context.keeps_frame())
+    }
 }

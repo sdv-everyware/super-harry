@@ -82,6 +82,12 @@ pub unsafe trait GLContext {
     fn size(&self) -> Option<(u32, u32)> {
         None
     }
+
+    /// Whether the framebuffer the context draws into still holds the last frame after
+    /// `swap_buffers`. A renderer may then draw only the part of a frame that changed.
+    fn keeps_frame(&self) -> bool {
+        false
+    }
 }
 
 /// Represents an error that can occur within an `GLContext`.

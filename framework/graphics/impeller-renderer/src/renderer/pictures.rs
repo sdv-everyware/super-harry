@@ -72,10 +72,25 @@ impl<T> PictureCache<T> {
         &self.pictures.entry(id).insert_entry((content_hash, picture)).into_mut().1
     }
 
-    /// Takes the picture `id` out of the cache, whatever content it was recorded from. The
-    /// recording that replaces it can use what was kept with it.
-    pub fn take(&mut self, id: u32) -> Option<T> {
-        self.pictures.remove(&id).map(|(_, picture)| picture)
+    /// Takes the picture `id` out of the cache, whatever content it was recorded from, with
+    /// the hash of that content. The recording that replaces it can use what was kept with
+    /// it.
+    pub fn take(&mut self, id: u32) -> Option<(u64, T)> {
+        self.pictures.remove(&id)
+    }
+
+    /// Keeps the picture `id` for the next frame although the frame did not look it up: a
+    /// picture inside one that is drawn from the cache draws what it drew, as its entries
+    /// are part of the content the outer one was found by.
+    pub fn keep(&mut self, id: u32) {
+        self.seen.insert(id);
+    }
+
+    /// Keeps the picture `id` that `take` gave, as recorded from entries with `content_hash`:
+    /// for a frame that drew the picture without recording it.
+    pub fn put_back(&mut self, id: u32, content_hash: u64, picture: T) {
+        self.seen.insert(id);
+        self.pictures.insert(id, (content_hash, picture));
     }
 
     /// Drops the pictures the frame did not mention; what the frame did.
@@ -115,7 +130,7 @@ mod tests {
         let mut cache = PictureCache::<&str>::default();
         cache.insert(1, 10, "row one");
         assert!(cache.get(1, 11).is_none(), "the content changed");
-        assert_eq!(cache.take(1), Some("row one"));
+        assert_eq!(cache.take(1), Some((10, "row one")));
         assert_eq!(cache.take(1), None, "taken once");
         assert_eq!(cache.take(2), None, "never recorded");
 
@@ -123,6 +138,28 @@ mod tests {
         cache.insert(1, 11, "row one, changed");
         assert_eq!(cache.end_frame(), FrameStats { kept: 1, hits: 0, records: 2 });
         assert_eq!(cache.get(1, 11), Some(&"row one, changed"));
+
+        // a frame that draws it without recording it puts back what it took: not counted
+        // as recorded, and kept as a picture the frame mentioned
+        let (hash, picture) = cache.take(1).expect("kept");
+        cache.put_back(1, hash, picture);
+        assert_eq!(cache.end_frame(), FrameStats { kept: 1, hits: 1, records: 0 });
+        assert_eq!(cache.get(1, 11), Some(&"row one, changed"));
+    }
+
+    #[test]
+    fn a_picture_that_is_kept_is_not_dropped_by_a_frame_that_did_not_look_it_up() {
+        let mut cache = PictureCache::<&str>::default();
+        cache.insert(1, 10, "outer");
+        cache.insert(2, 20, "inner");
+        cache.end_frame();
+        // the outer one is drawn from the cache, the inner one is only said to be kept
+        cache.get(1, 10);
+        cache.keep(2);
+        cache.keep(3);
+        assert_eq!(cache.end_frame(), FrameStats { kept: 2, hits: 1, records: 0 });
+        assert_eq!(cache.get(2, 20), Some(&"inner"));
+        assert!(cache.get(3, 30).is_none(), "keeping what is not there makes no picture");
     }
 
     #[test]

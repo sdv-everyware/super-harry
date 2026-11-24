@@ -18,6 +18,7 @@ mod impeller;
 pub use impeller::*;
 
 mod arc;
+mod damage;
 mod debug;
 mod image;
 mod paints;

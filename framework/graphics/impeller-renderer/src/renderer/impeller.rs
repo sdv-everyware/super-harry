@@ -16,6 +16,10 @@
 
 use crate::error::Error;
 use crate::renderer::arc::render_arc;
+use crate::renderer::damage::damage;
+use crate::renderer::damage::Damage;
+use crate::renderer::damage::Reason;
+use crate::renderer::damage::ScreenRect;
 use crate::renderer::debug::DebugActions;
 use crate::renderer::image::create_texture;
 use crate::renderer::image::create_texture_from_ktx;
@@ -76,9 +80,70 @@ const DEFAULT_DPI: f32 = 160.0;
 
 // NOTE: DisplayRotation is now imported from har_platform_api::graphics
 
+/// How `record_frame` records a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Recording {
+    /// The whole frame, for the renderer's surface.
+    Whole,
+    /// A part of the frame, for a surface that shows only that part: the frame is moved by
+    /// `origin` on that surface, and what is outside `cull` (x, y, width and height on that
+    /// surface) is dropped while the frame is recorded. A picture that changed since the
+    /// last frame (`changed_pictures`) is recorded straight into the frame, so that the
+    /// part of it outside `cull` is dropped too. Any other picture is drawn from the cache,
+    /// or recorded into it.
+    Part { origin: (f32, f32), cull: [f32; 4] },
+    /// The whole frame with nothing kept and nothing reused, for a check: what the frame
+    /// has to look like.
+    Reference,
+}
+
+/// A picture whose entries are being recorded.
+struct OpenPicture {
+    id: u32,
+    content_hash: u64,
+    paragraphs: ParagraphCache<BuiltParagraphs>,
+    /// The picture is recorded straight into what is around it, not into a display list of
+    /// its own.
+    inline: bool,
+    /// For an inline picture: the hash and the display list that were kept for it, and are
+    /// kept on.
+    kept: (u64, Option<impeller::DisplayList>),
+}
+
+/// A framebuffer of the renderer's own, with the surface that draws into it.
+struct Scratch {
+    width: i32,
+    height: i32,
+    framebuffer: gl::types::GLuint,
+    renderbuffers: [gl::types::GLuint; 2],
+    surface: impeller::Surface,
+    /// The frame that used it last.
+    used: u64,
+}
+
+/// What the frames did since the last line of the statistics.
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameCounts {
+    /// All frames, never reset.
+    total: u64,
+    whole: u32,
+    part: u32,
+    unchanged: u32,
+    /// The pixels drawn by the frames drawn in part.
+    part_pixels: i64,
+    checked: u32,
+    differing: u32,
+    /// The pixels of the checked frames that are off by one in a channel.
+    off_by_one: u64,
+    /// The frames drawn in full, by the reason.
+    reasons: [(u32, Option<Reason>); Reason::COUNT],
+}
+
 /// A recorded picture, with the paragraphs of its texts for the next time it is recorded.
 struct Picture {
-    display_list: impeller::DisplayList,
+    /// None for a picture that was only recorded straight into a part of a frame so far:
+    /// its paragraphs are kept, and it is recorded when a frame draws it from the cache.
+    display_list: Option<impeller::DisplayList>,
     paragraphs: ParagraphCache<BuiltParagraphs>,
 }
 
@@ -93,14 +158,20 @@ struct Picture {
 /// and the GL context last.
 pub struct ImpellerRenderer {
     impeller_surface: Option<impeller::Surface>,
-    /// Probe (HAR_PARTIAL_PROBE): the framebuffer the rect of the probe is drawn into, with
-    /// its surface.
-    probe_scratch: Option<(gl::types::GLuint, impeller::Surface)>,
-    /// Probe: where the frame being recorded has its origin on the surface it is drawn on,
-    /// and the size of that surface.
-    probe_origin: Option<(f32, f32, f32, f32)>,
-    /// Probe: the frames rendered so far.
-    probe_frames: u32,
+    /// The framebuffers a part of a frame is drawn into, a few sizes of them (`draw_part`).
+    scratches: Vec<Scratch>,
+    /// The framebuffer a reference frame is drawn into (`check_frame`).
+    reference: Option<Scratch>,
+    /// The display list of the frame the framebuffer shows, kept while frames may be drawn
+    /// in part.
+    shown: Option<Vec<DisplayListEntry>>,
+    /// Something changed what the display list that is shown draws: the next frame is drawn
+    /// in full.
+    repaint_whole: bool,
+    /// The pictures whose content the frame being drawn changed (`damage`).
+    changed_pictures: Vec<u32>,
+    /// What the frames did, for the statistics.
+    frames: FrameCounts,
     /// The pictures of the last frame, drawn again while their content is the same.
     pictures: pictures::PictureCache<Picture>,
     /// The paragraphs of the texts the last frame drew outside any picture.
@@ -227,9 +298,12 @@ impl Default for ImpellerRenderer {
     fn default() -> Self {
         Self {
             impeller_surface: None,
-            probe_scratch: None,
-            probe_origin: None,
-            probe_frames: 0,
+            scratches: Vec::new(),
+            reference: None,
+            shown: None,
+            repaint_whole: true,
+            changed_pictures: Vec::new(),
+            frames: FrameCounts::default(),
             pictures: pictures::PictureCache::default(),
             paragraphs: ParagraphCache::default(),
             resources: Resources::default(),
@@ -255,6 +329,8 @@ impl ImpellerRenderer {
     /// This marks the image as dirty in the renderer's resource cache, ensuring that
     /// it will be re-uploaded to the GPU during the next render pass.
     fn invalidate_image(&mut self, img_key: &str) {
+        // What the same display list draws can change: the next frame is drawn in full.
+        self.repaint_whole = true;
         self.resources.invalidate_image(img_key);
     }
 
@@ -281,9 +357,12 @@ impl ImpellerRenderer {
 
         let impeller = Self {
             impeller_surface: None,
-            probe_scratch: None,
-            probe_origin: None,
-            probe_frames: 0,
+            scratches: Vec::new(),
+            reference: None,
+            shown: None,
+            repaint_whole: true,
+            changed_pictures: Vec::new(),
+            frames: FrameCounts::default(),
             pictures: pictures::PictureCache::default(),
             paragraphs: ParagraphCache::default(),
             resources: Resources::new(),
@@ -375,6 +454,8 @@ impl ImpellerRenderer {
                 if let Some(texture) =
                     create_texture(&self.impeller_context, *width, *height, &raw_image.data)
                 {
+                    // The same display list draws an image it did not draw before.
+                    self.repaint_whole = true;
                     Some(self.resources.add_image(img_key, texture, *width, *height).clone())
                 } else {
                     log::error!("Failed to create texture for image {:?}", resource_token);
@@ -387,22 +468,12 @@ impl ImpellerRenderer {
         image
     }
 
-    /// Records the frame that draws `display_list`. Returns the frame's builder, and what
-    /// the frame did with its pictures and with the paragraphs of its texts. Nothing is
-    /// drawn here: `render` draws the recorded frame on the surface.
-    ///
-    /// # Safety
-    ///
-    /// The Renderer's GL context must be current on the thread when the display list holds
-    /// an image: the texture of an image that has none yet is created here.
-    unsafe fn record_frame(
-        &mut self,
-        display_list: &[DisplayListEntry],
-    ) -> (DisplayListBuilder, pictures::FrameStats, RecordingStats) {
-        // External images that a display plane can show learn where they are drawn on the
-        // screen, also when they are in a kept picture whose entries are skipped below: their
-        // rect under the transforms this frame applies to it (the nodes' own, the dpi scale).
-        // The ones on a plane are drawn as holes.
+    /// External images that a display plane can show learn where they are drawn on the
+    /// screen, also when they are in a kept picture whose entries are skipped: their rect
+    /// under the transforms the frame applies to it (the nodes' own, the dpi scale). The
+    /// ones on a plane are drawn as holes. Returns true when the set of holes changed: what
+    /// was recorded or drawn before does not fit any more.
+    fn place_external_images(&mut self, display_list: &[DisplayListEntry]) -> bool {
         let mut holes = HashSet::new();
         let mut transforms = vec![screen_transform(self.dpi, self.display_rotation)];
         for entry in display_list {
@@ -427,20 +498,37 @@ impl ImpellerRenderer {
                 _ => {}
             }
         }
-        if holes != self.holes {
-            log::info!("External images on display planes: {holes:?}");
-            self.pictures.clear();
-            self.holes = holes;
+        if holes == self.holes {
+            return false;
         }
+        log::info!("External images on display planes: {holes:?}");
+        self.forget_what_was_drawn();
+        self.holes = holes;
+        true
+    }
 
-        // Probe: the builder of a frame that is drawn on a small surface drops what is
-        // outside that surface while the frame is recorded.
-        let cull = self.probe_origin.map(|(_, _, width, height)| ImpellerRect {
-            x: 0.0,
-            y: 0.0,
-            width,
-            height,
-        });
+    /// Records the frame that draws `display_list`, as `recording` says. Returns the frame's
+    /// builder, and what the frame did with its pictures and with the paragraphs of its
+    /// texts. Nothing is drawn here: `render` draws the recorded frame on a surface.
+    ///
+    /// # Safety
+    ///
+    /// The Renderer's GL context must be current on the thread when the display list holds
+    /// an image: the texture of an image that has none yet is created here.
+    unsafe fn record_frame(
+        &mut self,
+        display_list: &[DisplayListEntry],
+        recording: Recording,
+    ) -> (DisplayListBuilder, pictures::FrameStats, RecordingStats) {
+        let reference = recording == Recording::Reference;
+        // The builder of a part of a frame drops what is outside the part while the frame is
+        // recorded: Impeller is given only what the part shows.
+        let cull = match recording {
+            Recording::Part { cull: [x, y, width, height], .. } => {
+                Some(ImpellerRect { x, y, width, height })
+            }
+            _ => None,
+        };
         let mut dlb = DisplayListBuilder::new(cull.as_ref());
 
         // Clear the surface.
@@ -458,8 +546,7 @@ impl ImpellerRenderer {
             dlb.restore();
         }
 
-        // Probe: the frame is drawn on a surface that shows one rect of it.
-        if let Some((x, y, _, _)) = self.probe_origin {
+        if let Recording::Part { origin: (x, y), .. } = recording {
             dlb.translate(-x, -y);
         }
         Self::apply_display_transforms(
@@ -477,15 +564,19 @@ impl ImpellerRenderer {
         let mut builders = vec![dlb];
         // A picture that is recorded again reuses the paragraphs of its last recording for
         // the texts that are the same; so do the entries outside any picture.
-        let mut open_pictures: Vec<(u32, u64, ParagraphCache<BuiltParagraphs>)> = Vec::new();
+        let mut open_pictures: Vec<OpenPicture> = Vec::new();
         let mut texts = RecordingStats::default();
-        // Probe: the pictures recorded straight into the frame, see BeginPicture.
-        let mut inline_pictures: Vec<u32> = Vec::new();
+        // The texts of a reference frame outside any picture: built for it alone.
+        let mut reference_paragraphs = ParagraphCache::default();
         let mut skipping: Option<(u32, usize)> = None;
         for entry in display_list {
             if let Some((skipped_id, depth)) = skipping.as_mut() {
                 match &entry.appearance {
-                    DisplayListAppearance::BeginPicture { .. } => *depth += 1,
+                    DisplayListAppearance::BeginPicture { id, .. } => {
+                        // A picture inside a kept one is kept with it.
+                        self.pictures.keep(*id);
+                        *depth += 1;
+                    }
                     DisplayListAppearance::EndPicture { id } if *depth == 0 && id == skipped_id => {
                         skipping = None;
                     }
@@ -497,40 +588,59 @@ impl ImpellerRenderer {
             let dlb = builders.last_mut().expect("the frame's builder");
             match &entry.appearance {
                 DisplayListAppearance::BeginPicture { id, content_hash } => {
-                    if let Some(picture) = self.pictures.get(*id, *content_hash) {
-                        dlb.draw_display_list(&picture.display_list, 1.0);
-                        skipping = Some((*id, 0));
-                    } else if self.probe_origin.is_some() {
-                        // Probe: a changed picture is recorded straight into the frame, whose
-                        // builder drops what is outside the rect. The kept picture stays as
-                        // it is.
-                        inline_pictures.push(*id);
-                    } else {
-                        let kept = self.pictures.take(*id).map(|picture| picture.paragraphs);
-                        open_pictures.push((*id, *content_hash, kept.unwrap_or_default()));
+                    let (id, content_hash) = (*id, *content_hash);
+                    let kept = if reference { None } else { self.pictures.get(id, content_hash) };
+                    if let Some(display_list) =
+                        kept.and_then(|picture| picture.display_list.as_ref())
+                    {
+                        dlb.draw_display_list(display_list, 1.0);
+                        skipping = Some((id, 0));
+                        continue;
+                    }
+                    let inline = match recording {
+                        Recording::Whole => false,
+                        Recording::Part { .. } => self.changed_pictures.contains(&id),
+                        Recording::Reference => true,
+                    };
+                    let taken = if reference { None } else { self.pictures.take(id) };
+                    let (kept, paragraphs) = match taken {
+                        Some((hash, picture)) => ((hash, picture.display_list), picture.paragraphs),
+                        None => ((0, None), ParagraphCache::default()),
+                    };
+                    open_pictures.push(OpenPicture { id, content_hash, paragraphs, inline, kept });
+                    if !inline {
                         builders.push(DisplayListBuilder::new(None));
                     }
                 }
-                DisplayListAppearance::EndPicture { id } if inline_pictures.last() == Some(id) => {
-                    inline_pictures.pop();
-                }
                 DisplayListAppearance::EndPicture { id } => {
-                    let Some((open_id, content_hash, mut paragraphs)) = open_pictures.pop() else {
+                    let Some(mut open) = open_pictures.pop() else {
                         log::error!("EndPicture {id} without BeginPicture");
                         continue;
                     };
-                    if open_id != *id {
-                        log::error!("EndPicture {id} closes picture {open_id}");
+                    if open.id != *id {
+                        log::error!("EndPicture {id} closes picture {}", open.id);
                     }
-                    texts += paragraphs.finish_recording();
+                    let (open_id, content_hash) = (open.id, open.content_hash);
+                    texts += open.paragraphs.finish_recording();
+                    if open.inline {
+                        // The picture stays as it was kept, with the paragraphs of this
+                        // recording. Nothing of a reference frame is kept.
+                        if !reference {
+                            let (hash, display_list) = open.kept;
+                            let picture = Picture { display_list, paragraphs: open.paragraphs };
+                            self.pictures.put_back(open_id, hash, picture);
+                        }
+                        continue;
+                    }
+                    let paragraphs = open.paragraphs;
                     let recorded = builders.pop().expect("the picture's builder");
-                    let picture =
-                        Picture { display_list: recorded.create_display_list(), paragraphs };
-                    let picture = self.pictures.insert(open_id, content_hash, picture);
+                    let display_list = recorded.create_display_list();
                     builders
                         .last_mut()
                         .expect("the frame's builder")
-                        .draw_display_list(&picture.display_list, 1.0);
+                        .draw_display_list(&display_list, 1.0);
+                    let picture = Picture { display_list: Some(display_list), paragraphs };
+                    self.pictures.insert(open_id, content_hash, picture);
                 }
                 DisplayListAppearance::PushTransform3D { transform, .. } => {
                     dlb.save();
@@ -620,7 +730,11 @@ impl ImpellerRenderer {
                         style,
                         &self.resources,
                         &squoosh_rect_2_impeller(area),
-                        open_pictures.last_mut().map_or(&mut self.paragraphs, |open| &mut open.2),
+                        match open_pictures.last_mut() {
+                            Some(open) => &mut open.paragraphs,
+                            None if reference => &mut reference_paragraphs,
+                            None => &mut self.paragraphs,
+                        },
                     );
                 }
                 DisplayListAppearance::StyledText { text, style, area } => {
@@ -631,7 +745,11 @@ impl ImpellerRenderer {
                         style,
                         &self.resources,
                         &squoosh_rect_2_impeller(area),
-                        open_pictures.last_mut().map_or(&mut self.paragraphs, |open| &mut open.2),
+                        match open_pictures.last_mut() {
+                            Some(open) => &mut open.paragraphs,
+                            None if reference => &mut reference_paragraphs,
+                            None => &mut self.paragraphs,
+                        },
                     );
                 }
                 DisplayListAppearance::Path { path, stroke, style } => {
@@ -774,6 +892,11 @@ impl ImpellerRenderer {
         }
         drop(build_span);
 
+        if reference {
+            // Nothing of a reference frame is kept or counted.
+            let dlb = builders.swap_remove(0);
+            return (dlb, pictures::FrameStats::default(), RecordingStats::default());
+        }
         texts += self.paragraphs.finish_recording();
         let stats = self.pictures.end_frame();
         log::trace!("pictures: {stats:?}, texts: {texts:?}");
@@ -811,105 +934,313 @@ impl ImpellerRenderer {
     /// Drops what was built or recorded so far. Called when a font was registered: a
     /// paragraph is built with the fonts that are registered at that time.
     fn fonts_changed(&mut self) {
-        self.pictures.clear();
+        self.forget_what_was_drawn();
         self.paragraphs.clear();
     }
 
-    /// Probe: draws `frame`, recorded with the rect of the probe at its origin, into a
-    /// framebuffer of the rect's size and copies that into the rect of the renderer's
-    /// framebuffer. What is outside the rect stays as the last frame left it.
+    /// Drops what was recorded, and marks what the framebuffer shows as not what the next
+    /// frame can build on: something changed what the same display list draws.
+    fn forget_what_was_drawn(&mut self) {
+        self.pictures.clear();
+        self.repaint_whole = true;
+    }
+
+    /// Draws the whole frame for `display_list` on the renderer's surface.
     ///
     /// # Safety
     ///
     /// The Renderer's GL context must be current on the thread.
-    unsafe fn draw_rect_of_frame(&mut self, frame: &impeller::DisplayList, probe: PartialProbe) {
-        let (w, h) = (probe.w, probe.h);
-        if self.probe_scratch.is_none() {
-            let (mut fbo, mut color, mut depth_stencil) = (0, 0, 0);
-            // SAFETY: The context is current; the objects are made and bound here.
-            let status = unsafe {
-                gl::GenFramebuffers(1, &mut fbo);
-                gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
-                gl::GenRenderbuffers(1, &mut color);
-                gl::BindRenderbuffer(gl::RENDERBUFFER, color);
-                gl::RenderbufferStorage(gl::RENDERBUFFER, gl::RGBA8, w, h);
-                gl::FramebufferRenderbuffer(
-                    gl::FRAMEBUFFER,
-                    gl::COLOR_ATTACHMENT0,
-                    gl::RENDERBUFFER,
-                    color,
-                );
-                gl::GenRenderbuffers(1, &mut depth_stencil);
-                gl::BindRenderbuffer(gl::RENDERBUFFER, depth_stencil);
-                gl::RenderbufferStorage(gl::RENDERBUFFER, gl::DEPTH24_STENCIL8, w, h);
-                for attachment in [gl::DEPTH_ATTACHMENT, gl::STENCIL_ATTACHMENT] {
-                    gl::FramebufferRenderbuffer(
-                        gl::FRAMEBUFFER,
-                        attachment,
-                        gl::RENDERBUFFER,
-                        depth_stencil,
-                    );
-                }
-                let status = gl::CheckFramebufferStatus(gl::FRAMEBUFFER);
-                gl::BindRenderbuffer(gl::RENDERBUFFER, 0);
-                gl::BindFramebuffer(gl::FRAMEBUFFER, self.framebuffer);
-                status
-            };
-            let size = ImpellerISize { width: w as i64, height: h as i64 };
-            // SAFETY: `fbo` is a framebuffer of the current context, of that size.
-            let surface = unsafe {
-                impeller::Surface::create_wrapped_fbo(
-                    &self.impeller_context,
-                    fbo as u64,
-                    ImpellerPixelFormat::kImpellerPixelFormatRGBA8888,
-                    &size,
-                )
-            };
-            log::info!(
-                "partial probe: rect {probe:?}, framebuffer {fbo} (complete: {}), surface: {}",
-                status == gl::FRAMEBUFFER_COMPLETE,
-                surface.is_some()
-            );
-            self.probe_scratch = surface.map(|surface| (fbo, surface));
+    unsafe fn draw_whole(&mut self, display_list: &[DisplayListEntry]) {
+        // SAFETY: The caller made the renderer's GL context current.
+        let (dlb, _, _) = unsafe { self.record_frame(display_list, Recording::Whole) };
+        let frame = dlb.create_display_list();
+        if let Some(surface) = &mut self.impeller_surface {
+            surface.draw_display_list(&frame);
         }
-        let Some((fbo, surface)) = &mut self.probe_scratch else {
-            return;
+    }
+
+    /// Draws the rect `rect` of the frame for `display_list` into the renderer's
+    /// framebuffer and leaves the rest of the framebuffer as the last frame drew it.
+    /// Returns false when it could not; the framebuffer is then as it was.
+    ///
+    /// Impeller clears the framebuffer of a surface before it draws, so the rect is drawn
+    /// on a surface of its own and copied from there. What is outside the rect is dropped
+    /// while the frame is recorded (`Recording::Part`).
+    ///
+    /// # Safety
+    ///
+    /// The Renderer's GL context must be current on the thread.
+    unsafe fn draw_part(&mut self, display_list: &[DisplayListEntry], rect: ScreenRect) -> bool {
+        // A few sizes of framebuffers serve every rect.
+        const STEP: i32 = 64;
+        let rounded = |pixels: i32| (pixels + STEP - 1) / STEP * STEP;
+        let (width, height) = (rounded(rect.width), rounded(rect.height));
+        // SAFETY: The caller made the renderer's GL context current.
+        let Some(index) = (unsafe { self.scratch(width, height) }) else {
+            return false;
         };
-        surface.draw_display_list(frame);
+        // A row of the screen is a row of the framebuffer, counted from the framebuffer's
+        // row 0. Impeller counts the rows of a surface from the other end. So the rect lies
+        // in the first rows and columns of the framebuffer it is drawn into, which are the
+        // last rows of that surface.
+        let origin = (rect.x as f32, (self.height as i32 - rect.y - height) as f32);
+        let cull = [0.0, (height - rect.height) as f32, rect.width as f32, rect.height as f32];
+        let part = Recording::Part { origin, cull };
+        // SAFETY: The caller made the renderer's GL context current.
+        let (dlb, _, _) = unsafe { self.record_frame(display_list, part) };
+        let frame = dlb.create_display_list();
+        let scratch = &mut self.scratches[index];
+        if !scratch.surface.draw_display_list(&frame) {
+            return false;
+        }
         // SAFETY: The context is current; both framebuffers are its objects.
         unsafe {
             gl::Disable(gl::SCISSOR_TEST);
-            gl::BindFramebuffer(gl::READ_FRAMEBUFFER, *fbo);
+            gl::BindFramebuffer(gl::READ_FRAMEBUFFER, scratch.framebuffer);
             gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.framebuffer);
-            let (x, y) = (probe.x, probe.y);
+            let (x, y, w, h) = (rect.x, rect.y, rect.width, rect.height);
             gl::BlitFramebuffer(0, 0, w, h, x, y, x + w, y + h, gl::COLOR_BUFFER_BIT, gl::NEAREST);
             gl::BindFramebuffer(gl::FRAMEBUFFER, self.framebuffer);
         }
+        true
     }
-}
 
-/// Probe: the rect of the screen that is drawn alone, in pixels from the top left corner, and
-/// the number of frames that are drawn in full before.
-#[derive(Clone, Copy, Debug)]
-struct PartialProbe {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    after: u32,
-}
+    /// Returns the index in `scratches` of a framebuffer of `width` x `height` pixels, made
+    /// now if there is none. The one that was not used for the longest time makes room.
+    ///
+    /// # Safety
+    ///
+    /// The Renderer's GL context must be current on the thread.
+    unsafe fn scratch(&mut self, width: i32, height: i32) -> Option<usize> {
+        const KEPT: usize = 4;
+        let used = self.frames.total;
+        let found = self.scratches.iter().position(|s| (s.width, s.height) == (width, height));
+        if let Some(index) = found {
+            self.scratches[index].used = used;
+            return Some(index);
+        }
+        if self.scratches.len() >= KEPT {
+            let oldest = (0..self.scratches.len()).min_by_key(|index| self.scratches[*index].used);
+            if let Some(oldest) = oldest {
+                // SAFETY: The caller made the renderer's GL context current.
+                unsafe { self.scratches.swap_remove(oldest).delete() };
+            }
+        }
+        // SAFETY: The caller made the renderer's GL context current.
+        let mut scratch = unsafe { self.new_scratch(width, height) }?;
+        scratch.used = used;
+        self.scratches.push(scratch);
+        Some(self.scratches.len() - 1)
+    }
 
-/// Probe: HAR_PARTIAL_PROBE=x,y,w,h,after.
-fn partial_probe() -> Option<PartialProbe> {
-    static PROBE: std::sync::OnceLock<Option<PartialProbe>> = std::sync::OnceLock::new();
-    *PROBE.get_or_init(|| {
-        let value = std::env::var("HAR_PARTIAL_PROBE").ok()?;
-        let numbers: Vec<i32> = value.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-        let [x, y, w, h, after] = numbers[..] else {
-            return None;
+    /// Makes a framebuffer of `width` x `height` pixels with a surface that draws into it.
+    ///
+    /// # Safety
+    ///
+    /// The Renderer's GL context must be current on the thread.
+    unsafe fn new_scratch(&mut self, width: i32, height: i32) -> Option<Scratch> {
+        let (mut framebuffer, mut color, mut depth_stencil) = (0, 0, 0);
+        // SAFETY: The context is current; the objects are made and bound here, and the
+        // renderer's framebuffer is bound again.
+        let complete = unsafe {
+            gl::GenFramebuffers(1, &mut framebuffer);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, framebuffer);
+            gl::GenRenderbuffers(1, &mut color);
+            gl::BindRenderbuffer(gl::RENDERBUFFER, color);
+            gl::RenderbufferStorage(gl::RENDERBUFFER, gl::RGBA8, width, height);
+            gl::FramebufferRenderbuffer(
+                gl::FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::RENDERBUFFER,
+                color,
+            );
+            gl::GenRenderbuffers(1, &mut depth_stencil);
+            gl::BindRenderbuffer(gl::RENDERBUFFER, depth_stencil);
+            gl::RenderbufferStorage(gl::RENDERBUFFER, gl::DEPTH24_STENCIL8, width, height);
+            for attachment in [gl::DEPTH_ATTACHMENT, gl::STENCIL_ATTACHMENT] {
+                gl::FramebufferRenderbuffer(
+                    gl::FRAMEBUFFER,
+                    attachment,
+                    gl::RENDERBUFFER,
+                    depth_stencil,
+                );
+            }
+            let status = gl::CheckFramebufferStatus(gl::FRAMEBUFFER);
+            gl::BindRenderbuffer(gl::RENDERBUFFER, 0);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, self.framebuffer);
+            status == gl::FRAMEBUFFER_COMPLETE
         };
-        Some(PartialProbe { x, y, w, h, after: after as u32 })
-    })
+        let size = ImpellerISize { width: width as i64, height: height as i64 };
+        // SAFETY: `framebuffer` is a framebuffer of the current context, of that size.
+        let surface = unsafe {
+            impeller::Surface::create_wrapped_fbo(
+                &self.impeller_context,
+                framebuffer as u64,
+                ImpellerPixelFormat::kImpellerPixelFormatRGBA8888,
+                &size,
+            )
+        };
+        let renderbuffers = [color, depth_stencil];
+        match surface {
+            Some(surface) if complete => {
+                Some(Scratch { width, height, framebuffer, renderbuffers, surface, used: 0 })
+            }
+            _ => {
+                log::error!("No framebuffer of {width} x {height} for a part of a frame");
+                // SAFETY: The context is current; the objects were made above.
+                unsafe {
+                    gl::DeleteFramebuffers(1, &framebuffer);
+                    gl::DeleteRenderbuffers(2, renderbuffers.as_ptr());
+                }
+                None
+            }
+        }
+    }
+
+    /// Deletes the framebuffers the renderer made for itself.
+    ///
+    /// # Safety
+    ///
+    /// The Renderer's GL context must be current on the thread.
+    unsafe fn delete_scratches(&mut self) {
+        for scratch in self.scratches.drain(..).chain(self.reference.take()) {
+            // SAFETY: The caller made the renderer's GL context current.
+            unsafe { scratch.delete() };
+        }
+    }
+
+    /// Counts what a frame drew, and logs the counts every 60 frames when the statistics
+    /// are on.
+    fn count_frame(&mut self, drawn: Damage) {
+        let frames = &mut self.frames;
+        frames.total += 1;
+        match drawn {
+            Damage::Whole(reason) => {
+                frames.whole += 1;
+                let slot = &mut frames.reasons[reason as usize % Reason::COUNT];
+                *slot = (slot.0 + 1, Some(reason));
+            }
+            Damage::Nothing => frames.unchanged += 1,
+            Damage::Rect(rect) => {
+                frames.part += 1;
+                frames.part_pixels += rect.area();
+            }
+        }
+        if frames.total.is_multiple_of(60) {
+            if picture_stats_enabled() {
+                let screen = (self.width as i64 * self.height as i64).max(1);
+                let share = 100 * frames.part_pixels / (screen * frames.part.max(1) as i64);
+                let reasons: Vec<String> = frames
+                    .reasons
+                    .iter()
+                    .filter_map(|(count, reason)| Some(format!("{:?} {count}", (*reason)?)))
+                    .collect();
+                log::info!(
+                    "frames over 60: {} whole ({}), {} in part ({share} % of the screen each), \
+                     {} unchanged; checked {}, {} of them differ, {} pixels off by one",
+                    frames.whole,
+                    reasons.join(", "),
+                    frames.part,
+                    frames.unchanged,
+                    frames.checked,
+                    frames.differing,
+                    frames.off_by_one
+                );
+            }
+            *frames = FrameCounts { total: frames.total, ..FrameCounts::default() };
+        }
+    }
+
+    /// Check (HAR_PARTIAL_CHECK=1): draws the frame for `display_list` once more, in full
+    /// and with nothing kept or reused, into a framebuffer of its own, and compares the
+    /// renderer's framebuffer with it pixel by pixel. `drawn` is what the frame drew.
+    ///
+    /// # Safety
+    ///
+    /// The Renderer's GL context must be current on the thread.
+    unsafe fn check_frame(&mut self, display_list: &[DisplayListEntry], drawn: Damage) {
+        let (width, height) = (self.width as i32, self.height as i32);
+        if self.reference.as_ref().is_none_or(|r| (r.width, r.height) != (width, height)) {
+            if let Some(old) = self.reference.take() {
+                // SAFETY: The caller made the renderer's GL context current.
+                unsafe { old.delete() };
+            }
+            // SAFETY: The caller made the renderer's GL context current.
+            self.reference = unsafe { self.new_scratch(width, height) };
+        }
+        // SAFETY: The caller made the renderer's GL context current.
+        let (dlb, _, _) = unsafe { self.record_frame(display_list, Recording::Reference) };
+        let frame = dlb.create_display_list();
+        let Some(reference) = &mut self.reference else {
+            return;
+        };
+        reference.surface.draw_display_list(&frame);
+
+        let row = width as usize * 4;
+        let mut expected = vec![0u8; row * height as usize];
+        let mut shown = vec![0u8; row * height as usize];
+        // SAFETY: The context is current; each buffer holds width x height pixels of 4 bytes.
+        unsafe {
+            for (framebuffer, pixels) in
+                [(reference.framebuffer, &mut expected), (self.framebuffer, &mut shown)]
+            {
+                gl::BindFramebuffer(gl::READ_FRAMEBUFFER, framebuffer);
+                gl::ReadPixels(
+                    0,
+                    0,
+                    width,
+                    height,
+                    gl::RGBA,
+                    gl::UNSIGNED_BYTE,
+                    pixels.as_mut_ptr() as *mut std::ffi::c_void,
+                );
+            }
+            gl::BindFramebuffer(gl::FRAMEBUFFER, self.framebuffer);
+        }
+
+        self.frames.checked += 1;
+        if expected == shown {
+            return;
+        }
+        // Where the two differ: a row of the framebuffer is a row of the screen.
+        // A gradient is not the same to the last bit at another place on a surface: a pixel
+        // that is off by one in a channel is counted, and only more than that is an error.
+        let (mut pixels, mut left, mut top, mut right, mut bottom) = (0, width, height, 0, 0);
+        let mut off_by_one = 0;
+        let mut first: Vec<String> = Vec::new();
+        for (y, (expected, shown)) in expected.chunks(row).zip(shown.chunks(row)).enumerate() {
+            if expected == shown {
+                continue;
+            }
+            for (x, (expected, shown)) in expected.chunks(4).zip(shown.chunks(4)).enumerate() {
+                if expected != shown {
+                    if expected.iter().zip(shown).all(|(a, b)| a.abs_diff(*b) <= 1) {
+                        off_by_one += 1;
+                        continue;
+                    }
+                    if first.len() < 4 {
+                        first.push(format!("({x}, {y}): {expected:?} is {shown:?}"));
+                    }
+                    pixels += 1;
+                    left = left.min(x as i32);
+                    right = right.max(x as i32 + 1);
+                    top = top.min(y as i32);
+                    bottom = bottom.max(y as i32 + 1);
+                }
+            }
+        }
+        self.frames.off_by_one += off_by_one;
+        if pixels == 0 {
+            return;
+        }
+        self.frames.differing += 1;
+        log::error!(
+            "frame {}: {pixels} pixels differ from the frame drawn in full, within x {left}..{right}, \
+             y {top}..{bottom}; the frame drew {drawn:?}; the first: {}",
+            self.frames.total,
+            first.join(", ")
+        );
+    }
 }
 
 impl Drop for ImpellerRenderer {
@@ -921,7 +1252,10 @@ impl Drop for ImpellerRenderer {
         // thread uses its context.
         if let Err(e) = unsafe { self.context.gl_context.make_current() } {
             log::error!("Dropping a renderer whose GL context cannot be made current: {:?}", e);
+            return;
         }
+        // SAFETY: The context was made current above.
+        unsafe { self.delete_scratches() };
     }
 }
 
@@ -939,6 +1273,37 @@ impl TakeScreenshot for ImpellerRenderer {
                 Screenshot { bytes: pixels.clone(), width: w, height: h }
             })
     }
+}
+
+impl Scratch {
+    /// Deletes the framebuffer and its renderbuffers.
+    ///
+    /// # Safety
+    ///
+    /// The GL context they were made in must be current on the thread.
+    unsafe fn delete(self) {
+        let Scratch { framebuffer, renderbuffers, surface, .. } = self;
+        drop(surface);
+        // SAFETY: The context is current; the objects are its own.
+        unsafe {
+            gl::DeleteFramebuffers(1, &framebuffer);
+            gl::DeleteRenderbuffers(2, renderbuffers.as_ptr());
+        }
+    }
+}
+
+/// Returns true if HAR_PARTIAL_REPAINT=1 is set: a frame then draws only the part of the
+/// screen that changed, when the GL context keeps the last frame.
+fn partial_repaint_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("HAR_PARTIAL_REPAINT").is_ok_and(|v| v == "1"))
+}
+
+/// Returns true if HAR_PARTIAL_CHECK=1 is set: every frame is compared with the same frame
+/// drawn in full (`check_frame`). For tests on a device, it reads the framebuffer back.
+fn partial_check_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("HAR_PARTIAL_CHECK").is_ok_and(|v| v == "1"))
 }
 
 /// Returns true if HAR_PICTURE_STATS=1 is set: the renderer then logs what a frame kept,
@@ -973,6 +1338,8 @@ impl Renderer for ImpellerRenderer {
         doc: &DesignComposeDefinition,
         image_keys: Option<std::collections::HashSet<String>>,
     ) -> Result<(), HarError> {
+        // What the same display list draws can change: the next frame is drawn in full.
+        self.repaint_whole = true;
         let startup = Instant::now();
 
         let image_count = if let Some(keys) = image_keys {
@@ -1110,27 +1477,60 @@ impl Renderer for ImpellerRenderer {
             return;
         };
 
-        // Probe: after its first frames only one rect of the screen is drawn. The framebuffer
-        // keeps the rest of the last frame. A row of the screen is a row of the framebuffer,
-        // and Impeller counts the rows of a surface from the other end.
-        self.probe_frames += 1;
-        let probe = partial_probe().filter(|probe| self.probe_frames > probe.after);
-        self.probe_origin = probe.map(|probe| {
-            let y = self.height as i32 - probe.y - probe.h;
-            (probe.x as f32, y as f32, probe.w as f32, probe.h as f32)
-        });
+        // What this frame has to draw: all of it, or, when the framebuffer keeps the last
+        // frame, the part of the screen in which its display list differs from the one that
+        // is shown.
+        let holes_changed = self.place_external_images(display_list);
+        let partial = partial_repaint_enabled()
+            && self.context.gl_context.keeps_frame()
+            && self.screenshot.is_none();
+        let found = match &self.shown {
+            Some(shown) if partial && !self.repaint_whole && !holes_changed => {
+                let resources = &self.resources;
+                let is_drawn = |tag: &str| {
+                    resources.external_image_backing(tag).is_some_and(|image| !image.on_plane())
+                };
+                let to_screen = screen_transform(self.dpi, self.display_rotation);
+                let screen = (self.width, self.height);
+                let changed = &mut self.changed_pictures;
+                damage(shown, display_list, to_screen, screen, &is_drawn, changed)
+            }
+            _ => Damage::Whole(Reason::NoLastFrame),
+        };
+        self.repaint_whole = false;
 
-        // SAFETY: The caller made the renderer's GL context current.
-        let (dlb, _, _) = unsafe { self.record_frame(display_list) };
         let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
-        let dl = dlb.create_display_list();
-        if let Some(probe) = probe {
-            // SAFETY: The caller made the renderer's GL context current.
-            unsafe { self.draw_rect_of_frame(&dl, probe) };
-        } else if let Some(surface) = &mut self.impeller_surface {
-            surface.draw_display_list(&dl);
-        }
+        let screen = self.width as i64 * self.height as i64;
+        let drawn = match found {
+            Damage::Nothing => found,
+            // Drawing most of the screen in part costs more than drawing all of it.
+            Damage::Rect(rect) if rect.area() * 2 <= screen => {
+                // SAFETY: The caller made the renderer's GL context current.
+                let in_part = unsafe { self.draw_part(display_list, rect) };
+                if in_part {
+                    found
+                } else {
+                    // SAFETY: The caller made the renderer's GL context current.
+                    unsafe { self.draw_whole(display_list) };
+                    Damage::Whole(Reason::NotDrawn)
+                }
+            }
+            found => {
+                // SAFETY: The caller made the renderer's GL context current.
+                unsafe { self.draw_whole(display_list) };
+                match found {
+                    Damage::Whole(reason) => Damage::Whole(reason),
+                    _ => Damage::Whole(Reason::MostOfTheScreen),
+                }
+            }
+        };
         drop(draw_span);
+        self.shown = partial.then(|| display_list.to_vec());
+        self.count_frame(drawn);
+        if partial && partial_check_enabled() {
+            // SAFETY: The caller made the renderer's GL context current.
+            unsafe { self.check_frame(display_list, drawn) };
+        }
 
         if let Some(pixels) = &mut self.screenshot {
             let _screenshot_span = tracing::info_span!("Take screenshot").entered();
@@ -1219,6 +1619,8 @@ impl Renderer for ImpellerRenderer {
     ///
     /// This affects how the final image is oriented on the display.
     fn set_display_rotation(&mut self, rotation: DisplayRotation) {
+        // What the same display list draws can change: the next frame is drawn in full.
+        self.repaint_whole = true;
         self.display_rotation = rotation;
     }
 
@@ -1237,7 +1639,10 @@ impl Renderer for ImpellerRenderer {
         self.width = width;
         self.height = height;
         // recorded for the old surface and transforms
-        self.pictures.clear();
+        self.forget_what_was_drawn();
+        self.shown = None;
+        // SAFETY: The caller made the renderer's GL context current.
+        unsafe { self.delete_scratches() };
 
         // Resize the Impeller surface.
         let size = ImpellerISize { width: self.width as i64, height: self.height as i64 };
@@ -1292,6 +1697,8 @@ impl Renderer for ImpellerRenderer {
     /// If enabled, the next call to `render` will capture the frame,
     /// which can then be retrieved using the `screenshot` method.
     fn set_screenshots(&mut self, do_screenshots: bool) {
+        // What the same display list draws can change: the next frame is drawn in full.
+        self.repaint_whole = true;
         const BPP: usize = 4; // RGBA
 
         if do_screenshots {
@@ -1348,6 +1755,8 @@ impl Renderer for ImpellerRenderer {
                             }
                             // Mark it non-dirty to avoid loading it again.
                             self.resources.mark_clean(name.to_image_key().as_str());
+                            // The same display list draws another image now.
+                            self.repaint_whole = true;
                             continue;
                         }
                     }
@@ -1366,6 +1775,8 @@ impl Renderer for ImpellerRenderer {
                             resource.width,
                             resource.height,
                         );
+                        // The same display list draws an image it did not draw before.
+                        self.repaint_whole = true;
                         log::info!("Texture created for {name:?}");
                     } else {
                         log::error!(
@@ -1481,7 +1892,7 @@ impl Renderer for ImpellerRenderer {
                         Image { texture: Arc::new(texture), width, height, is_dirty: false };
                     // A kept picture that draws the tag holds the old texture: recorded again.
                     if self.resources.get_external_image(&tag).is_some() {
-                        self.pictures.clear();
+                        self.forget_what_was_drawn();
                     }
                     self.resources.add_external_image(tag, image, external_image);
                 } else {
@@ -1508,6 +1919,8 @@ impl Renderer for ImpellerRenderer {
 
     /// Replaces the resource manager with the given one and returns the old instance.
     fn replace_raw_image_storage(&mut self, raw_image_storage: ResourceManager) -> ResourceManager {
+        // What the same display list draws can change: the next frame is drawn in full.
+        self.repaint_whole = true;
         let result = std::mem::replace(&mut self.raw_image_storage, raw_image_storage);
         log::trace!("Throwing out {result:?}");
         result
@@ -1886,14 +2299,22 @@ mod record_frame_tests {
         entries
     }
 
-    /// Records `list` as one frame. Returns what the frame did with its pictures and with
-    /// the paragraphs of its texts.
+    /// Records `list` as one whole frame. Returns what the frame did with its pictures and
+    /// with the paragraphs of its texts.
     fn record(
         renderer: &mut ImpellerRenderer,
         list: Vec<DisplayListEntry>,
     ) -> (FrameStats, RecordingStats) {
+        record_as(renderer, list, Recording::Whole)
+    }
+
+    fn record_as(
+        renderer: &mut ImpellerRenderer,
+        list: Vec<DisplayListEntry>,
+        recording: Recording,
+    ) -> (FrameStats, RecordingStats) {
         // SAFETY: The lists of these tests hold no image, so nothing here needs a GL context.
-        let (_, of_pictures, of_texts) = unsafe { renderer.record_frame(&list) };
+        let (_, of_pictures, of_texts) = unsafe { renderer.record_frame(&list, recording) };
         (of_pictures, of_texts)
     }
 
@@ -1925,6 +2346,9 @@ mod record_frame_tests {
         assert_eq!(record(&mut renderer, nested(12, 20)).0, picture_stats(2, 0, 2));
         assert_eq!(record(&mut renderer, nested(13, 20)).0, picture_stats(2, 1, 1));
         assert_eq!(record(&mut renderer, nested(14, 21)).0, picture_stats(2, 0, 2));
+        // a frame that draws the outer one from the cache keeps the one inside it
+        assert_eq!(record(&mut renderer, nested(14, 21)).0, picture_stats(2, 1, 0));
+        assert_eq!(record(&mut renderer, nested(15, 21)).0, picture_stats(2, 1, 1));
 
         // a frame that does not mention a picture drops it
         assert_eq!(record(&mut renderer, vec![rect()]).0, picture_stats(0, 0, 0));
@@ -1995,5 +2419,72 @@ mod record_frame_tests {
 
         renderer.fonts_changed();
         assert_eq!(record(&mut renderer, frame()), (picture_stats(1, 0, 1), text_stats(0, 2)));
+    }
+
+    /// A part of a frame: 64 x 64 pixels at the origin of the frame.
+    const PART: Recording = Recording::Part { origin: (0.0, 0.0), cull: [0.0, 0.0, 64.0, 64.0] };
+
+    #[test]
+    fn a_part_of_a_frame_records_a_changed_picture_straight_into_the_frame() {
+        let mut renderer = ImpellerRenderer::default();
+        let frame = |outer: u64, outer_text: &str| {
+            let mut inside = vec![text(outer_text)];
+            inside.extend(picture(2, 20, vec![text("inner")]));
+            let mut list = vec![text("outside")];
+            list.extend(picture(1, outer, inside));
+            list
+        };
+        let whole = record(&mut renderer, frame(10, "a"));
+        assert_eq!(whole, (picture_stats(2, 0, 2), text_stats(0, 3)));
+
+        // Picture 1 changed: it is recorded into the frame and not into the cache, the
+        // picture inside it is drawn from the cache.
+        renderer.changed_pictures = vec![1];
+        let part = record_as(&mut renderer, frame(11, "b"), PART);
+        assert_eq!(part, (picture_stats(2, 1, 0), text_stats(1, 1)));
+        // It changed again: the paragraphs of the last part are reused.
+        let part = record_as(&mut renderer, frame(12, "b"), PART);
+        assert_eq!(part, (picture_stats(2, 1, 0), text_stats(2, 0)));
+
+        // A whole frame records it into the cache again, with the paragraphs it has.
+        renderer.changed_pictures.clear();
+        let whole = record(&mut renderer, frame(12, "b"));
+        assert_eq!(whole, (picture_stats(2, 1, 1), text_stats(2, 0)));
+        let kept = record(&mut renderer, frame(12, "b"));
+        assert_eq!(kept, (picture_stats(2, 1, 0), text_stats(1, 0)));
+    }
+
+    #[test]
+    fn a_part_of_a_frame_records_a_picture_that_did_not_change_into_the_cache() {
+        let mut renderer = ImpellerRenderer::default();
+        let frame = || picture(1, 10, vec![text("a")]);
+        // not in the cache, and not among the pictures that changed
+        let first = record_as(&mut renderer, frame(), PART);
+        assert_eq!(first, (picture_stats(1, 0, 1), text_stats(0, 1)));
+        let again = record_as(&mut renderer, frame(), PART);
+        assert_eq!(again, (picture_stats(1, 1, 0), text_stats(0, 0)));
+    }
+
+    #[test]
+    fn a_reference_frame_keeps_nothing_and_changes_nothing_that_is_kept() {
+        let mut renderer = ImpellerRenderer::default();
+        let frame = |hash: u64, content: &str| {
+            let mut list = vec![text("outside")];
+            list.extend(picture(1, hash, vec![text(content)]));
+            list
+        };
+        let nothing = (FrameStats::default(), RecordingStats::default());
+        assert_eq!(record_as(&mut renderer, frame(10, "a"), Recording::Reference), nothing);
+        // as the first frame: nothing was kept
+        assert_eq!(
+            record(&mut renderer, frame(10, "a")),
+            (picture_stats(1, 0, 1), text_stats(0, 2))
+        );
+        // a reference frame of another content between two frames that are the same
+        assert_eq!(record_as(&mut renderer, frame(11, "b"), Recording::Reference), nothing);
+        assert_eq!(
+            record(&mut renderer, frame(10, "a")),
+            (picture_stats(1, 1, 0), text_stats(1, 0))
+        );
     }
 }

@@ -102,6 +102,8 @@ pub struct HarDirectRenderingContext {
     /// An offscreen OpenGL framebuffer object used as the default framebuffer
     /// for drawing.
     draw_buffer: GLuint,
+    /// The samples per pixel of `draw_buffer`.
+    draw_buffer_samples: u32,
     /// Another offscreen framebuffer that is used to resolve the draw_buffer
     /// to a normal framebuffer when multisample anti-aliasing is enabled
     /// before copying the rendered image to the GBM framebuffer for display.
@@ -345,6 +347,7 @@ impl HarDirectRenderingContext {
             display,
             egl_context,
             draw_buffer,
+            draw_buffer_samples: num_samples,
             resolve_buffer,
             buffers,
             render_index,
@@ -787,6 +790,12 @@ unsafe impl GLContext for HarDirectRenderingContext {
     /// The size of the display mode.
     fn size(&self) -> Option<(u32, u32)> {
         Some((self.width(), self.height()))
+    }
+
+    /// The draw buffer is a framebuffer of this context's own: `swap_buffers` copies it to
+    /// the scanout buffer and leaves it as it is. A multisampled one cannot be copied into.
+    fn keeps_frame(&self) -> bool {
+        self.draw_buffer_samples <= 1
     }
 }
 
