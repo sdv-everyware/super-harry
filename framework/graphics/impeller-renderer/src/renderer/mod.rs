@@ -21,6 +21,7 @@ mod arc;
 mod debug;
 mod image;
 mod paints;
+mod paragraphs;
 mod path;
 mod pictures;
 mod rect;

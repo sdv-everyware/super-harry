@@ -22,6 +22,8 @@ use crate::renderer::image::create_texture_from_ktx;
 use crate::renderer::image::draw_image_texture;
 use crate::renderer::image::load_image;
 use crate::renderer::image::update_texture;
+use crate::renderer::paragraphs::ParagraphCache;
+use crate::renderer::paragraphs::RecordingStats;
 use crate::renderer::path::build_impeller_path;
 use crate::renderer::path::render_path;
 use crate::renderer::pictures;
@@ -32,6 +34,7 @@ use crate::renderer::rounded_rect::render_rounded_rect;
 use crate::renderer::rounded_rect::rounding_radii_from_dc_corner_radius;
 use crate::renderer::text::render_styled_text;
 use crate::renderer::text::render_text;
+use crate::renderer::text::BuiltParagraphs;
 use crate::renderer::utils::squoosh_rect_2_impeller;
 use crate::renderer::utils::squoosh_transform_2_impeller_rowmatrix4;
 use display_list::{ClipRegion, DisplayListAppearance, DisplayListEntry};
@@ -73,6 +76,12 @@ const DEFAULT_DPI: f32 = 160.0;
 
 // NOTE: DisplayRotation is now imported from har_platform_api::graphics
 
+/// A recorded picture, with the paragraphs of its texts for the next time it is recorded.
+struct Picture {
+    display_list: impeller::DisplayList,
+    paragraphs: ParagraphCache<BuiltParagraphs>,
+}
+
 /// Manages the Impeller rendering context, surface, and resources.
 ///
 /// This struct is responsible for initializing Impeller, handling window/surface
@@ -85,7 +94,9 @@ const DEFAULT_DPI: f32 = 160.0;
 pub struct ImpellerRenderer {
     impeller_surface: Option<impeller::Surface>,
     /// The pictures of the last frame, drawn again while their content is the same.
-    pictures: pictures::PictureCache<impeller::DisplayList>,
+    pictures: pictures::PictureCache<Picture>,
+    /// The paragraphs of the texts the last frame drew outside any picture.
+    paragraphs: ParagraphCache<BuiltParagraphs>,
     resources: Resources,
     raw_image_storage: ResourceManager,
     typography_context: impeller::TypographyContext,
@@ -209,6 +220,7 @@ impl Default for ImpellerRenderer {
         Self {
             impeller_surface: None,
             pictures: pictures::PictureCache::default(),
+            paragraphs: ParagraphCache::default(),
             resources: Resources::default(),
             raw_image_storage: ResourceManager::default(),
             typography_context: impeller::TypographyContext::default(),
@@ -259,6 +271,7 @@ impl ImpellerRenderer {
         let impeller = Self {
             impeller_surface: None,
             pictures: pictures::PictureCache::default(),
+            paragraphs: ParagraphCache::default(),
             resources: Resources::new(),
             raw_image_storage: ResourceManager::new(),
             typography_context: impeller::TypographyContext::new(),
@@ -360,9 +373,9 @@ impl ImpellerRenderer {
         image
     }
 
-    /// Records the frame that draws `display_list`. Returns the frame's builder and what the
-    /// frame did with its pictures. Nothing is drawn here: `render` draws the recorded frame
-    /// on the surface.
+    /// Records the frame that draws `display_list`. Returns the frame's builder, and what
+    /// the frame did with its pictures and with the paragraphs of its texts. Nothing is
+    /// drawn here: `render` draws the recorded frame on the surface.
     ///
     /// # Safety
     ///
@@ -371,7 +384,7 @@ impl ImpellerRenderer {
     unsafe fn record_frame(
         &mut self,
         display_list: &[DisplayListEntry],
-    ) -> (DisplayListBuilder, pictures::FrameStats) {
+    ) -> (DisplayListBuilder, pictures::FrameStats, RecordingStats) {
         // External images that a display plane can show learn where they are drawn on the
         // screen, also when they are in a kept picture whose entries are skipped below: their
         // rect under the transforms this frame applies to it (the nodes' own, the dpi scale).
@@ -436,7 +449,10 @@ impl ImpellerRenderer {
         // BeginPicture). A picture kept from an earlier frame is drawn from the cache and its
         // entries are skipped (`skipping`: its id and the depth of pictures nested in it).
         let mut builders = vec![dlb];
-        let mut open_pictures: Vec<(u32, u64)> = Vec::new();
+        // A picture that is recorded again reuses the paragraphs of its last recording for
+        // the texts that are the same; so do the entries outside any picture.
+        let mut open_pictures: Vec<(u32, u64, ParagraphCache<BuiltParagraphs>)> = Vec::new();
+        let mut texts = RecordingStats::default();
         let mut skipping: Option<(u32, usize)> = None;
         for entry in display_list {
             if let Some((skipped_id, depth)) = skipping.as_mut() {
@@ -454,28 +470,31 @@ impl ImpellerRenderer {
             match &entry.appearance {
                 DisplayListAppearance::BeginPicture { id, content_hash } => {
                     if let Some(picture) = self.pictures.get(*id, *content_hash) {
-                        dlb.draw_display_list(picture, 1.0);
+                        dlb.draw_display_list(&picture.display_list, 1.0);
                         skipping = Some((*id, 0));
                     } else {
-                        open_pictures.push((*id, *content_hash));
+                        let kept = self.pictures.take(*id).map(|picture| picture.paragraphs);
+                        open_pictures.push((*id, *content_hash, kept.unwrap_or_default()));
                         builders.push(DisplayListBuilder::new(None));
                     }
                 }
                 DisplayListAppearance::EndPicture { id } => {
-                    let Some((open_id, content_hash)) = open_pictures.pop() else {
+                    let Some((open_id, content_hash, mut paragraphs)) = open_pictures.pop() else {
                         log::error!("EndPicture {id} without BeginPicture");
                         continue;
                     };
                     if open_id != *id {
                         log::error!("EndPicture {id} closes picture {open_id}");
                     }
+                    texts += paragraphs.finish_recording();
                     let recorded = builders.pop().expect("the picture's builder");
                     let picture =
-                        self.pictures.insert(open_id, content_hash, recorded.create_display_list());
+                        Picture { display_list: recorded.create_display_list(), paragraphs };
+                    let picture = self.pictures.insert(open_id, content_hash, picture);
                     builders
                         .last_mut()
                         .expect("the frame's builder")
-                        .draw_display_list(picture, 1.0);
+                        .draw_display_list(&picture.display_list, 1.0);
                 }
                 DisplayListAppearance::PushTransform3D { transform, .. } => {
                     dlb.save();
@@ -565,6 +584,7 @@ impl ImpellerRenderer {
                         style,
                         &self.resources,
                         &squoosh_rect_2_impeller(area),
+                        open_pictures.last_mut().map_or(&mut self.paragraphs, |open| &mut open.2),
                     );
                 }
                 DisplayListAppearance::StyledText { text, style, area } => {
@@ -575,6 +595,7 @@ impl ImpellerRenderer {
                         style,
                         &self.resources,
                         &squoosh_rect_2_impeller(area),
+                        open_pictures.last_mut().map_or(&mut self.paragraphs, |open| &mut open.2),
                     );
                 }
                 DisplayListAppearance::Path { path, stroke, style } => {
@@ -717,24 +738,30 @@ impl ImpellerRenderer {
         }
         drop(build_span);
 
+        texts += self.paragraphs.finish_recording();
         let stats = self.pictures.end_frame();
-        log::trace!("pictures: {stats:?}");
+        log::trace!("pictures: {stats:?}, texts: {texts:?}");
         // HAR_PICTURE_STATS=1: a line every 60 frames, for measuring on a device.
         if picture_stats_enabled() {
             static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            static SUM: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
+            static SUM: std::sync::Mutex<(u32, u32, RecordingStats)> =
+                std::sync::Mutex::new((0, 0, RecordingStats { reused: 0, built: 0 }));
             if let Ok(mut sum) = SUM.lock() {
                 sum.0 += stats.hits;
                 sum.1 += stats.records;
+                sum.2 += texts;
                 let frames = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if frames.is_multiple_of(60) {
                     log::info!(
-                        "pictures over 60 frames: {} drawn from the cache, {} recorded, {} kept",
+                        "pictures over 60 frames: {} drawn from the cache, {} recorded, {} kept; \
+                         paragraphs: {} reused, {} built",
                         sum.0,
                         sum.1,
-                        stats.kept
+                        stats.kept,
+                        sum.2.reused,
+                        sum.2.built
                     );
-                    *sum = (0, 0);
+                    *sum = (0, 0, RecordingStats::default());
                 }
             }
         }
@@ -742,7 +769,14 @@ impl ImpellerRenderer {
         if !builders.is_empty() {
             log::error!("{} pictures without EndPicture", builders.len());
         }
-        (dlb, stats)
+        (dlb, stats, texts)
+    }
+
+    /// Drops what was built or recorded so far. Called when a font was registered: a
+    /// paragraph is built with the fonts that are registered at that time.
+    fn fonts_changed(&mut self) {
+        self.pictures.clear();
+        self.paragraphs.clear();
     }
 }
 
@@ -775,8 +809,8 @@ impl TakeScreenshot for ImpellerRenderer {
     }
 }
 
-/// Returns true if HAR_PICTURE_STATS=1 is set: the renderer then logs what its frames kept
-/// and recorded.
+/// Returns true if HAR_PICTURE_STATS=1 is set: the renderer then logs what a frame kept,
+/// recorded and built.
 fn picture_stats_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("HAR_PICTURE_STATS").is_ok_and(|v| v == "1"))
@@ -921,6 +955,7 @@ impl Renderer for ImpellerRenderer {
             unsafe { self.typography_context.register_font(&mapping, std::ptr::null_mut(), None) };
 
         if result {
+            self.fonts_changed();
             Ok(())
         } else {
             Err(HarError::Msg("Failed to register font".to_string()))
@@ -944,7 +979,7 @@ impl Renderer for ImpellerRenderer {
         };
 
         // SAFETY: The caller made the renderer's GL context current.
-        let (dlb, _) = unsafe { self.record_frame(display_list) };
+        let (dlb, _, _) = unsafe { self.record_frame(display_list) };
         let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
         let dl = dlb.create_display_list();
         if let Some(surface) = &mut self.impeller_surface {
@@ -1638,6 +1673,9 @@ mod screen_rect_tests {
 mod record_frame_tests {
     use super::*;
     use crate::renderer::pictures::FrameStats;
+    use squoosh::drawable::style::Background;
+    use squoosh::drawable::style::Style;
+    use squoosh::drawable::text::StyledTextRun;
 
     fn entry(appearance: DisplayListAppearance) -> DisplayListEntry {
         let bounds = Rect::new(0.0, 0.0, 200.0, 40.0);
@@ -1648,6 +1686,47 @@ mod record_frame_tests {
             name: None,
             interactive: false,
         }
+    }
+
+    /// A style whose texts are built: opaque, with a font family and a solid color.
+    fn text_style() -> Arc<Style> {
+        Arc::new(Style {
+            text_color: Background::Solid(har_types::Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+            font_family: Some("sans-serif".to_string()),
+            font_size: 16.0,
+            opacity: 1.0,
+            ..Style::default()
+        })
+    }
+
+    fn text(text: &str) -> DisplayListEntry {
+        entry(DisplayListAppearance::Text {
+            area: Rect::new(0.0, 0.0, 200.0, 40.0),
+            text: text.to_string(),
+            style: text_style(),
+        })
+    }
+
+    fn styled_text(text: &str) -> DisplayListEntry {
+        let style = text_style();
+        let run = StyledTextRun {
+            text: text.to_string(),
+            style: squoosh::drawable::text::TextStyle {
+                text_color: style.text_color.clone(),
+                font_size: style.font_size,
+                font_family: style.font_family.clone(),
+                font_weight: style.font_weight,
+                font_style: style.font_style,
+                letter_spacing: 0.0,
+                line_height: style.line_height.clone(),
+                text_decoration: style.text_decoration,
+            },
+        };
+        entry(DisplayListAppearance::StyledText {
+            area: Rect::new(0.0, 0.0, 200.0, 40.0),
+            text: vec![run],
+            style,
+        })
     }
 
     fn rect() -> DisplayListEntry {
@@ -1662,14 +1741,23 @@ mod record_frame_tests {
         entries
     }
 
-    /// Records `list` as one frame. Returns what the frame did with its pictures.
-    fn record(renderer: &mut ImpellerRenderer, list: Vec<DisplayListEntry>) -> FrameStats {
+    /// Records `list` as one frame. Returns what the frame did with its pictures and with
+    /// the paragraphs of its texts.
+    fn record(
+        renderer: &mut ImpellerRenderer,
+        list: Vec<DisplayListEntry>,
+    ) -> (FrameStats, RecordingStats) {
         // SAFETY: The lists of these tests hold no image, so nothing here needs a GL context.
-        unsafe { renderer.record_frame(&list) }.1
+        let (_, of_pictures, of_texts) = unsafe { renderer.record_frame(&list) };
+        (of_pictures, of_texts)
     }
 
     fn picture_stats(kept: usize, hits: u32, records: u32) -> FrameStats {
         FrameStats { kept, hits, records }
+    }
+
+    fn text_stats(reused: u32, built: u32) -> RecordingStats {
+        RecordingStats { reused, built }
     }
 
     #[test]
@@ -1677,10 +1765,10 @@ mod record_frame_tests {
         let mut renderer = ImpellerRenderer::default();
         let frame = |hash: u64| picture(1, hash, vec![rect()]);
 
-        assert_eq!(record(&mut renderer, frame(10)), picture_stats(1, 0, 1));
-        assert_eq!(record(&mut renderer, frame(10)), picture_stats(1, 1, 0));
-        assert_eq!(record(&mut renderer, frame(11)), picture_stats(1, 0, 1));
-        assert_eq!(record(&mut renderer, frame(11)), picture_stats(1, 1, 0));
+        assert_eq!(record(&mut renderer, frame(10)).0, picture_stats(1, 0, 1));
+        assert_eq!(record(&mut renderer, frame(10)).0, picture_stats(1, 1, 0));
+        assert_eq!(record(&mut renderer, frame(11)).0, picture_stats(1, 0, 1));
+        assert_eq!(record(&mut renderer, frame(11)).0, picture_stats(1, 1, 0));
 
         // a picture inside it: recorded with it the first time, kept when only the outer
         // one changed
@@ -1689,12 +1777,78 @@ mod record_frame_tests {
             inside.extend(picture(2, inner, vec![rect()]));
             picture(1, outer, inside)
         };
-        assert_eq!(record(&mut renderer, nested(12, 20)), picture_stats(2, 0, 2));
-        assert_eq!(record(&mut renderer, nested(13, 20)), picture_stats(2, 1, 1));
-        assert_eq!(record(&mut renderer, nested(14, 21)), picture_stats(2, 0, 2));
+        assert_eq!(record(&mut renderer, nested(12, 20)).0, picture_stats(2, 0, 2));
+        assert_eq!(record(&mut renderer, nested(13, 20)).0, picture_stats(2, 1, 1));
+        assert_eq!(record(&mut renderer, nested(14, 21)).0, picture_stats(2, 0, 2));
 
         // a frame that does not mention a picture drops it
-        assert_eq!(record(&mut renderer, vec![rect()]), picture_stats(0, 0, 0));
-        assert_eq!(record(&mut renderer, frame(11)), picture_stats(1, 0, 1));
+        assert_eq!(record(&mut renderer, vec![rect()]).0, picture_stats(0, 0, 0));
+        assert_eq!(record(&mut renderer, frame(11)).0, picture_stats(1, 0, 1));
+    }
+
+    #[test]
+    fn a_picture_recorded_again_reuses_the_paragraphs_of_its_texts() {
+        let mut renderer = ImpellerRenderer::default();
+        let frame = |hash: u64, inside: Vec<DisplayListEntry>| {
+            let mut list = vec![text("outside")];
+            list.extend(picture(1, hash, inside));
+            list
+        };
+
+        let first = record(&mut renderer, frame(10, vec![text("a"), styled_text("b")]));
+        assert_eq!(first, (picture_stats(1, 0, 1), text_stats(0, 3)));
+        // the picture is drawn from the cache: only the text outside it is asked for
+        let kept = record(&mut renderer, frame(10, vec![text("a"), styled_text("b")]));
+        assert_eq!(kept, (picture_stats(1, 1, 0), text_stats(1, 0)));
+        // one of its texts changed
+        let changed = record(&mut renderer, frame(11, vec![text("a"), styled_text("c")]));
+        assert_eq!(changed, (picture_stats(1, 0, 1), text_stats(2, 1)));
+        let again = record(&mut renderer, frame(12, vec![text("a"), styled_text("c"), rect()]));
+        assert_eq!(again, (picture_stats(1, 0, 1), text_stats(3, 0)));
+        // what a recording does not draw is not kept for the one after it
+        let without = record(&mut renderer, frame(13, vec![styled_text("c")]));
+        assert_eq!(without, (picture_stats(1, 0, 1), text_stats(2, 0)));
+        let with = record(&mut renderer, frame(14, vec![text("a"), styled_text("c")]));
+        assert_eq!(with, (picture_stats(1, 0, 1), text_stats(2, 1)));
+        // the text outside every picture, changed
+        let mut other = frame(14, vec![text("a"), styled_text("c")]);
+        other[0] = text("another");
+        assert_eq!(record(&mut renderer, other), (picture_stats(1, 1, 0), text_stats(0, 1)));
+    }
+
+    #[test]
+    fn a_nested_picture_keeps_the_paragraphs_of_its_own_texts() {
+        let mut renderer = ImpellerRenderer::default();
+        let frame = |outer: u64, outer_text: &str, inner: u64, inner_text: &str| {
+            let mut inside = vec![text(outer_text)];
+            inside.extend(picture(2, inner, vec![text("i"), text(inner_text)]));
+            inside.push(text("after"));
+            picture(1, outer, inside)
+        };
+
+        let first = record(&mut renderer, frame(10, "o", 20, "j"));
+        assert_eq!(first, (picture_stats(2, 0, 2), text_stats(0, 4)));
+        // only the outer picture changed: the inner one is drawn from the cache, and the
+        // text after it is one of the outer picture
+        let outer = record(&mut renderer, frame(11, "p", 20, "j"));
+        assert_eq!(outer, (picture_stats(2, 1, 1), text_stats(1, 1)));
+        // the inner picture changed after that: its other text is still kept with it
+        let inner = record(&mut renderer, frame(12, "p", 21, "k"));
+        assert_eq!(inner, (picture_stats(2, 0, 2), text_stats(3, 1)));
+    }
+
+    #[test]
+    fn a_changed_set_of_fonts_drops_what_was_built_or_recorded() {
+        let mut renderer = ImpellerRenderer::default();
+        let frame = || {
+            let mut list = vec![text("outside")];
+            list.extend(picture(1, 10, vec![text("a")]));
+            list
+        };
+        assert_eq!(record(&mut renderer, frame()), (picture_stats(1, 0, 1), text_stats(0, 2)));
+        assert_eq!(record(&mut renderer, frame()), (picture_stats(1, 1, 0), text_stats(1, 0)));
+
+        renderer.fonts_changed();
+        assert_eq!(record(&mut renderer, frame()), (picture_stats(1, 0, 1), text_stats(0, 2)));
     }
 }

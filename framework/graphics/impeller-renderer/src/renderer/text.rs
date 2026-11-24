@@ -17,6 +17,8 @@
 use super::paints::to_stroke_paint;
 use crate::renderer::paints::to_bg_paint;
 use crate::renderer::paints::to_text_shadow_paint;
+use crate::renderer::paragraphs::EntryText;
+use crate::renderer::paragraphs::ParagraphCache;
 use crate::renderer::resources::Resources;
 use har_types::Color;
 use har_types::ColorStop;
@@ -48,6 +50,7 @@ use squoosh::drawable::text::TextAlign;
 use squoosh::drawable::text::TextAlignVertical;
 use squoosh::drawable::text::TextDecoration;
 use squoosh::drawable::text::TextStyle;
+use std::sync::Arc;
 
 /// Converts a Squoosh Style struct to a TextStyle struct.
 fn style_to_text_style(node_style: &Style) -> TextStyle {
@@ -348,43 +351,83 @@ fn max_paragraph_width(layout: &Layout, rect: &ImpellerRect) -> Option<f32> {
 }
 
 /// Render a given string within a given rect using impeller.
+///
+/// The paragraphs built for the string are kept in `cache`, and reused from there when the
+/// string, the style and the rect are the ones of an entry `cache` holds.
 pub fn render_text(
     dlb: &mut DisplayListBuilder,
     tc: &TypographyContext,
     text: &str,
-    style: &Style,
+    style: &Arc<Style>,
     resources: &Resources,
     rect: &ImpellerRect,
+    cache: &mut ParagraphCache<BuiltParagraphs>,
 ) {
-    render_styled_text(
-        dlb,
-        tc,
-        &[StyledTextRun { text: text.to_string(), style: style_to_text_style(style) }],
-        style,
-        resources,
-        rect,
-    );
+    render_entry_text(dlb, tc, EntryText::Plain(text), style, resources, rect, cache);
 }
 
+/// Render the given runs of text within a given rect using impeller.
+///
+/// The paragraphs built for the runs are kept in `cache`, as `render_text` keeps them.
 pub fn render_styled_text(
     dlb: &mut DisplayListBuilder,
     tc: &TypographyContext,
     text_runs: &[StyledTextRun],
-    style: &Style,
+    style: &Arc<Style>,
     resources: &Resources,
     rect: &ImpellerRect,
+    cache: &mut ParagraphCache<BuiltParagraphs>,
 ) {
-    let Some(paragraphs) = build_paragraphs(tc, text_runs, style, resources, rect) else {
+    render_entry_text(dlb, tc, EntryText::Styled(text_runs), style, resources, rect, cache);
+}
+
+/// Returns true if a fill or a stroke of the text is an image. A paragraph of such a text
+/// holds the texture the resources had for the image key when it was built, and the
+/// resources can get another texture for the key later: it is built for every drawing.
+fn is_drawn_with_image(text: EntryText, style: &Style) -> bool {
+    let is_image = |background: &Background| matches!(background, Background::Image { .. });
+    let run_is_image = match text {
+        EntryText::Plain(_) => false,
+        EntryText::Styled(runs) => runs.iter().any(|run| is_image(&run.style.text_color)),
+    };
+    run_is_image || is_image(&style.text_color) || style.stroke.strokes.iter().any(is_image)
+}
+
+/// Draws `text` within `rect`, with the paragraphs `cache` holds for it or with new ones.
+fn render_entry_text(
+    dlb: &mut DisplayListBuilder,
+    tc: &TypographyContext,
+    text: EntryText,
+    style: &Arc<Style>,
+    resources: &Resources,
+    rect: &ImpellerRect,
+    cache: &mut ParagraphCache<BuiltParagraphs>,
+) {
+    let build = || match text {
+        EntryText::Plain(text) => {
+            let run = StyledTextRun { text: text.to_string(), style: style_to_text_style(style) };
+            build_paragraphs(tc, &[run], style, resources, rect)
+        }
+        EntryText::Styled(text_runs) => build_paragraphs(tc, text_runs, style, resources, rect),
+    };
+    let built;
+    let paragraphs = if is_drawn_with_image(text, style) {
+        built = cache.build_once(build);
+        built.as_ref()
+    } else {
+        cache.get_or_build(text, style, [rect.x, rect.y, rect.width, rect.height], build)
+    };
+    let Some(paragraphs) = paragraphs else {
         return;
     };
     let position = compute_text_position(&paragraphs.text, rect, style);
 
     dlb.save();
 
-    if let Some((shadow_p, offset)) = paragraphs.shadows {
+    if let Some((shadow_p, offset)) = &paragraphs.shadows {
         dlb.save();
         dlb.translate(offset.x, offset.y);
-        dlb.draw_paragraph(&shadow_p, &position);
+        dlb.draw_paragraph(shadow_p, &position);
         dlb.restore();
     }
 
@@ -403,7 +446,8 @@ pub fn render_styled_text(
     dlb.restore();
 }
 
-struct BuiltParagraphs {
+/// The paragraphs that draw one text: its glyphs, its strokes and its shadow.
+pub(crate) struct BuiltParagraphs {
     text: Paragraph,
     strokes: Vec<Paragraph>,
     shadows: Option<(Paragraph, ImpellerPoint)>,
@@ -565,8 +609,133 @@ pub fn measure_styled_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::renderer::paragraphs::RecordingStats;
     use har_types::Color;
     use har_types::ColorStop;
+    use squoosh::drawable::style::RenderMethod;
+    use squoosh::drawable::style::ScaleMode;
+
+    /// A style with a font family and a solid color; nothing is built when `opacity` is 0.
+    fn text_style(opacity: f32) -> Arc<Style> {
+        Arc::new(Style {
+            text_color: Background::Solid(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+            font_family: Some("sans-serif".to_string()),
+            font_size: 16.0,
+            opacity,
+            ..Style::default()
+        })
+    }
+
+    #[test]
+    fn test_a_text_rendered_again_reuses_its_paragraphs() {
+        let tc = TypographyContext::new();
+        let resources = Resources::new();
+        let rect = ImpellerRect { x: 10.0, y: 20.0, width: 200.0, height: 40.0 };
+        let mut cache = ParagraphCache::default();
+        // One recording that draws one string.
+        let mut render = |text: &str, style: &Arc<Style>, rect: &ImpellerRect| {
+            let mut dlb = DisplayListBuilder::new(None);
+            render_text(&mut dlb, &tc, text, style, &resources, rect, &mut cache);
+            cache.finish_recording()
+        };
+        let built = RecordingStats { reused: 0, built: 1 };
+        let reused = RecordingStats { reused: 1, built: 0 };
+
+        assert_eq!(render("speed", &text_style(1.0), &rect), built);
+        assert_eq!(render("speed", &text_style(1.0), &rect), reused);
+        assert_eq!(render("speed", &text_style(1.0), &rect), reused);
+
+        assert_eq!(render("speeds", &text_style(1.0), &rect), built, "another string");
+        assert_eq!(render("speeds", &text_style(0.5), &rect), built, "another style");
+        // Each rect differs from the one before in one value.
+        let wider = ImpellerRect { width: 300.0, ..rect };
+        let taller = ImpellerRect { height: 41.0, ..wider };
+        let moved_x = ImpellerRect { x: 11.0, ..taller };
+        let moved_y = ImpellerRect { y: 21.0, ..moved_x };
+        let rects = [("width", &wider), ("height", &taller), ("x", &moved_x), ("y", &moved_y)];
+        for (what, other) in rects {
+            assert_eq!(render("speeds", &text_style(0.5), other), built, "another {what}");
+        }
+        let wider = moved_y;
+        assert_eq!(render("speeds", &text_style(0.5), &wider), reused);
+
+        // A text that is not drawn builds nothing and keeps nothing.
+        assert_eq!(render("speeds", &text_style(0.0), &wider), RecordingStats::default());
+        assert_eq!(render("speeds", &text_style(0.5), &wider), built);
+    }
+
+    #[test]
+    fn test_runs_rendered_again_reuse_their_paragraphs() {
+        let tc = TypographyContext::new();
+        let resources = Resources::new();
+        let rect = ImpellerRect { x: 10.0, y: 20.0, width: 200.0, height: 40.0 };
+        let style = text_style(1.0);
+        let runs = |unit: &str| {
+            let run = |text: &str| StyledTextRun {
+                text: text.to_string(),
+                style: style_to_text_style(&style),
+            };
+            vec![run("12"), run(unit)]
+        };
+        let mut cache = ParagraphCache::default();
+        let mut render = |runs: &[StyledTextRun]| {
+            let mut dlb = DisplayListBuilder::new(None);
+            render_styled_text(&mut dlb, &tc, runs, &style, &resources, &rect, &mut cache);
+            cache.finish_recording()
+        };
+        assert_eq!(render(&runs(" km")), RecordingStats { reused: 0, built: 1 });
+        assert_eq!(render(&runs(" km")), RecordingStats { reused: 1, built: 0 });
+        assert_eq!(render(&runs(" mi")), RecordingStats { reused: 0, built: 1 });
+    }
+
+    #[test]
+    fn test_a_text_drawn_with_image_is_built_for_every_drawing() {
+        let image = Background::Image {
+            key: "image".to_string(),
+            transform: None,
+            scale_mode: ScaleMode::Fill,
+            opacity: 1.0,
+            res_name: None,
+            render_method: RenderMethod::Default,
+        };
+        let solid = text_style(1.0);
+        let filled = Style { text_color: image.clone(), ..(*solid).clone() };
+        let mut stroked = (*solid).clone();
+        stroked.stroke.strokes = vec![image.clone()];
+        let run = |text_color: &Background| {
+            let style = TextStyle { text_color: text_color.clone(), ..style_to_text_style(&solid) };
+            [StyledTextRun { text: "speed".to_string(), style }]
+        };
+
+        assert!(!is_drawn_with_image(EntryText::Plain("speed"), &solid));
+        assert!(!is_drawn_with_image(EntryText::Styled(&run(&solid.text_color)), &solid));
+        assert!(is_drawn_with_image(EntryText::Plain("speed"), &filled));
+        assert!(is_drawn_with_image(EntryText::Plain("speed"), &stroked));
+        assert!(is_drawn_with_image(EntryText::Styled(&run(&image)), &solid));
+        // One image among several runs or strokes is enough.
+        let [solid_run] = run(&solid.text_color);
+        let [image_run] = run(&image);
+        let mixed_runs = [solid_run.clone(), image_run, solid_run];
+        assert!(is_drawn_with_image(EntryText::Styled(&mixed_runs), &solid));
+        let mut mixed_strokes = (*solid).clone();
+        mixed_strokes.stroke.strokes =
+            vec![solid.text_color.clone(), image.clone(), solid.text_color.clone()];
+        assert!(is_drawn_with_image(EntryText::Plain("speed"), &mixed_strokes));
+
+        // Such texts are built for every drawing, and nothing of them is kept.
+        let tc = TypographyContext::new();
+        let resources = Resources::new();
+        let rect = ImpellerRect { x: 10.0, y: 20.0, width: 200.0, height: 40.0 };
+        let (filled, stroked) = (Arc::new(filled), Arc::new(stroked));
+        let mut cache = ParagraphCache::default();
+        for _ in 0..2 {
+            let mut dlb = DisplayListBuilder::new(None);
+            render_text(&mut dlb, &tc, "speed", &filled, &resources, &rect, &mut cache);
+            render_text(&mut dlb, &tc, "speed", &stroked, &resources, &rect, &mut cache);
+            render_styled_text(&mut dlb, &tc, &mixed_runs, &solid, &resources, &rect, &mut cache);
+            assert_eq!(cache.finish_recording(), RecordingStats { reused: 0, built: 3 });
+        }
+    }
 
     #[test]
     fn test_lerp_color() {

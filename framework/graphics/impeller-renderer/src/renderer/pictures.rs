@@ -24,7 +24,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// The kept pictures, by the id of their subtree; `T` is the recorded display list.
+/// The kept pictures, by the id of their subtree; `T` is what is kept for a picture: its
+/// recorded display list, and what the next recording of the picture can use again.
 pub struct PictureCache<T> {
     pictures: HashMap<u32, (u64, T)>,
     /// The ids the frame being drawn mentioned; the rest is dropped at `end_frame`.
@@ -71,6 +72,12 @@ impl<T> PictureCache<T> {
         &self.pictures.entry(id).insert_entry((content_hash, picture)).into_mut().1
     }
 
+    /// Takes the picture `id` out of the cache, whatever content it was recorded from. The
+    /// recording that replaces it can use what was kept with it.
+    pub fn take(&mut self, id: u32) -> Option<T> {
+        self.pictures.remove(&id).map(|(_, picture)| picture)
+    }
+
     /// Drops the pictures the frame did not mention; what the frame did.
     pub fn end_frame(&mut self) -> FrameStats {
         let seen = std::mem::take(&mut self.seen);
@@ -101,6 +108,21 @@ mod tests {
         assert_eq!(cache.get(1, 10), Some(&"row one"));
         assert!(cache.get(1, 11).is_none(), "the content changed: recorded again");
         assert!(cache.get(2, 10).is_none(), "another subtree");
+    }
+
+    #[test]
+    fn a_picture_recorded_again_is_given_what_was_kept_for_it() {
+        let mut cache = PictureCache::<&str>::default();
+        cache.insert(1, 10, "row one");
+        assert!(cache.get(1, 11).is_none(), "the content changed");
+        assert_eq!(cache.take(1), Some("row one"));
+        assert_eq!(cache.take(1), None, "taken once");
+        assert_eq!(cache.take(2), None, "never recorded");
+
+        // the recording that replaces it is kept as any other
+        cache.insert(1, 11, "row one, changed");
+        assert_eq!(cache.end_frame(), FrameStats { kept: 1, hits: 0, records: 2 });
+        assert_eq!(cache.get(1, 11), Some(&"row one, changed"));
     }
 
     #[test]
