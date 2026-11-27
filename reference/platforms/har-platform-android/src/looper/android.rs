@@ -32,6 +32,7 @@ use har_platform_api::looper::{
     LooperOptions, RedrawTarget, RenderToken, RendererHelper, TickOutput, UiEventListener,
     UserInputDispatcher, ViewDescriptor, ViewDescriptors,
 };
+use har_platform_api::power::{PowerAdvisor, PowerHints};
 use har_platform_api::user_input::interactions::InteractionHelper;
 use har_platform_api::user_input::RawInputEventType;
 use har_platform_api::user_input::RawUserInputEvent;
@@ -71,6 +72,14 @@ fn wait_for_egl_hardware_properties() {
     }
 }
 
+/// Returns the way this build tells the device of the work of the looper.
+fn power_hints() -> Box<dyn PowerHints> {
+    #[cfg(feature = "power-hal")]
+    return Box::new(crate::power_hal::PowerHal::default());
+    #[cfg(not(feature = "power-hal"))]
+    return Box::new(har_platform_api::power::NoPowerHints);
+}
+
 /// A looper implementation for Android.
 pub struct LooperImpl<FactoryType: RendererHelper> {
     display_contexts: HashMap<DisplayId, DisplayContext>,
@@ -86,6 +95,9 @@ pub struct LooperImpl<FactoryType: RendererHelper> {
     render_complete_callback: Box<dyn Fn(RenderToken) + 'static>,
     /// The touch sequences that belong to an external scene, by display and pointer.
     scene_touches: HashMap<(DisplayId, u64), SceneTouch>,
+    /// Tells the device of user input and of the time the frames take, so that the frames
+    /// are not computed at the low frequency of a governor that saw no load.
+    power: PowerAdvisor,
 }
 
 /// A touch sequence that an external scene owns from its start to its end.
@@ -217,6 +229,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             last_view_descriptors: None,
             render_complete_callback: Box::new(on_frame_complete_callback),
             scene_touches: HashMap::new(),
+            power: PowerAdvisor::new(power_hints()),
         };
         looper.add_display(options)?;
         Ok(looper)
@@ -460,7 +473,11 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
 
                 render_result?;
             }
+            // The work on the frame, not the time it waited for the display: that wait is
+            // as long at any CPU speed and would hide whether the work has time to spare.
+            let rendered = token.render_duration();
             self.fps_monitor.complete_frame(token);
+            self.power.on_frame(rendered);
         }
         Ok(TickOutput::default())
     }
@@ -506,6 +523,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                 }
                 if let LooperMessage::DispatchUserInputEvent(event) = looper_message {
                     log::debug!("Handling event: {event:?}");
+                    self.power.on_input(Instant::now());
                     if let UserInputEvent::RawUserInputEvent(raw) = &event {
                         if self.route_to_scene(raw) {
                             continue;

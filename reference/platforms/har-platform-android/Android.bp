@@ -26,10 +26,12 @@ rust_defaults {
     srcs: ["**/*.json"],
     edition: "2021",
     rustlibs: [
+        "android.hardware.power-V7-rust",
         "libglob",
         "libhar_monitoring",
         "libhar_types",
         "libhar_graphics_types",
+        "liblibc",
         "liblog_rust",
         "librayon",
         "libbinder_rs",
@@ -39,7 +41,11 @@ rust_defaults {
         "libv4l2r",
         "librustutils",
     ],
-    features: ["sdv-sys"],
+    features: [
+        "sdv-sys",
+        // The device is told of user input through Android's Power HAL.
+        "power-hal",
+    ],
     product_available: true,
     min_sdk_version: "29",
     arch: {
