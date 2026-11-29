@@ -30,6 +30,8 @@ pub mod graphics;
 pub mod i18n;
 /// APIs related to the rendering looper, display management, and view rendering.
 pub mod looper;
+/// What a looper tells the device of its work.
+pub mod power;
 /// Platform-specific tracing initialization.
 pub mod tracing;
 /// Types and utilities for handling user input events.

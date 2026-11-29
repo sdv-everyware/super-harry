@@ -26,10 +26,13 @@ rust_defaults {
     srcs: ["**/*.json"],
     edition: "2021",
     rustlibs: [
+        "android.hardware.power-V7-rust",
+        "libbinder_rs",
         "libglob",
         "libhar_platform_api",
         "libhar_monitoring",
         "libhar_types",
+        "liblibc",
         "liblog_rust",
         "librayon",
         "libtinyalsa_audio",
@@ -41,7 +44,11 @@ rust_defaults {
         "//apex_available:platform",
         "//apex_available:anyapex",
     ],
-    features: ["sdv-sys"],
+    features: [
+        "sdv-sys",
+        // The device is told of user input through Android's Power HAL.
+        "power-hal",
+    ],
     vendor_available: true,
     min_sdk_version: "29",
     arch: {

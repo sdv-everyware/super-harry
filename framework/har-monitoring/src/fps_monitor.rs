@@ -50,6 +50,12 @@ impl FrameToken {
     pub fn render_finished(&mut self) {
         self.total_render_duration += self.render_start.elapsed();
     }
+
+    /// Returns the time of the rendering work segments of this frame so far: the work alone,
+    /// without the time the frame waits for the display.
+    pub fn render_duration(&self) -> Duration {
+        self.total_render_duration
+    }
 }
 
 /// Monitors frame rate and average render times.
@@ -134,6 +140,21 @@ mod tests {
         token.render_finished();
 
         assert!(token.total_render_duration >= first_duration + Duration::from_millis(10));
+    }
+
+    #[test]
+    fn test_frame_token_tells_the_time_of_its_segments() {
+        let monitor = FpsMonitor::new("test");
+        let mut token = monitor.frame_start();
+        assert_eq!(token.render_duration(), Duration::ZERO, "no segment yet");
+
+        token.total_render_duration = Duration::from_micros(500);
+        assert_eq!(token.render_duration(), Duration::from_micros(500));
+        // the time between two segments is not part of it
+        token.render_started();
+        token.render_finished();
+        assert!(token.render_duration() >= Duration::from_micros(500));
+        assert!(token.render_duration() < Duration::from_millis(10));
     }
 
     #[test]

@@ -24,6 +24,9 @@ headless = []
 # a HAR master, instead of a direct rendering one.
 client = ["sdv-sys"]
 tracing-android = ["dep:tracing_android_trace"]
+# The device is told of user input through Android's Power HAL. Its bindings come from the
+# Android build, so the feature is set there and not by cargo.
+power-hal = []
 platform-test-support = [ "har-platform-api/platform-test-support", "dep:lazy_static" ]
 
 [dependencies]
