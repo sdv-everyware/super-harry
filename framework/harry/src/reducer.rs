@@ -371,7 +371,12 @@ where
                     if let Some(new_doc) = doc_opt {
                         debug!("A document switch available.");
                         new_doc_available = true;
-                        current_doc = Some(new_doc.clone());
+                        // The previous document is a tree of every view of the design: freeing
+                        // a large one takes longer than many frames. This thread has the first
+                        // frame of the new document to produce, so another thread frees it.
+                        if let Some(previous) = current_doc.replace(new_doc.clone()) {
+                            drop_in_background(previous);
+                        }
                         pre_render_caches.clear();
                         // Initialize the SquooshVariantRepository for all display roots.
                         let mut repository = squoosh::repository::SquooshVariantRepository::new(
@@ -813,6 +818,41 @@ impl<CustomActionsType> InputDispatcherCallback<CustomActionsType> {
     }
 }
 
+/// Drops `value` on a thread of its own and returns at once: for a value whose drop takes
+/// long, on a thread that has a frame to produce. Without a thread to give it to, the value
+/// is dropped here.
+fn drop_in_background<T: Send + 'static>(value: T) {
+    // A closure that could not be spawned is dropped inside `spawn`, with the value, on this
+    // thread.
+    if let Err(err) = thread::Builder::new().name("harry-drop".into()).spawn(move || drop(value)) {
+        warn!("Cannot spawn a thread to drop a value, it was dropped here: {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod drop_in_background_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::thread::ThreadId;
+
+    /// Says on which thread it is dropped.
+    struct Told(Sender<ThreadId>);
+
+    impl Drop for Told {
+        fn drop(&mut self) {
+            let _ = self.0.send(thread::current().id());
+        }
+    }
+
+    #[test]
+    fn a_value_is_dropped_on_another_thread() {
+        let (tx, rx) = channel();
+        drop_in_background(Told(tx));
+        let dropped_on = rx.recv_timeout(Duration::from_secs(5)).expect("the value is dropped");
+        assert_ne!(dropped_on, thread::current().id());
+    }
+}
+
 #[cfg(test)]
 mod reducer_tests {
     use crate::document::{load_serialized_design_doc, serialize_header_and_document};
@@ -1156,6 +1196,70 @@ mod reducer_tests {
         actions_tx.send(Actions::Exit).expect("Cannot send action");
 
         // Wait for the reducer to complete
+        handle.join().unwrap();
+    }
+
+    /// After a swap nothing keeps the previous document: the reducer hands its reference to
+    /// `drop_in_background` (tested on its own for the thread it drops on), and the looper had
+    /// the only other one.
+    #[test]
+    fn test_reducer_lets_the_previous_document_go_after_a_swap() {
+        let max_recv_duration = Duration::from_secs(25);
+        let (side_effects_tx, _side_effects_rx) = channel();
+        let (looper_tx, looper_rx) = channel();
+        let (actions_tx, actions_rx) = channel();
+        let reducer: DefaultReducer<
+            MyState,
+            MyActions,
+            MyUiModel,
+            MySideEffects,
+            MyPerformanceMonitor,
+            MyLayoutHelperManager,
+        > = DefaultReducer::new(
+            MyState::new("state_value".into()),
+            MyUiModel::default(),
+            side_effects_tx,
+            vec![DisplayId::new(0), DisplayId::new(1)],
+            actions_tx,
+            actions_rx,
+            /*animation_spec:*/ None,
+            None::<MyPerformanceMonitor>,
+            None::<MyLayoutHelperManager>,
+        );
+        let actions_tx = reducer.action_tx();
+        let handle =
+            reducer.execute::<MyPresenter, StubDocumentLoader>(looper_tx, StubDocumentLoader::new());
+
+        let mut responses = Vec::new();
+        // Swaps the document and gives the one the looper is sent with its first frame.
+        let mut swap = || {
+            let (responder, response_rx) = ChannelResponder::create_with_receiver();
+            responses.push(response_rx);
+            actions_tx
+                .send(Actions::SwapDocument(
+                    DocumentSwitch { document_id: "test_document".to_string() },
+                    responder,
+                ))
+                .expect("Cannot send action");
+            loop {
+                let message =
+                    looper_rx.recv_timeout(max_recv_duration).expect("Expected to receive message");
+                if let LooperMessage::DocumentAndDisplayList(document, _, _) = message {
+                    break document;
+                }
+            }
+        };
+
+        let first = std::sync::Arc::downgrade(&swap());
+        assert!(first.upgrade().is_some(), "the reducer draws from the first document");
+        let _second = swap();
+        let deadline = std::time::Instant::now() + max_recv_duration;
+        while first.upgrade().is_some() {
+            assert!(std::time::Instant::now() < deadline, "the first document is still alive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        actions_tx.send(Actions::Exit).expect("Cannot send action");
         handle.join().unwrap();
     }
 
