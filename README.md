@@ -26,7 +26,7 @@ inside it, each in its own zone:
   app gives a tag: the frame `#main/zone-a` gets the tag `#zone/a` (the smart home panel does it in
   [`ui_model.rs`](https://github.com/sdv-everyware/smarthome-app/blob/main/src/ui_model.rs#L22-L60)).
 - **Each app says which zone it is shown in.** A harry app names its tag when it starts
-  ([`zone_tag`](reference/platforms/har-platform-android/src/looper/android.rs#L649-L664) in its display parameters, sent with
+  ([`zone_tag`](reference/platforms/har-platform-android/src/looper/android.rs#L646-L664) in its display parameters, sent with
   [`har_zone`](framework/protocols/har-zone/har-zone.xml)). An ordinary Wayland app, such as a
   browser (experimental), names none and gets the main app's default tag
   ([`xdg_default_tag`](framework/graphics/har-gl-context/src/wayland_bridge/bridge.rs#L53-L73)).
@@ -44,9 +44,9 @@ How a frame of an app reaches the screen:
 1. The app connects to the panel, which is the Wayland compositor
    ([`har-wayland-server`](framework/graphics/har-wayland-server/har_wayland_server.c)). A harry app binds its surface to its tag with
    [`har_zone`](framework/protocols/har-zone/har-zone.xml) (`bind(surface, tag)`, from
-   [`zone_tag`](reference/platforms/har-platform-android/src/looper/android.rs#L649-L664)); a browser (Cog, experimental) uses plain xdg-shell and lands in
+   [`zone_tag`](reference/platforms/har-platform-android/src/looper/android.rs#L646-L664)); a browser (Cog, experimental) uses plain xdg-shell and lands in
    the default zone.
-2. The app renders on the GPU and sends the buffer: a [dmabuf](framework/graphics/har-wayland-server/har_wayland_server.c#L422) with explicit sync,
+2. The app renders on the GPU and sends the buffer: a [dmabuf](framework/graphics/har-wayland-server/har_wayland_server.c#L421) with explicit sync,
    or wl_shm. [`wl_drm`](framework/protocols/wl-drm/wayland-drm.xml) tells a Mesa EGL client which
    GPU to use, so it does not fall back to software. A harry app does this in
    [`wayland_surface`](framework/graphics/har-gl-context/src/wayland_surface), a
@@ -64,7 +64,7 @@ How a frame of an app reaches the screen:
    before it creates the looper.
 4. The panel sends the frame callback when the frame is shown (at most
    [`zone_max_fps`](framework/graphics/har-gl-context/src/wayland_bridge/bridge.rs#L53-L73)), and a touch that starts on the zone goes to the app as
-   [`wl_touch`](framework/graphics/har-wayland-server/har_wayland_server.c#L1492), in zone coordinates.
+   [`wl_touch`](framework/graphics/har-wayland-server/har_wayland_server.c#L1451-L1537), in zone coordinates.
 
 ### Faster
 
@@ -73,6 +73,7 @@ How a frame of an app reaches the screen:
 | reducer and drawing one after the other: 24 fps on the dashboard | two frames in flight: the next frame is built while this one is drawn |
 | the whole scene rebuilt every frame: 15 ms of CPU | pictures kept between frames |
 | a new text, such as the clock, laid out the whole screen: ~65 ms | only that text and its parents are laid out again |
+| a new design document waited until the old one was freed: ~1030 ms to its first frame | the old one is freed on a thread of its own: 620 to 740 ms |
 
 Measured on a 1920 x 1080 smart home panel; each number is from the commit that made the change.
 
@@ -81,6 +82,7 @@ Measured on a 1920 x 1080 smart home panel; each number is from the commit that 
 - Touch is scaled to the display, and a touch device plugged in later is opened.
 - A tap hits a node where it is drawn, also while it slides or scrolls.
 - A slider's fill and thumb stay in place.
+- A buffer smaller or larger than its zone is scaled into the zone.
 
 ## Inside harry
 
