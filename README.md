@@ -73,16 +73,17 @@ How a frame of an app reaches the screen:
 | reducer and drawing one after the other: 24 fps on the dashboard | two frames in flight: the next frame is built while this one is drawn |
 | the whole scene rebuilt every frame: 15 ms of CPU | pictures kept between frames |
 | a new text, such as the clock, laid out the whole screen: ~65 ms | only that text and its parents are laid out again |
-| a new design document waited until the old one was freed: ~1030 ms to its first frame | the old one is freed on a thread of its own: 620 to 740 ms |
+| a document swap waited until the old document was freed: 1031 to 1039 ms to the first new frame (28 000 views, on an RB3) | the old one is freed on a thread of its own: 618 to 737 ms |
 
-Measured on a 1920 x 1080 smart home panel; each number is from the commit that made the change.
+Measured on a 1920 x 1080 smart home panel unless the row says otherwise; each number is from
+the commit that made the change.
 
 ### Fixed
 
 - Touch is scaled to the display, and a touch device plugged in later is opened.
 - A tap hits a node where it is drawn, also while it slides or scrolls.
 - A slider's fill and thumb stay in place.
-- A buffer smaller or larger than its zone is scaled into the zone.
+- A buffer smaller or larger than its zone is scaled to fill the zone.
 
 ## Inside harry
 
