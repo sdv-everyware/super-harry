@@ -27,8 +27,9 @@ pub mod camera;
 /// Provides a looper for event handling.
 #[cfg(all(target_os = "android", not(feature = "headless")))]
 pub mod looper;
-/// Tells the device's Power HAL of the work of a looper.
-#[cfg(all(target_os = "android", feature = "power-hal"))]
+/// Tells the device's Power HAL of the work of a looper. Only the looper uses it, so it is built
+/// only where the looper is.
+#[cfg(all(target_os = "android", feature = "power-hal", not(feature = "headless")))]
 mod power_hal;
 /// Provides tracing functionality.
 #[cfg(all(target_os = "android", feature = "tracing-android"))]
