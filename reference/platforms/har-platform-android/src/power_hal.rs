@@ -18,9 +18,7 @@
 //! renderer and the compositor of Android's framework. A boost is a one-way call that does
 //! not say who asks, so a HAL can give it only to threads it was told of before.
 
-use android_hardware_power::aidl::android::hardware::power::{
-    Boost::Boost, IPower::IPower, IPowerHintSession::IPowerHintSession, WorkDuration::WorkDuration,
-};
+use crate::power_aidl::{IPower, IPowerHintSession, WorkDuration, BOOST_INTERACTION};
 use binder::Strong;
 use har_platform_api::power::PowerHints;
 use std::os::unix::fs::MetadataExt;
@@ -67,7 +65,7 @@ fn connect(threads: Vec<i32>) -> Option<Connection> {
     let process = std::process::id() as i32;
     let user = std::fs::metadata("/proc/self").map_or(0, |process| process.uid()) as i32;
     let session = power
-        .r#createHintSession(process, user, &threads, FRAME_NANOS)
+        .create_hint_session(process, user, &threads, FRAME_NANOS)
         .inspect_err(|error| log::warn!("Power HAL: no session: {error:?}"))
         .ok()?;
     boost(&power).ok()?;
@@ -77,7 +75,7 @@ fn connect(threads: Vec<i32>) -> Option<Connection> {
 /// Asks for a boost. A one-way call: it does not wait for the HAL. How long the interaction
 /// lasts is not known here, which is what 0 says.
 fn boost(power: &Strong<dyn IPower>) -> binder::Result<()> {
-    power.r#setBoost(Boost::INTERACTION, 0).inspect_err(|error| log::warn!("Power HAL: {error:?}"))
+    power.set_boost(BOOST_INTERACTION, 0).inspect_err(|error| log::warn!("Power HAL: {error:?}"))
 }
 
 impl PowerHal {
@@ -119,11 +117,10 @@ impl PowerHints for PowerHal {
             return;
         };
         let duration = WorkDuration {
-            r#timeStampNanos: since_boot_nanos(),
-            r#durationNanos: i64::try_from(took.as_nanos()).unwrap_or(i64::MAX),
-            ..WorkDuration::default()
+            time_stamp_nanos: since_boot_nanos(),
+            duration_nanos: i64::try_from(took.as_nanos()).unwrap_or(i64::MAX),
         };
-        if let Err(error) = session.r#reportActualWorkDuration(&[duration]) {
+        if let Err(error) = session.report_actual_work_duration(&[duration]) {
             log::warn!("Power HAL: {error:?}");
             self.power = None;
         }

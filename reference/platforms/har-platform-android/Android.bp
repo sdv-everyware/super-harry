@@ -26,7 +26,6 @@ rust_defaults {
     srcs: ["**/*.json"],
     edition: "2021",
     rustlibs: [
-        "android.hardware.power-V7-rust",
         "libbinder_rs",
         "libglob",
         "libhar_platform_api",
@@ -125,4 +124,29 @@ rust_library {
         "//packages/services/display_safety/utils:__subpackages__",
         "//packages/services/display_safety/service:__subpackages__",
     ],
+}
+
+// The calls of the Power HAL that the looper makes are written by hand (src/power_aidl.rs):
+// the library generated from the HAL's interface is not allowed in an APEX. This test is in
+// no APEX: it makes the hand-written calls to a HAL built from that library. The file is a
+// module of the libraries above and the root of this crate.
+rust_test {
+    name: "har_platform_android_power_aidl_test",
+    crate_name: "har_platform_android_power_aidl_test",
+    srcs: ["src/power_aidl.rs"],
+    edition: "2021",
+    rustlibs: [
+        "android.hardware.power-V7-rust",
+        "libbinder_rs",
+    ],
+    test_suites: [
+        "general-tests",
+        "display-safety-unit-tests",
+    ],
+    auto_gen_config: true,
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
 }
