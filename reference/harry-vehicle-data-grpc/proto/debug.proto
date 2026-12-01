@@ -5,6 +5,7 @@ package har.debug;
 message MoveBuggyRequest {
     float x = 1;
     float y = 2;
+    string telltale_name = 3;
 }
 
 message TelltaleDebugStatus {

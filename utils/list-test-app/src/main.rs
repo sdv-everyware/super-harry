@@ -85,8 +85,10 @@ impl PerformanceLogFormatter for AppPerformanceLogFormatter {
 fn main() {
     har_log::init_logger("gui-playground-app");
 
-    let performance_monitor =
-        Arc::new(DefaultPerformanceMonitor::new().expect("Error creating performance monitor."));
+    let performance_monitor = Arc::new(
+        DefaultPerformanceMonitor::new(harry_test_log::TestHarnessLogger::new(false))
+            .expect("Error creating performance monitor."),
+    );
 
     let args = config::get_commandline_args();
 
@@ -136,7 +138,7 @@ fn main() {
 
     let renderers =
         displays.iter().map(|display| Renderer::DisplayId(display.id.get_raw_id())).collect();
-    let mut looper = create_looper(&displays);
+    let mut looper = create_looper(&displays, actions_tx.clone());
 
     looper
         .set_ui_event_listener(UiListener::new(reducer.action_tx()))
@@ -197,7 +199,10 @@ fn main() {
 }
 
 #[tracing::instrument(skip_all)]
-fn create_looper(displays: &[Display]) -> impl Looper<ResourceManager> {
+fn create_looper<ActionType: 'static + Send>(
+    displays: &[Display],
+    actions_tx: Sender<Actions<ActionType>>,
+) -> impl Looper<ResourceManager> {
     let looper_options: Vec<LooperOptions> = displays
         .iter()
         .map(|display| LooperOptions {
@@ -214,8 +219,12 @@ fn create_looper(displays: &[Display]) -> impl Looper<ResourceManager> {
     let mut looper_options = looper_options.into_iter();
     let first_options =
         looper_options.next().expect("At least one display needs to be configured.");
-    let mut looper = harry_app_platform_specific::create_looper(first_options, ResourceManager)
-        .expect("Cannot initialize renderer");
+    let mut looper = harry_app_platform_specific::create_looper(
+        first_options,
+        ResourceManager,
+        harry::reducer::create_on_frame_complete_listener(actions_tx),
+    )
+    .expect("Cannot initialize renderer");
     // Add any additional configured displays.
     looper_options.for_each(|options| {
         let id = options.display_id;
@@ -256,5 +265,6 @@ fn init_reducer<ActionType: 'static + Debug + Send + StateAction<State, ()>>(
         default_animation_spec,
         Some(performance_monitor),
         Some(layout_helper_manager),
+        2, // render_ahead_budget
     )
 }

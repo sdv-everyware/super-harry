@@ -17,7 +17,7 @@
 use crate::drawable::style::Background;
 use crate::interpolator::color::ColorInterpolator;
 use crate::interpolator::interpolate_vec;
-use har_types::ColorStop;
+use har_graphics_types::ColorStop;
 use harry_animation::animated_value::NumberInterpolator;
 use harry_animation::api::Interpolator;
 use log::warn;
@@ -34,6 +34,7 @@ impl Interpolator<ColorStop> for ColorStopsInterpolator {
         ColorStop {
             position: self.f32_interpolator.interpolate(&from.position, &to.position, progress),
             color: self.color_interpolator.interpolate(&from.color, &to.color, progress),
+            opacity: self.f32_interpolator.interpolate(&from.opacity, &to.opacity, progress),
         }
     }
 }
@@ -66,13 +67,20 @@ impl Interpolator<Background> for BackgroundInterpolator {
         match &to {
             Background::None => Background::None,
 
-            Background::Solid(color) => {
-                if let Background::Solid(from_color) = &from {
-                    Background::Solid(self.color_interpolator.interpolate(
-                        &from_color.clone(),
-                        &color.clone(),
-                        progress,
-                    ))
+            Background::Solid { color, opacity: to_opacity } => {
+                if let Background::Solid { color: from_color, opacity: from_opacity } = &from {
+                    Background::Solid {
+                        color: self.color_interpolator.interpolate(
+                            &from_color.clone(),
+                            &color.clone(),
+                            progress,
+                        ),
+                        opacity: self.f32_interpolator.interpolate(
+                            from_opacity,
+                            to_opacity,
+                            progress,
+                        ),
+                    }
                 } else {
                     warn!("Unexpected background: {:?} -> to: {:?}", &from, &to);
                     to.clone()
@@ -233,13 +241,21 @@ impl Interpolator<Background> for BackgroundInterpolator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use har_types::Color;
+    use har_graphics_types::Color;
 
     #[test]
     fn test_color_stops_interpolator() {
         let interpolator = ColorStopsInterpolator::default();
-        let from = ColorStop { position: 0.0, color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } };
-        let to = ColorStop { position: 1.0, color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } };
+        let from = ColorStop {
+            position: 0.0,
+            color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+            opacity: 1.0,
+        };
+        let to = ColorStop {
+            position: 1.0,
+            color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            opacity: 1.0,
+        };
         let result = interpolator.interpolate(&from, &to, 0.5);
         assert_eq!(result.position, 0.5);
         assert_eq!(result.color.r, 0.5);
@@ -259,6 +275,7 @@ mod tests {
             color_stops: vec![ColorStop {
                 position: 0.0,
                 color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+                opacity: 1.0,
             }],
         };
         let to = Background::LinearGradient {
@@ -269,6 +286,7 @@ mod tests {
             color_stops: vec![ColorStop {
                 position: 1.0,
                 color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                opacity: 1.0,
             }],
         };
         let result = interpolator.interpolate(&from, &to, 0.5);
@@ -296,6 +314,7 @@ mod tests {
             color_stops: vec![ColorStop {
                 position: 0.0,
                 color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+                opacity: 1.0,
             }],
         };
         let to = Background::RadialGradient {
@@ -307,6 +326,7 @@ mod tests {
             color_stops: vec![ColorStop {
                 position: 1.0,
                 color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                opacity: 1.0,
             }],
         };
         let result = interpolator.interpolate(&from, &to, 0.5);
@@ -342,6 +362,7 @@ mod tests {
             color_stops: vec![ColorStop {
                 position: 0.0,
                 color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+                opacity: 1.0,
             }],
         };
         let to = Background::AngularGradient {
@@ -352,6 +373,7 @@ mod tests {
             color_stops: vec![ColorStop {
                 position: 1.0,
                 color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                opacity: 1.0,
             }],
         };
         let result = interpolator.interpolate(&from, &to, 0.5);
@@ -419,7 +441,8 @@ mod tests {
     #[test]
     fn test_background_interpolator_mismatched_types() {
         let interpolator = BackgroundInterpolator::default();
-        let from = Background::Solid(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
+        let from =
+            Background::Solid { color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, opacity: 1.0 };
         let to = Background::LinearGradient {
             start_x: 1.0,
             start_y: 1.0,
@@ -434,14 +457,17 @@ mod tests {
     #[test]
     fn test_background_interpolator_solid() {
         let interpolator = BackgroundInterpolator::default();
-        let from = Background::Solid(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
-        let to = Background::Solid(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
+        let from =
+            Background::Solid { color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, opacity: 0.2 };
+        let to =
+            Background::Solid { color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, opacity: 0.8 };
         let result = interpolator.interpolate(&from, &to, 0.5);
-        if let Background::Solid(color) = result {
+        if let Background::Solid { color, opacity } = result {
             assert_eq!(color.r, 0.5);
             assert_eq!(color.g, 0.5);
             assert_eq!(color.b, 0.5);
             assert_eq!(color.a, 0.5);
+            assert_eq!(opacity, 0.5);
         } else {
             panic!("Wrong background type");
         }

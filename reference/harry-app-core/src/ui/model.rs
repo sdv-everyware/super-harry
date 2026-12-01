@@ -17,12 +17,15 @@
 #![allow(missing_docs)]
 
 use crate::state::app_state::HarryAppTheme;
-use customizations::render_customizations::{NodePositionOverride, NodeSizeOverride};
+use customizations::render_customizations::{
+    DisplayState, NodePositionOverride, NodeSizeOverride, RenderCustomization,
+};
 use derive_customizations::DesignDocument;
 use derive_customizations::IntoVariantCustomizer;
 use har_audio::stream_behaviors::AudioStreamBehaviors;
 use har_audio::stream_behaviors::StreamEffects;
 use har_platform_api::looper::DisplayId;
+use har_platform_api::user_input::UserInputEvent;
 use harry::design_tokens_and_variables::DesignTokensAndVariables;
 use harry::design_tokens_and_variables::DesignTokensAndVariablesProvider;
 use harry::ui_model::HarUiModel;
@@ -33,6 +36,7 @@ use std::sync::Mutex;
 
 use crate::audio::assets::AppAudioAsset;
 use crate::ui::customizers::AnimatedValueToOpacity;
+use crate::ui::ivi_model::UserInputHandler;
 use customizations::{DesignDocumentRoot, ImageContentData};
 use har_platform_api::audio::v2::AudioBus;
 use harry_animation::animated_value::AnimatedF32;
@@ -57,9 +61,10 @@ use harry::design_tokens_and_variables::VariableSource;
 use harry_control_api::debug::DebugStatus;
 
 // An example for a custom type that has a customizer or implements Into<CustomizerOutput>.
-/// An integer value that can be displayed as text.
 #[derive(Clone, Debug, Default)]
 pub struct TextContentInt(pub i32);
+
+pub use customizations::{AnimationControl, AnimationControlCustomizer};
 
 /// UI Model that represents a figma document.
 #[derive(DesignDocument, Debug)]
@@ -108,8 +113,8 @@ pub struct UiModel {
 
     // New Cluster Redesign uses HARVariants to switch UI.
     /// The HAR UI style.
-    #[Design(node = "#HAR-UI")]
-    pub har_ui_style: HarUIStyle,
+    #[Design(node = "#HAR-UI", customizer = "AnimationControlCustomizer")]
+    pub har_ui_style: AnimationControl<HarUIStyle>,
 
     /// The HAR UI wrapper variant.
     #[Design(node = "#HAR-UI-Wrapper")]
@@ -128,8 +133,8 @@ pub struct UiModel {
     pub telltales: UiTelltales,
 
     /// The gear.
-    #[Design(node = "Prnd")]
-    pub gear: GearVariant,
+    #[Design(node = "Prnd", customizer = "AnimationControlCustomizer")]
+    pub gear: AnimationControl<GearVariant>,
 
     /// The speed.
     #[Design(node = "#driving/speed", customizer = "SpeedCustomizer")]
@@ -149,10 +154,10 @@ pub struct UiModel {
     #[Design(node = "#driving/rpm-needle", customizer = "RpmApproximatorCustomizer")]
     pub rpm_needle: f32,
     /// Whether the speed limit is displayed.
-    #[Design(node = "#driving/speed-limit")]
+    #[Design(node = "#driving/speed-limit-container")]
     pub speed_limit_displayed: bool,
     /// The speed limit.
-    #[Design(node = "#driving/speed-limit/speed")]
+    #[Design(node = "#driving/speed-limit")]
     pub speed_limit: TextContentInt,
     /// Whether the max speed is displayed.
     #[Design(node = "#driving/max-speed")]
@@ -173,23 +178,20 @@ pub struct UiModel {
     #[Design(node = "#driving/camera")]
     pub camera_preview_visible: bool,
     /// The remaining range.
-    #[Design(node = "#driving/range", customizer = "DistanceCustomizer")]
+    #[Design(node = "#range-remaining", customizer = "DistanceCustomizer")]
     pub remaining_range: f32,
     /// The battery level.
     #[Design(node = "#driving/battery-gauge")]
     pub battery_level: TextContentInt,
     /// The ego car.
-    #[cfg(feature = "ego-car")]
     #[Design(node = "#cluster/ego-car", customizer = "EgoCarCustomizer")]
     pub ego_car: bool,
 
     /// Parked placeholder visibility
-    #[cfg(feature = "ego-car")]
     #[Design(node = "#cluster/Parked")]
     pub parked_placeholder_visible: bool,
 
     /// Driving placeholder visibility
-    #[cfg(feature = "ego-car")]
     #[Design(node = "#cluster/Driving")]
     pub driving_placeholder_visible: bool,
 
@@ -198,6 +200,17 @@ pub struct UiModel {
     pub _mode_visible: (),
     #[Design(node = "#buggy", customizer = "DefaultPositionOverrideCustomizer")]
     pub buggy: Option<NodePositionOverride>,
+    #[Design(node = "#buggy")]
+    pub buggy_visible: bool,
+
+    #[Design(node = "ErrorDisplay", interactive)]
+    pub error_message_visible: ErrorDisplay,
+
+    #[Design(node = "ErrorMessage")]
+    pub error_message: String,
+
+    #[Design(nested = true)]
+    pub ivi: crate::ui::ivi_model::IviUiModel,
 
     /// The debug outlines.
     pub debug_outlines: HashMap<String, DebugStatus>,
@@ -221,6 +234,19 @@ pub struct Notification {
 }
 
 impl UiModel {
+    /// Processes a user input event.
+    pub fn process_user_input_event(
+        &mut self,
+        display_id: u32,
+        event: UserInputEvent,
+    ) -> Option<crate::state::actions::CustomActions> {
+        if display_id == 1 {
+            self.ivi.stage.hvac_control.process_user_input_event(event)
+        } else {
+            None
+        }
+    }
+
     /// Creates a new UI model.
     #[allow(dead_code)]
     pub fn new(
@@ -263,17 +289,18 @@ impl UiModel {
             camera_preview_visible: false,
             remaining_range: Default::default(),
             battery_level: Default::default(),
-            #[cfg(feature = "ego-car")]
             ego_car: false,
-            #[cfg(feature = "ego-car")]
             parked_placeholder_visible: false,
-            #[cfg(feature = "ego-car")]
             driving_placeholder_visible: false,
             side_effects,
             localized_content_provider,
             _mode_visible: (),
             buggy: None,
+            buggy_visible: false,
             debug_outlines: HashMap::new(),
+            error_message_visible: ErrorDisplay::ErrorNotDisplayed,
+            error_message: String::new(),
+            ivi: Default::default(),
         }
     }
 
@@ -365,24 +392,27 @@ impl HarUiModel for UiModel {
             let collection_name =
                 self.design_tokens_and_variables.collection_name.as_deref().unwrap_or("");
 
-            if mode_name == "Dark" {
+            let mut local_collection = if mode_name == "Dark" {
                 if collection_name == HarryAppTheme::LocalCustomTheme.name() {
-                    Some(themes::dark_theme_custom())
+                    themes::dark_theme_custom()
                 } else {
-                    Some(themes::dark_theme())
+                    themes::dark_theme()
                 }
             } else if collection_name == HarryAppTheme::LocalCustomTheme.name() {
-                Some(themes::light_theme_custom())
+                themes::light_theme_custom()
             } else {
-                Some(themes::light_theme())
-            }
+                themes::light_theme()
+            };
+
+            local_collection.update_from_map(&self.design_tokens_and_variables.color_tokens);
+            Some(local_collection)
         } else {
             None
         }
     }
 
     fn apply_debug_outlines(&self, customizations: &mut RenderCustomizations) {
-        use har_types::Color;
+        use har_graphics_types::Color;
 
         for (node_id, status) in &self.debug_outlines {
             let color = match status {
@@ -453,6 +483,12 @@ pub struct UiTelltales {
     /// The right turn signal.
     #[Design(node = "#telltale/right-blinker", customizer = "AnimatedValueToOpacity")]
     pub turn_signal_right: AnimatedF32,
+    /// The open doors telltale.
+    #[Design(node = "#telltale/open-doors")]
+    pub open_doors: bool,
+    /// The open trunk telltale.
+    #[Design(node = "#telltale/open-trunk")]
+    pub open_trunk: bool,
 }
 
 impl Default for UiTelltales {
@@ -478,6 +514,8 @@ impl UiTelltales {
             lowbeam: Default::default(),
             turn_signal_left: AnimatedF32::new(0f32),
             turn_signal_right: AnimatedF32::new(0f32),
+            open_doors: Default::default(),
+            open_trunk: Default::default(),
         }
     }
 }
@@ -626,6 +664,15 @@ pub enum HeartbeatVariant {
 }
 
 #[derive(Clone, Debug, Default, IntoVariantCustomizer)]
+pub enum ErrorDisplay {
+    #[DesignVariant(variant = "ErrorDisplayed=true")]
+    ErrorDisplayed,
+    #[default]
+    #[DesignVariant(variant = "ErrorDisplayed=false")]
+    ErrorNotDisplayed,
+}
+
+#[derive(Clone, Debug, Default, IntoVariantCustomizer)]
 #[allow(dead_code)]
 enum PanelSize {
     #[default]
@@ -664,17 +711,21 @@ impl<T: Into<CustomizerOutput>> Customizer<Panel<Option<T>>> for PanelCustomizer
                         content_variant_string, size_variant_string
                     ))))
                 } else {
-                    Some(CustomizerOutput::new_finished(RenderCustomization::Visibility(false)))
+                    Some(CustomizerOutput::new_finished(RenderCustomization::Display(
+                        DisplayState::Invisible,
+                    )))
                 }
             } else {
-                Some(CustomizerOutput::new_finished(RenderCustomization::Visibility(false)))
+                Some(CustomizerOutput::new_finished(RenderCustomization::Display(
+                    DisplayState::Invisible,
+                )))
             }
         } else {
             None
         };
         customization.unwrap_or_else(|| {
             log::warn!("Cannot create variant string for panel.");
-            CustomizerOutput::new_finished(RenderCustomization::Visibility(false))
+            CustomizerOutput::new_finished(RenderCustomization::Display(DisplayState::Invisible))
         })
     }
 }
@@ -720,7 +771,6 @@ pub enum HarUIStyle {
     #[DesignVariant(variant = "#har-variant=ModernCamera")]
     ModernCamera,
     /// Modern ADAS style.
-    #[cfg(feature = "ego-car")]
     #[DesignVariant(variant = "#har-variant=ModernADAS")]
     ModernADAS,
     /// Retro style.
@@ -730,7 +780,6 @@ pub enum HarUIStyle {
     #[DesignVariant(variant = "#har-variant=RetroCamera")]
     RetroCamera,
     /// Retro ADAS style.
-    #[cfg(feature = "ego-car")]
     #[DesignVariant(variant = "#har-variant=RetroADAS")]
     RetroADAS,
     /// Compact style.

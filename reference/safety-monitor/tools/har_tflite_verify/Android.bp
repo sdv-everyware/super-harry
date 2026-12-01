@@ -43,6 +43,6 @@ rust_binary {
         "libclap_derive",
         "libserde_derive",
     ],
-    vendor_available: true,
+    product_available: true,
     prefer_rlib: true,
 }

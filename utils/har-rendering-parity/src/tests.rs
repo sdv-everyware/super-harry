@@ -65,13 +65,15 @@ impl ParityTest {
     pub fn design_filename(&self) -> String {
         let mut dh = DefaultHasher::new();
         self.rendering_options.hash(&mut dh);
-        format!("{}_{}_{}.dcf", self.doc_id, self.node, dh.finish())
+        let node_sanitized = self.node.replace('#', "").replace(' ', "_");
+        format!("{}_{}_{}.dcf", self.doc_id, node_sanitized, dh.finish())
     }
 
     pub fn image_filename(&self) -> String {
         let mut dh = DefaultHasher::new();
         self.rendering_options.hash(&mut dh);
-        format!("{}_{}_{}.png", self.doc_id, self.node, dh.finish())
+        let node_sanitized = self.node.replace('#', "").replace(' ', "_");
+        format!("{}_{}_{}.png", self.doc_id, node_sanitized, dh.finish())
     }
 }
 
@@ -401,8 +403,8 @@ pub const TESTS: [ParityTest; 43] = [
     ParityTest {
         // 35
         name: "Harry",
-        doc_id: "SB6ME0eT2ku8rFT7Y3eBX8",
-        node: "Stage",
+        doc_id: "cluster_legacy.dcf",
+        node: "#HAR-stage",
         rendering_options: None,
         design_compose_document_path: None,
         design_compose_screenshot_path: None,
@@ -410,7 +412,7 @@ pub const TESTS: [ParityTest; 43] = [
     ParityTest {
         // 36
         name: "Clip Content test",
-        doc_id: "Igww7IE7aqGDLSQol0i27G",
+        doc_id: "8fNrwkyjNOSka9eIb6zCoi",
         node: "#Root",
         rendering_options: None,
         design_compose_document_path: None,
@@ -476,7 +478,7 @@ pub const TESTS: [ParityTest; 43] = [
     ParityTest {
         // 42
         name: "HAR Text Test",
-        doc_id: "1v9PAyIWtdlhxuMkFufO9v",
+        doc_id: "bdRbQ52MXghWcFZZEHvV6K",
         node: "#stage",
         rendering_options: None,
         design_compose_document_path: None,

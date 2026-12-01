@@ -131,8 +131,16 @@ impl<S: DataCallback + Send + Sync + 'static> grpc::driver_ui_service_server::Dr
     ) -> Result<Response<grpc::DesignTokenUpdateResponse>, Status> {
         let req = request.into_inner();
         let callback = self.service.lock().expect("Cannot lock callback");
-        let har_request =
-            har::DesignTokenUpdateRequest { theme: req.theme, variable_mode: req.variable_mode };
+        let color_tokens = req
+            .color_tokens
+            .into_iter()
+            .map(|(k, v)| (k, har::Color { r: v.r, g: v.g, b: v.b, a: v.a }))
+            .collect();
+        let har_request = har::DesignTokenUpdateRequest {
+            theme: req.theme,
+            variable_mode: req.variable_mode,
+            color_tokens,
+        };
         match callback.design_token_update(har_request) {
             Ok(_) => Ok(Response::new(grpc::DesignTokenUpdateResponse::default())),
             Err(err) => Err(Status::invalid_argument(err)),
@@ -158,8 +166,15 @@ impl<S: DataCallback + Send + Sync + 'static> grpc::driver_ui_service_server::Dr
     ) -> Result<Response<grpc::ChangeVariantResponse>, Status> {
         let req = request.into_inner();
         let callback = self.service.lock().expect("Cannot lock callback");
-        let har_request =
-            har::ChangeVariantRequest { node_id: req.node_id, variant_spec: req.variant_spec };
+        let har_request = har::ChangeVariantRequest {
+            node_id: req.node_id,
+            variant_spec: req.variant_spec,
+            animation_name: if req.animation_name.is_empty() {
+                None
+            } else {
+                Some(req.animation_name)
+            },
+        };
         match callback.change_variant(har_request) {
             Ok(response) => Ok(Response::new(grpc::ChangeVariantResponse {
                 status: match response.status {

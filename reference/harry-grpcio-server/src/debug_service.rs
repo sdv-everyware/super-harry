@@ -40,7 +40,11 @@ impl<S: DataCallback + Send + Sync + Clone + 'static> DebugService for DebugGrpc
         req: grpc::MoveBuggyRequest,
         sink: ::grpcio::UnarySink<grpc::DebugResponse>,
     ) {
-        let har_request = har::MoveBuggyRequest { x: req.x, y: req.y };
+        let har_request = har::MoveBuggyRequest {
+            x: req.x,
+            y: req.y,
+            telltale_name: Some(req.telltale_name.clone()).filter(|s| !s.is_empty()),
+        };
 
         match self.service.move_buggy(har_request) {
             Ok(response) => {

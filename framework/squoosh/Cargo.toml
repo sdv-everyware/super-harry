@@ -24,8 +24,12 @@ path = "src/lib.rs"
 [dependencies]
 customizations = { workspace = true }
 dc_bundle = { workspace = true }
+har-graphics-types = { workspace = true }
+har-types = { workspace = true }
 har-utils = { workspace = true }
 harry-animation = { workspace = true }
 log = { workspace = true }
 tracing = { workspace = true }
 protobuf = {workspace = true}
+dc_squoosh_parser = { workspace = true }
+dc_squoosh_animation = { workspace = true }

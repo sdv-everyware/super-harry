@@ -14,25 +14,16 @@
  * limitations under the License.
  */
 
-use crate::config_defaults::default_config_path;
 use clap::Parser;
-use log::info;
 
 /// Harry command line options
 #[derive(Parser, Debug)]
 pub struct HarryAppCmdLineOptions {
-    /// The path to the config file. Using a config file is optional.
-    #[arg(short = 'c', long = "config", default_value = None)]
-    pub config_file_path: Option<String>,
-}
+    /// The path to the config file
+    #[arg(short = 'c', long = "config")]
+    pub config_file_path: String,
 
-/// Returns the config file path.
-pub fn get_config_file_path() -> String {
-    // Load options or return an error immediately.
-    // get cmd args only, to check if the config path was specified.
-    HarryAppCmdLineOptions::parse().config_file_path.clone().unwrap_or_else(|| {
-        let default_config_path = default_config_path();
-        info!("No config file was specified or found. Using default path: {default_config_path}.");
-        default_config_path
-    })
+    /// The base directory for resources
+    #[arg(short = 'r', long = "res-base-dir")]
+    pub res_base_dir: Option<String>,
 }

@@ -46,8 +46,8 @@ impl<'a> TestGlContext<'a> {
         self._guard.as_ref().unwrap().display.clone()
     }
 
-    pub fn context(&mut self) -> &khronos_egl::Context {
-        &self._guard.as_ref().unwrap().context
+    pub fn context(&mut self) -> khronos_egl::Context {
+        self._guard.as_ref().unwrap().context
     }
 }
 
@@ -62,12 +62,16 @@ impl<'a> Drop for TestGlContext<'a> {
 /// The first call initializes the EGL state, and subsequent calls reuse it.
 /// The returned TestContext holds a MutexGuard, ensuring serialized access.
 pub fn setup<'a>() -> TestGlContext<'a> {
-    let mut guard = TEST_EGL_GLOBAL.lock().unwrap();
+    let mut guard = TEST_EGL_GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
 
     if guard.is_none() {
-        let display = Display::create_surfaceless().expect("Failed to open Display");
-        let context =
-            create_surfaceless_context(&display).expect("Failed to create OpenGL ES context");
+        let display = Display::create_surfaceless()
+            // SAFETY: `khronos_egl::DEFAULT_DISPLAY` is a valid default native display handle for the current platform.
+            .or_else(|_| unsafe { Display::create_native(khronos_egl::DEFAULT_DISPLAY) })
+            .expect("Failed to open default EGL Display");
+
+        let context = create_surfaceless_context(&display)
+            .expect("Failed to create surfaceless OpenGL ES context");
         gl::load_with(get_gl_proc_address);
         *guard = Some(TestEglGlobal { display, context });
     }

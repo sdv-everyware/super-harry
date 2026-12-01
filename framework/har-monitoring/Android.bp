@@ -26,14 +26,19 @@ rust_defaults {
         "libprotobuf",
         "libtracing",
         "libhar_monitoring_proto",
+        "libharry_test_log",
     ],
     product_available: true,
-    vendor_available: true,
     host_supported: true,
     min_sdk_version: "29",
     visibility: [
         "//vendor:__subpackages__",
         "//packages/services/display_safety:__subpackages__",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "com.google.sdv.display_safety.har",
+        "com.google.sdv.display_safety.har.update",
     ],
 }
 
@@ -57,7 +62,10 @@ rust_test {
     rustlibs: [
         "libhar_monitoring",
     ],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     auto_gen_config: true,
     arch: {
         riscv64: {
@@ -75,7 +83,6 @@ rust_protobuf {
     crate_name: "har_monitoring_proto",
     protos: ["proto/monitoring.proto"],
     product_available: true,
-    vendor_available: true,
     source_stem: "har_monitoring",
     host_supported: true,
     min_sdk_version: "29",
@@ -87,5 +94,10 @@ rust_protobuf {
     visibility: [
         "//vendor:__subpackages__",
         "//packages/services/display_safety:__subpackages__",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "com.google.sdv.display_safety.har",
+        "com.google.sdv.display_safety.har.update",
     ],
 }

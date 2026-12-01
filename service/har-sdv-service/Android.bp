@@ -37,14 +37,16 @@ rust_ffi_shared {
         "libtokio_util",
         // HAR libraries
         "libhar_sdv_service_bundle_common",
-        "libhar_grpc_services",
+        "libharry_grpcio_client",
         "libharry_vehicle_data_grpc",
+        "libhar_grpc_services",
+        "libharry_control_api",
         "libhar_tracing_common",
         // catalog
         "liboem_harry_vehicle_messages_catalog_v1",
         // v1 comms based on SDV generated code
-        "libsdv_mw_rs_com_sdv_google_display_safety_har_sdv_service_bundle",
-        "libcom_sdv_google_display_safety_driver_ui_service_rpc_rs",
+        "libsdv_mw_rs_com_google_sdv_display_safety_har_sdv_service_bundle",
+        "libcom_google_sdv_display_safety_driver_ui_service_rpc_rs",
         // SDV libraries
         "libsdv_log_rust",
         "libsdv_rs",
@@ -92,14 +94,16 @@ rust_test {
         "libtokio_util",
         // HAR libraries
         "libhar_sdv_service_bundle_common",
-        "libhar_grpc_services",
+        "libharry_grpcio_client",
         "libharry_vehicle_data_grpc",
+        "libhar_grpc_services",
+        "libharry_control_api",
         "libhar_tracing_common",
         // catalog
         "liboem_harry_vehicle_messages_catalog_v1",
         // v1 comms based on SDV generated code
-        "libsdv_mw_rs_com_sdv_google_display_safety_har_sdv_service_bundle",
-        "libcom_sdv_google_display_safety_driver_ui_service_rpc_rs",
+        "libsdv_mw_rs_com_google_sdv_display_safety_har_sdv_service_bundle",
+        "libcom_google_sdv_display_safety_driver_ui_service_rpc_rs",
         // SDV libraries
         "libsdv_log_rust",
         "libsdv_rs",
@@ -110,9 +114,24 @@ rust_test {
     defaults: [
         "sdv_tracing@rust_defaults",
     ],
-    test_suites: ["general-tests"],
-    auto_gen_config: true,
-    ld_flags: ["-Wl,--no-as-needed"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
+    test_config_template: ":display_safety_test_template",
+    ld_flags: [
+        "-Wl,--no-as-needed",
+    ],
+    shared_libs: [
+        "libsdv_status",
+        "libgrpc++",
+        "libgrpc_wrap",
+    ],
+    data_libs: [
+        "libgrpc_wrap",
+        "libsdv_status",
+        "libgrpc++",
+    ],
     product_specific: true,
     arch: {
         riscv64: {

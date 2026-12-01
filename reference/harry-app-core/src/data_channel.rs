@@ -20,6 +20,7 @@ use har_platform_api::commlib::api::{
     DocumentSwitch, DocumentUpdate, GenericResponse, HeartbeatData, LocaleUpdate, VariantSwitch,
 };
 use har_platform_api::commlib::responder::ChannelResponder;
+use har_types::animation::AnimationName;
 use harry::reducer::Actions;
 use harry_control_api::debug::DebugResponse;
 use harry_control_api::driver_ui::{
@@ -167,7 +168,27 @@ impl DriverUiCallback for ChannelAdapter {
         &self,
         request: DesignTokenUpdateRequest,
     ) -> Result<DesignTokenUpdateResponse, String> {
-        let data = DesignTokenUpdate { theme: request.theme, variable_mode: request.variable_mode };
+        let color_tokens = request
+            .color_tokens
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    dc_bundle::color::Color {
+                        r: v.r,
+                        g: v.g,
+                        b: v.b,
+                        a: v.a,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let data = DesignTokenUpdate {
+            theme: request.theme,
+            variable_mode: request.variable_mode,
+            color_tokens,
+        };
         let comm_data = AndroidData::DesignTokenUpdate(data);
         if let Err(err) = self.channel.send(Self::convert_to_action(comm_data)) {
             log::warn!("Error delivering message");
@@ -192,7 +213,14 @@ impl DriverUiCallback for ChannelAdapter {
         &self,
         request: ChangeVariantRequest,
     ) -> Result<ChangeVariantResponse, String> {
-        let data = VariantSwitch { node_id: request.node_id, variant_spec: request.variant_spec };
+        let data = VariantSwitch {
+            node_id: request.node_id,
+            variant_spec: request.variant_spec,
+            animation_name: request
+                .animation_name
+                .filter(|s| !s.is_empty())
+                .map(AnimationName::from),
+        };
         let comm_data = AndroidData::VariantSwitch(data);
         if let Err(err) = self.channel.send(Self::convert_to_action(comm_data)) {
             log::warn!("Error delivering message");
@@ -232,9 +260,13 @@ impl DebugCallback for ChannelAdapter {
         &self,
         request: harry_control_api::debug::MoveBuggyRequest,
     ) -> Result<harry_control_api::debug::DebugResponse, String> {
-        let (x, y) = (request.x, request.y);
+        let (x, y, telltale) = (request.x, request.y, request.telltale_name);
 
-        if let Err(err) = self.channel.send(Actions::CustomAction(CustomActions::MoveBuggy(x, y))) {
+        if let Err(err) = self.channel.send(Actions::CustomAction(CustomActions::MoveBuggy {
+            x: Some(x),
+            y: Some(y),
+            telltale,
+        })) {
             log::warn!("Error delivering message");
             Err(format!("Error delivering message. Error: {:?}", err))
         } else {

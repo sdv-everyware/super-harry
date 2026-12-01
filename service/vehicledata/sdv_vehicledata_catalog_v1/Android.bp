@@ -118,7 +118,7 @@ filegroup {
     visibility: [
         "//vendor:__subpackages__",
         "//packages/services/display_safety:__subpackages__",
-        "//system/software_defined_vehicle/samples:__subpackages__",
+        "//system/software_defined_vehicle:__subpackages__",
         "//platform_testing:__subpackages__",
     ],
 }

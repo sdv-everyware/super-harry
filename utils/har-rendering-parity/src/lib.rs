@@ -14,14 +14,15 @@
  * limitations under the License.
  */
 
-pub(crate) mod design_compose_figma_doc;
+pub mod design_compose_figma_doc;
 pub(crate) mod design_compose_screenshot;
-pub(crate) mod figma;
-pub(crate) mod har_screenshot;
+pub mod figma;
+pub mod har_screenshot;
 pub(crate) mod report;
 
 pub mod layout_helper;
 pub mod localization;
 pub mod renderer_setup;
 pub mod runner;
+pub mod svg;
 pub mod tests;

@@ -1,0 +1,260 @@
+{
+  "sequence_name": "Highway Cruising Simulation",
+  "version": "1.0",
+  "steps": [
+    {
+      "type": "SetGear",
+      "gear": "P"
+    },
+    {
+      "type": "SetEngineRpm",
+      "rpm": 0
+    },
+    {
+      "type": "ChangeSpeed",
+      "topic": "VehicleSpeed",
+      "from": 0,
+      "to": 0,
+      "duration_ms": 10
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "SpeedLimitDisplayed",
+      "state": true
+    },
+    {
+      "type": "ChangeSpeed",
+      "topic": "Speedlimit",
+      "from": 45,
+      "to": 45,
+      "duration_ms": 10
+    },
+    {
+      "type": "SetTirePressure",
+      "location": "RearLeft",
+      "pressure": 38
+    },
+    {
+      "type": "SetTirePressure",
+      "location": "RearRight",
+      "pressure": 38
+    },
+    {
+      "type": "SetTirePressure",
+      "location": "FrontLeft",
+      "pressure": 38
+    },
+    {
+      "type": "SetTirePressure",
+      "location": "FrontRight",
+      "pressure": 38
+    },
+    {
+      "type": "Delay",
+      "duration_ms": 3000
+    },
+    {
+      "type": "SetAllTelltales",
+      "state": true
+    },
+    {
+      "type": "Delay",
+      "duration_ms": 1000
+    },
+    {
+      "type": "SetAllTelltales",
+      "state": false
+    },
+    {
+      "type": "Delay",
+      "duration_ms": 2000
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "SeatbeltDriver",
+      "state": true
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "LowTirePressure",
+      "state": true
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "OpenDoors",
+      "state": true
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "OpenTrunk",
+      "state": true
+    },
+    {
+      "type": "Delay",
+      "duration_ms": 1000
+    },
+    {
+      "type": "ChangeRpm",
+      "from": 0,
+      "to": 1200,
+      "duration_ms": 700
+    },
+    {
+      "type": "ChangeRpm",
+      "from": 1200,
+      "to": 800,
+      "duration_ms": 400
+    },
+    {
+      "type": "Delay",
+      "duration_ms": 1000
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "LowTirePressure",
+      "state": false
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "OpenDoors",
+      "state": false
+    },
+    {
+      "type": "Delay",
+      "duration_ms": 1000
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "OpenTrunk",
+      "state": false
+    },
+    {
+      "type": "SetGear",
+      "gear": "R"
+    },
+    {
+      "type": "ChangeSpeedAndRpmWithParking",
+      "speed_topic": "VehicleSpeed",
+      "speed_from": 0,
+      "speed_to": 5,
+      "rpm_from": 800,
+      "rpm_to": 1500,
+      "duration_ms": 2500,
+      "d_start": 0.0,
+      "d_end": 0.5
+    },
+    {
+      "type": "ChangeSpeedAndRpmWithParking",
+      "speed_topic": "VehicleSpeed",
+      "speed_from": 5,
+      "speed_to": 0,
+      "rpm_from": 1500,
+      "rpm_to": 800,
+      "duration_ms": 2500,
+      "d_start": 0.5,
+      "d_end": 1.0
+    },
+    {
+      "type": "SetGear",
+      "gear": "D"
+    },
+    {
+      "type": "ClearParkingSensors"
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "SeatbeltDriver",
+      "state": false
+    },
+    {
+      "type": "ChangeSpeedAndRpm",
+      "speed_topic": "VehicleSpeed",
+      "speed_from": 0,
+      "speed_to": 65,
+      "rpm_from": 800,
+      "rpm_to": 3500,
+      "duration_ms": 10000
+    },
+    {
+      "type": "ChangeSpeedAndRpm",
+      "speed_topic": "VehicleSpeed",
+      "speed_from": 65,
+      "speed_to": 60,
+      "rpm_from": 3500,
+      "rpm_to": 3200,
+      "duration_ms": 7000
+    },
+    {
+      "type": "ChangeSpeedAndRpm",
+      "speed_topic": "VehicleSpeed",
+      "speed_from": 60,
+      "speed_to": 65,
+      "rpm_from": 3200,
+      "rpm_to": 3500,
+      "duration_ms": 7000
+    },
+    {
+      "type": "ChangeSpeedAndRpm",
+      "speed_topic": "VehicleSpeed",
+      "speed_from": 65,
+      "speed_to": 60,
+      "rpm_from": 3500,
+      "rpm_to": 3200,
+      "duration_ms": 7000
+    },
+    {
+      "type": "ChangeSpeedAndRpm",
+      "speed_topic": "VehicleSpeed",
+      "speed_from": 60,
+      "speed_to": 65,
+      "rpm_from": 3200,
+      "rpm_to": 3500,
+      "duration_ms": 7000
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "TurnSignalLeft",
+      "state": true
+    },
+    {
+      "type": "ChangeSpeedAndRpm",
+      "speed_topic": "VehicleSpeed",
+      "speed_from": 65,
+      "speed_to": 60,
+      "rpm_from": 3500,
+      "rpm_to": 3200,
+      "duration_ms": 6000
+    },
+    {
+      "type": "SetTelltale",
+      "telltale": "TurnSignalLeft",
+      "state": false
+    },
+    {
+      "type": "ChangeSpeedAndRpm",
+      "speed_topic": "VehicleSpeed",
+      "speed_from": 60,
+      "speed_to": 65,
+      "rpm_from": 3200,
+      "rpm_to": 3500,
+      "duration_ms": 6000
+    },
+    {
+      "type": "ChangeSpeedAndRpm",
+      "speed_topic": "VehicleSpeed",
+      "speed_from": 65,
+      "speed_to": 0,
+      "rpm_from": 3500,
+      "rpm_to": 800,
+      "duration_ms": 10000
+    },
+    {
+      "type": "SetGear",
+      "gear": "P"
+    },
+    {
+      "type": "Delay",
+      "duration_ms": 5000
+    }
+  ]
+}

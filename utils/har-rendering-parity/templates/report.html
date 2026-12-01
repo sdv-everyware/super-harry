@@ -1,69 +1,118 @@
+<!--
+  Copyright (C) 2026 The Android Open Source Project
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
 <h1>Harry Rendering Feature Parity Report</h1>
 <h2>{{run_name}}</h2>
 
 <style>
-  img {
-    max-height: 800px;
-    max-width: 49vw;
+  body {
+    font-family: sans-serif;
+    margin: 20px;
+    background-color: #f9f9f9;
   }
 
-  /* Reducing image max-width if there is a DC screenshot */
-  .has-design-compose-screenshot img {
-    max-width: 32vw;
+  img {
+    max-height: 250px;
+    max-width: 100%;
+    border: 1px solid #eee;
+    border-radius: 4px;
+    background-color: #fff;
   }
 
   .tests-column {
     display: flex;
     flex-direction: column;
-    justify-content: start;
-    align-items: center;
+    gap: 20px;
     width: 100%;
   }
 
   .test-case {
     display: flex;
     flex-direction: column;
-    justify-content: center;
-    align-items: center;
-    border-top: 2px solid black;
-    padding-bottom: 100px;
-    width: 100%;
+    border: 1px solid #ccc;
+    border-radius: 8px;
+    padding: 15px;
+    background-color: #fff;
+    box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+  }
+
+  .test-case h2 {
+    margin-top: 0;
+    margin-bottom: 10px;
+    font-size: 1.2em;
+    border-bottom: 1px solid #eee;
+    padding-bottom: 5px;
   }
 
   .test-case-image-row {
     display: flex;
     flex-direction: row;
-    justify-content: space-evenly;
+    justify-content: start;
+    gap: 20px;
     align-items: start;
     width: 100%;
+    flex-wrap: wrap;
   }
 
   .title-and-image {
     display: flex;
     flex-direction: column;
-    align-items: center;
+    align-items: start;
+  }
+
+  .title-and-image h4 {
+    margin-top: 0;
+    margin-bottom: 5px;
+    font-size: 0.9em;
+    color: #555;
   }
 </style>
 
 <div class="tests-column">
   {% for test_result in test_results %}
-  <div class="test-case">
-    <h2>{{test_result.test.name}}</h2>
-    <a href="https://www.figma.com/design/{{test_result.test.doc_id}}">SEE IN FIGMA</a>
+  <div class="test-case" style="{% if test_result.is_svg and not test_result.passed %}background-color: #ffe6e6;{% endif %}">
+    <h2>{{test_result.name}}</h2>
+    {% if test_result.is_svg %}
+      <div style="margin-bottom: 15px; font-size: 1.1em;">
+        <strong>SVG Headless Test</strong>
+        - Similarity Score: <strong>{{ test_result.comparison_score }}</strong>
+        (Threshold: {{ test_result.threshold }})
+        {% if test_result.passed %}
+          <span style="color: green; font-weight: bold; margin-left: 10px;">PASSED</span>
+        {% else %}
+          <span style="color: red; font-weight: bold; margin-left: 10px;">FAILED</span>
+        {% endif %}
+      </div>
+    {% else %}
+      <a href="https://www.figma.com/design/{{test_result.figma_doc_id}}" target="_blank">SEE IN FIGMA</a>
+    {% endif %}
+
     <div
       class="test-case-image-row {% if test_result.has_design_compose_screenshot %}has-design-compose-screenshot{% endif %}">
       <div class="title-and-image">
-        <h4>Figma Golden Image</h4>
-        <a href=".{{test_result.figma_screenshot_path | urlencode}}" target="_blank">
-          <img src=".{{test_result.figma_screenshot_path | urlencode}}"
-            alt="{{test_result.test.name}} Figma screenshot." />
+        <h4>{% if test_result.is_svg %}resvg Reference Image{% else %}Figma Golden Image{% endif %}</h4>
+        <a href=".{{test_result.reference_screenshot_path | urlencode}}" target="_blank">
+          <img src=".{{test_result.reference_screenshot_path | urlencode}}"
+            alt="{{test_result.name}} Reference." />
         </a>
       </div>
       <div class="title-and-image">
         <h4>Harry Rendered Image</h4>
         <a href=".{{test_result.har_screenshot_path | urlencode}}" target="_blank">
           <img src=".{{test_result.har_screenshot_path | urlencode}}"
-            alt="{{test_result.test.name}} Harry screenshot." />
+            alt="{{test_result.name}} Harry screenshot." />
         </a>
       </div>
       {% if test_result.has_design_compose_screenshot %}

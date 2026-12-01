@@ -1,3 +1,9 @@
+// *_presubmit = Run before ag/ CL submission
+// *_postsubmit = Run after ab/ build creation
+// display_safety_host_* = Run on host-side (Linux)
+// display_safety_sdv_ivi_* = Run on SDV IVI device
+// display_safety_sdv_media_* = Run on SDV Media device
+
 // go/keep-sorted start
 {
   "display_safety_host_presubmit": [
@@ -5,6 +11,7 @@
       "name": "ds_toolkit_tests",
       "host": true
     },
+
     {
       "name": "harry_animation_tests",
       "host": true
@@ -42,6 +49,10 @@
       "host": true
     },
     {
+      "name": "libhar_graphics_types_tests",
+      "host": true
+    },
+    {
       "name": "libhar_layout_tests",
       "host": true
     },
@@ -51,6 +62,10 @@
     },
     {
       "name": "libhar_platform_api_tests",
+      "host": true
+    },
+    {
+      "name": "libhar_svg_tests",
       "host": true
     },
     {
@@ -78,27 +93,37 @@
       "host": true
     },
     {
-      "name": "libtinyalsa_audio_tests",
+      "name": "task_scheduler_test",
       "host": true
     },
     {
-      "name": "task_scheduler_test",
+      "name": "viz_macros_tests",
       "host": true
     }
   ],
-  "display_safety_host_postsubmit": [],
+  "display_safety_host_postsubmit": [
+    {
+      "name": "har_cv_test",
+      "host": true
+    },
+    {
+      "name": "har_design_compiler_integration_test",
+      "host": true
+    },
+    {
+      "name": "har_ransac_test",
+      "host": true
+    }
+  ],
   "display_safety_sdv_media_presubmit": [
     {
+      "name": "adas_renderer_tests"
+    },
+    {
+      "name": "har_adas_viz_tests"
+    },
+    {
       "name": "har_gl_context_tests"
-    },
-    {
-      "name": "har_looper_headless_tests"
-    },
-    {
-      "name": "har_safety_monitor_test"
-    },
-    {
-      "name": "har_screencap_test"
     },
     {
       "name": "har_sdv_service_bundles_integration_tests"
@@ -113,19 +138,59 @@
       "name": "libhar_sdv_service_bundle_common_tests"
     },
     {
-      "name": "libhar_sdv_service_bundle_tests"
-    },
-    {
-      "name": "libhar_sdv_vehicle_data_publisher_service_bundle_tests"
-    },
-    {
       "name": "libhar_tracing_common_tests"
     },
     {
       "name": "libharry_app_utils_tests"
+    },
+    {
+      "name": "oem_signals_reference_tests"
+    },
+    {
+      "name": "viz_framework_tests"
+    },
+    {
+      "name": "viz_macros_tests"
+    },
+    {
+      "name": "viz_variant_base_tests"
+    },
+    {
+      "name": "VtsHalDisplaySafetyAudioTargetTest"
     }
   ],
-  "display_safety_sdv_media_postsubmit": [],
+  "display_safety_sdv_media_postsubmit": [
+    {
+      "name": "har_cv_test"
+    },
+    {
+      "name": "har_cv_unit_test"
+    },
+    {
+      "name": "har_looper_headless_tests"
+    },
+    {
+      "name": "har_ransac_test"
+    },
+    {
+      "name": "har_safety_monitor_test"
+    },
+    {
+      "name": "har_screencap_test"
+    },
+    {
+      "name": "har_sdv_service_monitoring_test"
+    },
+    {
+      "name": "harry_app_document_test"
+    },
+    {
+      "name": "libhar_sdv_service_bundle_tests"
+    },
+    {
+      "name": "libhar_sdv_vehicle_data_publisher_service_bundle_tests"
+    }
+  ],
   "display_safety_sdv_ivi_presubmit": [],
   "display_safety_sdv_ivi_postsubmit": []
 }

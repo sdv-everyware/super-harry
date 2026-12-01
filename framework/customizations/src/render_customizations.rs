@@ -17,11 +17,21 @@
 // Customizations are applied when the DisplayList is built.
 
 use crate::{
-    AnimationOverride, Customized, CustomizerOutput, ExternalImageContent, ImageContentData,
+    AnimationOverride, CustomizationProvider, Customized, CustomizerOutput, ExternalImageContent,
+    ImageContentData,
 };
-use har_types::Color;
+use har_graphics_types::{f32_eq, normalize_f32, Color};
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
+use std::hash::{Hash, Hasher};
+
+fn opt_float_eq(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => f32_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
 
 /// Defines the display state of a UI element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,7 +56,7 @@ pub enum RenderCustomization {
     TextContent(String),
     /// A customization which will set a UI between a set of known variants.
     Variant(String),
-    /// A customization which caries RGBA8888 Camera/Video data for display.
+    /// A customization which carries RGBA8888 Camera/Video data for display.
     /// The target UI element will be rendered with the binary data as an image.
     ImageContent(ImageContentData),
     /// A customization that applies an independently rendered custom image, which
@@ -77,7 +87,7 @@ pub enum RenderCustomization {
 }
 
 /// Internal struct that holds all kind of customizations possible for any node.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub struct RenderCustomizationCollection {
     display: Option<DisplayState>,
     text: Option<String>,
@@ -93,6 +103,46 @@ pub struct RenderCustomizationCollection {
     node_position: Option<NodePositionOverride>,
     list_customization: Option<ListCustomization>,
     debug_outline: Option<Color>,
+}
+
+impl PartialEq for RenderCustomizationCollection {
+    fn eq(&self, other: &Self) -> bool {
+        self.display == other.display
+            && self.text == other.text
+            && self.variant == other.variant
+            && self.image_content == other.image_content
+            && self.external_image_content == other.external_image_content
+            && opt_float_eq(self.opacity, other.opacity)
+            && self.background_clear == other.background_clear
+            && self.animation == other.animation
+            && opt_float_eq(self.meter_value, other.meter_value)
+            && self.resize_node == other.resize_node
+            && self.interactive == other.interactive
+            && self.node_position == other.node_position
+            && self.list_customization == other.list_customization
+            && self.debug_outline == other.debug_outline
+    }
+}
+
+impl Eq for RenderCustomizationCollection {}
+
+impl std::hash::Hash for RenderCustomizationCollection {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.display.hash(state);
+        self.text.hash(state);
+        self.variant.hash(state);
+        self.image_content.hash(state);
+        self.external_image_content.hash(state);
+        self.opacity.map(normalize_f32).hash(state);
+        self.background_clear.hash(state);
+        self.animation.hash(state);
+        self.meter_value.map(normalize_f32).hash(state);
+        self.resize_node.hash(state);
+        self.interactive.hash(state);
+        self.node_position.hash(state);
+        self.list_customization.hash(state);
+        self.debug_outline.hash(state);
+    }
 }
 
 // Only print the values that were set.
@@ -147,10 +197,25 @@ impl Debug for RenderCustomizationCollection {
 }
 
 /// An override to the node size.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NodeSizeOverride {
     width: Option<f32>,
     height: Option<f32>,
+}
+
+impl PartialEq for NodeSizeOverride {
+    fn eq(&self, other: &Self) -> bool {
+        opt_float_eq(self.width, other.width) && opt_float_eq(self.height, other.height)
+    }
+}
+
+impl Eq for NodeSizeOverride {}
+
+impl std::hash::Hash for NodeSizeOverride {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.width.map(normalize_f32).hash(state);
+        self.height.map(normalize_f32).hash(state);
+    }
 }
 
 impl NodeSizeOverride {
@@ -171,10 +236,25 @@ impl NodeSizeOverride {
 }
 
 /// An override to the node position
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NodePositionOverride {
     x: Option<f32>,
     y: Option<f32>,
+}
+
+impl PartialEq for NodePositionOverride {
+    fn eq(&self, other: &Self) -> bool {
+        opt_float_eq(self.x, other.x) && opt_float_eq(self.y, other.y)
+    }
+}
+
+impl Eq for NodePositionOverride {}
+
+impl std::hash::Hash for NodePositionOverride {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.x.map(normalize_f32).hash(state);
+        self.y.map(normalize_f32).hash(state);
+    }
 }
 
 impl NodePositionOverride {
@@ -254,8 +334,29 @@ impl Customized for RenderCustomizationCollection {
 /// Struct that holds all customization data for a single frame.
 ///
 /// Maps the keyword of a node to its customizations.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Debug)]
 pub struct RenderCustomizations(HashMap<String, RenderCustomizationCollection>);
+
+impl PartialEq for RenderCustomizations {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for RenderCustomizations {}
+
+impl std::hash::Hash for RenderCustomizations {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let mut hash_sum: u64 = 0;
+        for (key, val) in &self.0 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut h);
+            val.hash(&mut h);
+            hash_sum = hash_sum.wrapping_add(h.finish());
+        }
+        hash_sum.hash(state);
+    }
+}
 impl Default for RenderCustomizations {
     fn default() -> Self {
         Self::new()
@@ -456,6 +557,12 @@ impl RenderCustomizations {
     }
 }
 
+impl CustomizationProvider for RenderCustomizations {
+    fn get(&self, keyword: &str) -> Option<&dyn Customized> {
+        self.0.get(keyword).map(|c| c as &dyn Customized)
+    }
+}
+
 impl From<ImageContentData> for CustomizerOutput {
     fn from(value: ImageContentData) -> Self {
         CustomizerOutput::new_finished(RenderCustomization::ImageContent(value))
@@ -500,7 +607,7 @@ pub trait CustomizableListItem {
 }
 
 /// Defines how to select a node to be used as a template for a list item.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum NodeSelector {
     /// No node is selected. This will result in an no list item added.
     #[default]
@@ -566,7 +673,7 @@ impl<T: Clone + Debug + CustomizableListItem> List<T> {
 ///
 /// This customization is generated by the `DefaultListCustomizer` and consumed by the renderer.
 /// It contains a list of `ListItem`s that define the nodes to be rendered in the list.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ListCustomization {
     items: Vec<ListItem>,
 }
@@ -597,7 +704,7 @@ impl ListCustomization {
 ///
 /// This struct defines a single item in a list. It contains the `node_selector` of the node to be
 /// cloned and rendered for this item.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct ListItem {
     /// The stable and unique identifier for this list item.
     unique_id: String,

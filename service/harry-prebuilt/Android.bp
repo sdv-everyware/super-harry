@@ -98,7 +98,7 @@ cc_prebuilt_binary {
         "libEGL",
         "libimpeller",
     ],
-    vendor: true,
+    product_specific: true,
 }
 
 // The prebuilt binary package using libhar_graphics for rendering.
@@ -134,7 +134,6 @@ cc_prebuilt_binary {
 // The ffmpeg prebuilt binary.
 cc_prebuilt_binary {
     name: "ffmpeg_prebuilt",
-    installable: false,
     prefer: true,
     stem: "ffmpeg",
     strip: {
@@ -155,14 +154,14 @@ cc_prebuilt_binary {
             srcs: ["x86_64/bin/ffmpeg"],
         },
     },
-    vendor: true,
+    product_specific: true,
 }
 
 // Defaults for resource file modules
 prebuilt_defaults {
     name: "harry_asset_defaults",
     relative_install_path: "harry/assets",
-    vendor: true,
+    product_specific: true,
 }
 
 prebuilt_etc {
@@ -188,10 +187,18 @@ prebuilt_etc {
 prebuilt_etc {
     name: "harry_asset_common_configs",
     srcs: [
+        "data/assets/common/config/base-config.json",
         "data/assets/common/config/harry-camera-config-emulated.json",
     ],
     defaults: ["harry_asset_defaults"],
     relative_install_path: "harry/assets/common/config",
+}
+
+prebuilt_etc {
+    name: "harry_asset_sdv_base_config",
+    srcs: ["data/assets/sdv/config/base-config.json"],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/sdv/config",
 }
 
 srcs_default_harry_asset_sdv_configs = [
@@ -200,6 +207,13 @@ srcs_default_harry_asset_sdv_configs = [
     "data/assets/sdv/config/harry-chimes-config.json",
     "data/assets/sdv/config/cluster_display/harry-config.json",
 ]
+
+prebuilt_etc {
+    name: "harry_asset_sdv_demo_sequence",
+    srcs: ["data/assets/sdv/config/demo_sequence.json"],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/sdv/config",
+}
 
 prebuilt_etc {
     name: "harry_asset_sdv_configs",
@@ -223,6 +237,7 @@ filegroup {
     }),
     visibility: [
         "//packages/apps/Car/DriverUI",
+        "//packages/services/display_safety/reference:__subpackages__",
         "//packages/services/display_safety/service/product/harry_apex",
     ],
 }
@@ -231,17 +246,19 @@ filegroup {
     name: "harry_asset_documents_files",
     srcs: [
         // Legacy design
-        "data/assets/common/figma/SB6ME0eT2ku8rFT7Y3eBX8",
+        "data/assets/common/figma/cluster_legacy.dcf",
         // Splash
-        "data/assets/common/figma/gPaCyNTQX2UmZnRA1gahDk",
+        "data/assets/common/figma/splash.dcf",
         // Next gen design
-        "data/assets/common/figma/CuF1b1eAIukB6YszX6B5OZ",
-        "data/assets/common/figma/JNyza4TK8ng7y1OZo1ao39",
-        "data/assets/common/figma/GLJJrR1JI4HVEjL1qB40zq",
+        "data/assets/common/figma/cluster_main.dcf",
+        "data/assets/common/figma/single_display.dcf",
+        "data/assets/common/figma/cluster_v3.dcf",
     ],
     visibility: [
         "//packages/apps/Car/DriverUI",
+        "//packages/services/display_safety/reference:__subpackages__",
         "//packages/services/display_safety/service/product/harry_apex",
+        "//packages/services/display_safety/reference/harry-app",
     ],
 }
 
@@ -299,28 +316,28 @@ prebuilt_etc {
 prebuilt_etc {
     name: "harry_asset_artifacts_config",
     srcs: [
-        "data/assets/common/artifacts/display-1/data.json",
+        "data/assets/common/artifacts/display-2/data.json",
     ],
     defaults: ["harry_asset_defaults"],
-    relative_install_path: "harry/assets/common/artifacts/display-1/",
+    relative_install_path: "harry/assets/common/artifacts/display-2/",
 }
 
 prebuilt_etc {
     name: "harry_asset_artifacts_images",
     srcs: [
-        "data/assets/common/artifacts/display-1/telltale/abs.png",
-        "data/assets/common/artifacts/display-1/telltale/airbag.png",
-        "data/assets/common/artifacts/display-1/telltale/brake.png",
-        "data/assets/common/artifacts/display-1/telltale/fog-lights.png",
-        "data/assets/common/artifacts/display-1/telltale/hi-beam.png",
-        "data/assets/common/artifacts/display-1/telltale/low-beam.png",
-        "data/assets/common/artifacts/display-1/telltale/low-tire-pressure.png",
-        "data/assets/common/artifacts/display-1/telltale/no-seatbelt.png",
-        "data/assets/common/artifacts/display-1/telltale/park-lights.png",
-        "data/assets/common/artifacts/display-1/telltale/traction.png",
+        "data/assets/common/artifacts/display-2/telltale/abs.png",
+        "data/assets/common/artifacts/display-2/telltale/airbag.png",
+        "data/assets/common/artifacts/display-2/telltale/brake.png",
+        "data/assets/common/artifacts/display-2/telltale/fog-lights.png",
+        "data/assets/common/artifacts/display-2/telltale/hi-beam.png",
+        "data/assets/common/artifacts/display-2/telltale/low-beam.png",
+        "data/assets/common/artifacts/display-2/telltale/low-tire-pressure.png",
+        "data/assets/common/artifacts/display-2/telltale/no-seatbelt.png",
+        "data/assets/common/artifacts/display-2/telltale/park-lights.png",
+        "data/assets/common/artifacts/display-2/telltale/traction.png",
     ],
     defaults: ["harry_asset_defaults"],
-    relative_install_path: "harry/assets/common/artifacts/display-1/telltale/",
+    relative_install_path: "harry/assets/common/artifacts/display-2/telltale/",
 }
 
 genrule {
@@ -357,17 +374,56 @@ prebuilt_etc {
 prebuilt_etc {
     name: "harry_asset_artifacts_models",
     srcs: [
-        "data/assets/common/artifacts/display-1/telltale/abs.tflite",
-        "data/assets/common/artifacts/display-1/telltale/airbag.tflite",
-        "data/assets/common/artifacts/display-1/telltale/brake.tflite",
-        "data/assets/common/artifacts/display-1/telltale/fog-lights.tflite",
-        "data/assets/common/artifacts/display-1/telltale/hi-beam.tflite",
-        "data/assets/common/artifacts/display-1/telltale/low-beam.tflite",
-        "data/assets/common/artifacts/display-1/telltale/low-tire-pressure.tflite",
-        "data/assets/common/artifacts/display-1/telltale/no-seatbelt.tflite",
-        "data/assets/common/artifacts/display-1/telltale/park-lights.tflite",
-        "data/assets/common/artifacts/display-1/telltale/traction.tflite",
+        "data/assets/common/artifacts/display-2/telltale/abs.tflite",
+        "data/assets/common/artifacts/display-2/telltale/airbag.tflite",
+        "data/assets/common/artifacts/display-2/telltale/brake.tflite",
+        "data/assets/common/artifacts/display-2/telltale/fog-lights.tflite",
+        "data/assets/common/artifacts/display-2/telltale/hi-beam.tflite",
+        "data/assets/common/artifacts/display-2/telltale/low-beam.tflite",
+        "data/assets/common/artifacts/display-2/telltale/low-tire-pressure.tflite",
+        "data/assets/common/artifacts/display-2/telltale/no-seatbelt.tflite",
+        "data/assets/common/artifacts/display-2/telltale/park-lights.tflite",
+        "data/assets/common/artifacts/display-2/telltale/traction.tflite",
     ],
     defaults: ["harry_asset_defaults"],
-    relative_install_path: "harry/assets/common/artifacts/display-1/telltale/",
+    relative_install_path: "harry/assets/common/artifacts/display-2/telltale/",
+}
+
+prebuilt_etc {
+    name: "harry_asset_adas_core",
+    srcs: [
+        "data/assets/common/adas/run/road_scene/visualization.modelcollection",
+        "data/assets/common/adas/run/road_scene/asset_metadata.json",
+        "data/assets/common/adas/run/road_scene/lut_ggx.bin",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/adas/run/road_scene",
+}
+
+prebuilt_etc {
+    name: "harry_asset_adas_field_ggx",
+    srcs: [
+        "data/assets/common/adas/run/road_scene/field/ggx/specular.ktx2",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/adas/run/road_scene/field/ggx",
+}
+
+prebuilt_etc {
+    name: "harry_asset_adas_field_lambertian",
+    srcs: [
+        "data/assets/common/adas/run/road_scene/field/lambertian/diffuse.ktx2",
+    ],
+    defaults: ["harry_asset_defaults"],
+    relative_install_path: "harry/assets/common/adas/run/road_scene/field/lambertian",
+}
+
+filegroup {
+    name: "harry_inter_bold_font",
+    srcs: [
+        "data/assets/common/localization/fonts/inter_bold.otf",
+    ],
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+    ],
 }

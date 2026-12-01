@@ -16,7 +16,7 @@
 
 use crate::pre_renderer::layout::DynamicLayout;
 use crate::pre_renderer::PreRenderer;
-use customizations::{AnimationOverride, Customized};
+use customizations::{AnimationOverride, AnimationSpec, Customized};
 use squoosh::drawable::bounds::Rect;
 use squoosh::view::SquooshView;
 
@@ -43,14 +43,14 @@ impl<'a> PreRenderer<'a> {
         previous_view: Option<&mut SquooshView>,
         animate_all_changes: bool,
     ) {
-        let default_anim = self.default_animation_spec.clone().map(AnimationOverride::Custom);
         self.animate_recursive(
             view,
             dynamic_layout,
             parent_opacity,
             previous_view,
             animate_all_changes,
-            &default_anim,
+            &None,
+            &None,
         );
     }
 
@@ -63,6 +63,7 @@ impl<'a> PreRenderer<'a> {
         mut previous_view: Option<&mut SquooshView>,
         animate_all_changes: bool,
         parent_animation_override: &Option<AnimationOverride>,
+        inherited_spec: &Option<AnimationSpec>,
     ) {
         let view_customization = self.customizations.get(view.node_name());
         let layout = dynamic_layout.get_layout(view.unique_id()).unwrap();
@@ -76,22 +77,21 @@ impl<'a> PreRenderer<'a> {
             view_customization.and_then(|c| c.get_animation_customization().cloned());
         let effective_runtime_override = custom_animation
             .map(|override_spec| {
-                override_spec.with_parent_delay(parent_animation_override.as_ref())
+                override_spec.inherit_from_parent(parent_animation_override.as_ref())
             })
             .or_else(|| parent_animation_override.clone());
 
-        view.animate_changes(
+        let (delayed_animation_for_children, spec_for_children) = view.animate_changes(
             self.now,
             &mut previous_view,
             animate_all_changes,
             view_customization,
             &bounds,
             &effective_runtime_override,
+            inherited_spec,
         );
 
         view.apply_customization(view_customization, parent_opacity, &bounds);
-
-        let delayed_animation_for_children = effective_runtime_override;
 
         let opacity = view.layout_params().opacity().cloned().unwrap_or(parent_opacity);
         let should_animate_children = view.should_animate_children();
@@ -103,20 +103,18 @@ impl<'a> PreRenderer<'a> {
                 // Get the name of this child node to help find the
                 // corresponding node in the previous view tree, but be sure
                 // to check for variant changes.
-                let child_view_name = child.node_name().to_string();
-                let parent_view_name = view.node_name().to_string();
+                let child_view_name = child.node_name();
 
                 // Look up the node with this child's name in the previous
                 // view tree. The subtree rooted at the resulting child will
                 // be passed down into the next level of recursion.
-                let child_view = view.enter_child(&child_view_name);
+                let child_view = view.enter_child(child_view_name);
                 if child_view.is_none() {
                     // This is expected in cases when new views appeared since the
                     // last frame.
                     log::trace!(
-                        "Cannot enter {:?} Squoosh view on parent: {:?}",
-                        &child_view_name,
-                        parent_view_name
+                        "Cannot enter {:?} Squoosh view (expected if new views appeared)",
+                        &child_view_name
                     );
                 }
                 child_view
@@ -134,6 +132,7 @@ impl<'a> PreRenderer<'a> {
                 previous_child,
                 should_animate_children,
                 &delayed_animation_for_children,
+                &spec_for_children,
             );
         }
     }

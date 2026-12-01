@@ -99,6 +99,9 @@ impl GlShadow {
         }
         self.depth_mask = depth_mask;
     }
+    /// Binds the given Element Buffer Object and Vertex Buffer Object to the active OpenGL context,
+    /// tracking their state to avoid redundant binding calls.
+    ///
     /// # Safety
     ///
     /// The caller must ensure that `vbo` and `ebo` are valid buffer identifiers created by the
@@ -108,7 +111,8 @@ impl GlShadow {
         if (vbo, ebo) == (self.vbo, self.ebo) {
             return;
         }
-        self.gl.bind_buffer(glow::ARRAY_BUFFER, vbo);
+        // SAFETY: Caller guarantees valid GL context
+        unsafe { self.gl.bind_buffer(glow::ARRAY_BUFFER, vbo) };
         // since we only support a single vertex type, tell gl where to find all of our attributes;
         // these calls to glVertexAttribPointer tell OpenGL how to parse our memory buffer to
         // extract the individual components of model::Vertex out. We assume that Rust performs a
@@ -119,59 +123,62 @@ impl GlShadow {
         // the last parameter.
         let size = std::mem::size_of::<model::Vertex>() as i32;
         // POSITION
-        self.gl.enable_vertex_attrib_array(0);
-        self.gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, size, 0);
-        // NORMAL
-        self.gl.enable_vertex_attrib_array(1);
-        self.gl.vertex_attrib_pointer_f32(
-            1,
-            3,
-            glow::FLOAT,
-            false,
-            size,
-            (std::mem::size_of::<f32>() * 3) as _,
-        );
-        // TANGENT
-        self.gl.enable_vertex_attrib_array(2);
-        self.gl.vertex_attrib_pointer_f32(
-            2,
-            4,
-            glow::FLOAT,
-            false,
-            size,
-            (std::mem::size_of::<f32>() * (3 + 3)) as _,
-        );
-        // TEXCOORD_0
-        self.gl.enable_vertex_attrib_array(3);
-        self.gl.vertex_attrib_pointer_f32(
-            3,
-            2,
-            glow::FLOAT,
-            false,
-            size,
-            (std::mem::size_of::<f32>() * (3 + 3 + 4)) as _,
-        );
-        // TEXCOORD_1
-        self.gl.enable_vertex_attrib_array(4);
-        self.gl.vertex_attrib_pointer_f32(
-            4,
-            2,
-            glow::FLOAT,
-            false,
-            size,
-            (std::mem::size_of::<f32>() * (3 + 3 + 4 + 2)) as _,
-        );
-        // COLOR_0
-        self.gl.enable_vertex_attrib_array(5);
-        self.gl.vertex_attrib_pointer_f32(
-            5,
-            4,
-            glow::FLOAT,
-            false,
-            size,
-            (std::mem::size_of::<f32>() * (3 + 3 + 4 + 2 + 2)) as _,
-        );
-        self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, ebo);
+        // SAFETY: Caller guarantees valid GL context
+        unsafe {
+            self.gl.enable_vertex_attrib_array(0);
+            self.gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, size, 0);
+            // NORMAL
+            self.gl.enable_vertex_attrib_array(1);
+            self.gl.vertex_attrib_pointer_f32(
+                1,
+                3,
+                glow::FLOAT,
+                false,
+                size,
+                (std::mem::size_of::<f32>() * 3) as _,
+            );
+            // TANGENT
+            self.gl.enable_vertex_attrib_array(2);
+            self.gl.vertex_attrib_pointer_f32(
+                2,
+                4,
+                glow::FLOAT,
+                false,
+                size,
+                (std::mem::size_of::<f32>() * (3 + 3)) as _,
+            );
+            // TEXCOORD_0
+            self.gl.enable_vertex_attrib_array(3);
+            self.gl.vertex_attrib_pointer_f32(
+                3,
+                2,
+                glow::FLOAT,
+                false,
+                size,
+                (std::mem::size_of::<f32>() * (3 + 3 + 4)) as _,
+            );
+            // TEXCOORD_1
+            self.gl.enable_vertex_attrib_array(4);
+            self.gl.vertex_attrib_pointer_f32(
+                4,
+                2,
+                glow::FLOAT,
+                false,
+                size,
+                (std::mem::size_of::<f32>() * (3 + 3 + 4 + 2)) as _,
+            );
+            // COLOR_0
+            self.gl.enable_vertex_attrib_array(5);
+            self.gl.vertex_attrib_pointer_f32(
+                5,
+                4,
+                glow::FLOAT,
+                false,
+                size,
+                (std::mem::size_of::<f32>() * (3 + 3 + 4 + 2 + 2)) as _,
+            );
+            self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, ebo)
+        };
 
         self.vbo = vbo;
         self.ebo = ebo;

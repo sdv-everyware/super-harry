@@ -1,0 +1,55 @@
+# Copyright (C) 2026 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ==========================================
+# Standalone Services (used when early_start is true)
+# ==========================================
+
+# Main Display Safety HAR cluster UI application
+service harry /product/bin/harry --config /product/etc/harry/assets/sdv/config/harry-config.json --res-base-dir /product/etc/harry/assets/
+    class core
+    user root
+    group audio camera graphics
+    # Assign real-time I/O priority to process
+    ioprio rt 0
+    # Mirror early stdout/stderr to kernel log (/dev/kmsg) before logcat daemon is active
+    stdio_to_kmsg
+    # Do not start automatically with service class; explicitly triggered below
+    disabled
+
+service har_safety_monitor /product/bin/har_safety_monitor --rois 0,300,500,400 1400,300,520,400 --res-base-dir /product/etc/harry/assets/
+    class main
+    user root
+    group graphics
+    # One-shot daemon lifecycle; monitor continues running until completion
+    oneshot
+    # Triggered explicitly based on platform startup property
+    disabled
+
+# ==========================================
+# Triggers for Standalone Mode (Early Start)
+# ==========================================
+
+on early-init && property:ro.boot.sdv.har.start_harry=true
+    # start the HAR application
+    start harry
+
+on init && property:ro.boot.sdv.har.start_fake_camera=true
+    # Start fake camera (Product path)
+    exec_background -- /product/bin/ffmpeg -nostdin -stream_loop -1 -re -i /product/etc/harry/assets/common/camera/camera_emulation.mp4 -f v4l2 -vcodec rawvideo -pix_fmt bgra -vf scale=640:360 /dev/video10
+on property:harplatform.grpc.started=true
+    # start the safety monitor
+    start har_safety_monitor
+
+

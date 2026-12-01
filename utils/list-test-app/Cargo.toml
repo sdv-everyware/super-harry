@@ -22,7 +22,7 @@ default = ["windowed"]
 windowed = ["harry-app-platform-specific/windowed"]
 grpc = []
 driverui-grpc = []
-harry-sdv = ["impeller-renderer/flip-canvas", "harry-app-platform-specific/sdv", "harry-app-platform-specific/tracing-android"]
+harry-sdv = ["impeller-renderer/flip-canvas", "harry-app-platform-specific/tracing-android"]
 harry-tracing = ["harry-app-platform-specific/tracing"]
 
 [[bin]]
@@ -40,6 +40,7 @@ harry = { workspace = true }
 harry-animation = { workspace = true }
 harry-app-platform-specific = { workspace = true }
 harry-app-utils = { workspace = true }
+harry-test-log = { workspace = true }
 image = { workspace = true , default-features = false, features = ["png"] }
 impeller-renderer = { workspace = true }
 log = { workspace = true }

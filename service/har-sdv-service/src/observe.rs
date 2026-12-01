@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use crate::common::SUBSCRIBER_RETRY_DELAY_MS;
 use crate::HarMessage;
 use bundle::SubscriberDescriptors;
 use futures::StreamExt;
@@ -23,16 +24,16 @@ use log::warn;
 use oem_harry_vehicle_messages_catalog_v1::vehicle_tire::TirePressure;
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::CurrentGear;
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::EngineRpm;
+use oem_harry_vehicle_messages_catalog_v1::vehicledata::RangeRemaining;
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::TellTaleStatus;
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::VehicleSpeed;
 use protobuf::Message;
-use rustutils::android::system_properties;
 use sdv::mw::clientlib::subscribe::IntoSubscriberAttributes;
 use sdv::mw::Communicate;
 use sdv::status::SdvResult;
 use sdv::status::SdvStatus;
 use sdv::status::SdvStatusCode;
-use sdv_mw_rs_com_sdv_google_display_safety_har_sdv_service_bundle as bundle;
+use sdv_mw_rs_com_google_sdv_display_safety_har_sdv_service_bundle as bundle;
 use std::fmt::Debug;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -54,19 +55,11 @@ pub async fn start_monitoring_all_data(
     cancellation_token: CancellationToken,
 ) -> Result<JoinSet<()>, SdvStatus> {
     let mut subscriptions = JoinSet::new();
-    let retry_delay = Duration::from_millis(200);
-
-    let use_ext_variants =
-        match system_properties::read("persist.com.sdv.google.display_safety.use_ext_variants") {
-            Ok(Some(value)) => value == "true",
-            _ => false,
-        };
+    let retry_delay = Duration::from_millis(SUBSCRIBER_RETRY_DELAY_MS);
 
     // Start monitoring gear and convert them to HarMessage
-    let current_gear_variants: &[&Variant<CurrentGear>] = match use_ext_variants {
-        true => &[SubscriberDescriptors::<CurrentGear>::CURRENT_GEAR_EXT],
-        false => &[SubscriberDescriptors::<CurrentGear>::CURRENT_GEAR],
-    };
+    let current_gear_variants: &[&Variant<CurrentGear>] =
+        &[SubscriberDescriptors::<CurrentGear>::CURRENT_GEAR];
 
     start_monitoring_units(
         retry_delay,
@@ -111,14 +104,11 @@ pub async fn start_monitoring_all_data(
 
     // Start monitoring vehicle speed and convert them to HarMessage
 
-    let vehicle_speed_variants: &[&Variant<VehicleSpeed>] = match use_ext_variants {
-        true => &[SubscriberDescriptors::<VehicleSpeed>::VEHICLE_SPEED_EXT],
-        false => &[
-            SubscriberDescriptors::<VehicleSpeed>::VEHICLE_SPEED,
-            SubscriberDescriptors::<VehicleSpeed>::MAX_SPEED,
-            SubscriberDescriptors::<VehicleSpeed>::SPEEDLIMIT,
-        ],
-    };
+    let vehicle_speed_variants: &[&Variant<VehicleSpeed>] = &[
+        SubscriberDescriptors::<VehicleSpeed>::VEHICLE_SPEED,
+        SubscriberDescriptors::<VehicleSpeed>::MAX_SPEED,
+        SubscriberDescriptors::<VehicleSpeed>::SPEEDLIMIT,
+    ];
 
     start_monitoring_units(
         retry_delay,
@@ -145,6 +135,21 @@ pub async fn start_monitoring_all_data(
         &mut subscriptions,
         &|in_message: EngineRpm, variant| {
             HarMessage::EngineRpm(engine_rpm_to_string(variant), in_message.rpm)
+        },
+        har_tx.clone(),
+        cancellation_token.clone(),
+    )
+    .await?;
+
+    // Start monitoring range remaining and convert them to HarMessage
+    start_monitoring_units(
+        retry_delay,
+        comms.clone(),
+        SubscriberDescriptors::<RangeRemaining>::ALL_VARIANTS,
+        &mut subscriptions,
+        &|in_message: RangeRemaining, variant| {
+            let miles = in_message.remaining_range / 1609.344;
+            HarMessage::RangeRemaining(range_remaining_to_string(variant), miles)
         },
         har_tx.clone(),
         cancellation_token.clone(),
@@ -291,6 +296,10 @@ fn engine_rpm_to_string(variant: &Variant<EngineRpm>) -> String {
 
 fn gear_to_string(variant: &Variant<CurrentGear>) -> String {
     format!("CurrentGear.{}", get_topic_name(variant).to_uppercase().replace("-", "_"))
+}
+
+fn range_remaining_to_string(variant: &Variant<RangeRemaining>) -> String {
+    format!("RangeRemaining.{}", get_topic_name(variant).to_uppercase().replace("-", "_"))
 }
 
 #[cfg(test)]

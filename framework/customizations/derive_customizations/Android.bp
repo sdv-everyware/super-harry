@@ -50,7 +50,10 @@ rust_test_host {
         "libquote",
         "libsyn",
     ],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     auto_gen_config: true,
     edition: "2021",
     target: {

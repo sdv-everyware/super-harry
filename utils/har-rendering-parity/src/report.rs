@@ -15,7 +15,6 @@
  */
 
 use crate::runner::RenderingParityRunnerArgs;
-use crate::tests::ParityTest;
 use har_platform_api::error::Error;
 use log::info;
 use serde::Serialize;
@@ -27,15 +26,26 @@ use tera::Tera;
 /// The results of a single test.
 #[derive(Clone, Debug, Serialize)]
 pub struct TestResult {
-    /// The test information that generated this result.
-    pub test: ParityTest,
-    /// The system path of a Harry rendered screenshot.
+    /// The test name.
+    pub name: String,
+    /// Indicates whether this was an SVG-based test case.
+    pub is_svg: bool,
+    /// Figma document ID (None for SVG tests).
+    pub figma_doc_id: Option<String>,
+    /// Path of reference screenshot (Figma download or resvg output).
+    pub reference_screenshot_path: PathBuf,
+    /// Path of test screenshot (Harry or headless Impeller).
     pub har_screenshot_path: PathBuf,
+    /// Whether a Design Compose screenshot was verified.
     pub has_design_compose_screenshot: bool,
-    /// The system path of a Figma rendered golden image.
-    pub design_compose_screenshot_path: PathBuf,
-    /// The filename of a Figma rendered golden image in the output directory.
-    pub figma_screenshot_path: PathBuf,
+    /// Path of Design Compose screenshot.
+    pub design_compose_screenshot_path: Option<PathBuf>,
+    /// Hybrid comparison similarity score (only populated for SVG tests).
+    pub comparison_score: Option<f64>,
+    /// Whether the comparison score meets the test threshold.
+    pub passed: bool,
+    /// The score threshold for this test case.
+    pub threshold: f64,
 }
 
 /// Generate an html report describing test results at the provided output path.
@@ -57,14 +67,22 @@ pub fn generate_report(
         .iter()
         .map(|result| {
             Ok(TestResult {
-                test: result.test.clone(),
-                har_screenshot_path: relative_to_report(args, &result.har_screenshot_path)?,
-                has_design_compose_screenshot: result.test.design_compose_screenshot_path.is_some(),
-                design_compose_screenshot_path: relative_to_report(
+                name: result.name.clone(),
+                is_svg: result.is_svg,
+                figma_doc_id: result.figma_doc_id.clone(),
+                reference_screenshot_path: relative_to_report(
                     args,
-                    &result.design_compose_screenshot_path,
+                    &result.reference_screenshot_path,
                 )?,
-                figma_screenshot_path: relative_to_report(args, &result.figma_screenshot_path)?,
+                har_screenshot_path: relative_to_report(args, &result.har_screenshot_path)?,
+                has_design_compose_screenshot: result.has_design_compose_screenshot,
+                design_compose_screenshot_path: match &result.design_compose_screenshot_path {
+                    Some(path) => Some(relative_to_report(args, path)?),
+                    None => None,
+                },
+                comparison_score: result.comparison_score,
+                passed: result.passed,
+                threshold: result.threshold,
             })
         })
         .collect();

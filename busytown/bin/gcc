@@ -1,0 +1,18 @@
+#!/bin/bash
+
+# Mock gcc wrapper to intercept upstream Makefile compiles/links
+# and delegate them seamlessly to the prebuilt Clang toolchain.
+# Automatically resolves sysroot and compiler search paths from environment.
+
+if [ -z "${ANDROID_BUILD_TOP}" ] || [ -z "${SYSROOT}" ] || [ -z "${GCC_TOOLCHAIN}" ]; then
+  echo "Mock gcc error: build environment variables not set!" >&2
+  exit 1
+fi
+
+CLANG_DIR="${CLANG_DIR:-${ANDROID_BUILD_TOP}/prebuilts/clang/host/linux-x86/clang-r584948b}"
+
+exec "${CLANG_DIR}/bin/clang" \
+  --sysroot="${SYSROOT}" \
+  -B"${GCC_TOOLCHAIN}/lib/gcc/x86_64-linux/4.8.3/" \
+  -B"${SYSROOT}/usr/lib/" \
+  "$@"

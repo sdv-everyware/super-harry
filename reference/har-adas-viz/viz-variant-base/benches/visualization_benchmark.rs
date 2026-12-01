@@ -32,7 +32,7 @@ use viz_variant_base::{
     VisualizationState,
 };
 
-use common::{create_headless_renderer, get_ego_model};
+use common::{create_headless_renderer, get_adas_asset_base, get_ego_model};
 
 /// Core benchmark suite for `viz-variant-base` performance.
 fn bench_visualization(c: &mut Criterion) {
@@ -41,11 +41,10 @@ fn bench_visualization(c: &mut Criterion) {
     let (mut renderer, _gl_context, _gl_surface, _window, _event_loop) =
         create_headless_renderer(width, height);
 
-    let base = Path::new("../../");
+    let base = get_adas_asset_base();
     let models = renderer
         .load_model_collection(io::BufReader::new(
-            File::open(base.join("resources/run/road_scene/visualization.modelcollection"))
-                .unwrap(),
+            File::open(base.join("run/road_scene/visualization.modelcollection")).unwrap(),
         ))
         .unwrap();
 
@@ -77,7 +76,7 @@ fn bench_visualization(c: &mut Criterion) {
     };
     let blindspots = Blindspots::default();
 
-    update_assets(&mut assets, &mut renderer, &[], &[]);
+    update_assets(&mut assets, &mut renderer, &[], &[], 0.0);
 
     let mut frame_context = viz_framework::frame::FrameContext::new();
 

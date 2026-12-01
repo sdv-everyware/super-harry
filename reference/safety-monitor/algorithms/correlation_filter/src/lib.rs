@@ -28,6 +28,9 @@ pub struct CorrelationFilterMatch {
     template_mean: f32,
     template_stddev: f32,
     threshold: f32,
+    search_pixels: Vec<f32>,
+    integral_sum: Vec<f32>,
+    integral_sq_sum: Vec<f32>,
 }
 
 impl CorrelationFilterMatch {
@@ -63,39 +66,59 @@ impl CorrelationFilterMatch {
             template_mean: mean,
             template_stddev: stddev,
             threshold,
+            search_pixels: Vec::new(),
+            integral_sum: Vec::new(),
+            integral_sq_sum: Vec::new(),
         }
     }
 
-    fn to_grayscale(&self, data: &[u8], format: DrmFourcc) -> Vec<f32> {
-        data.chunks_exact(4)
-            .map(|chunk| {
+    fn to_grayscale(data: &[u8], w: usize, h: usize, format: DrmFourcc, out: &mut Vec<f32>) {
+        out.resize(w * h, 0.0);
+        for y in 0..h {
+            let src_row_start = y * w * 4;
+            let dest_row_start = y * w;
+            for x in 0..w {
+                let chunk_idx = src_row_start + x * 4;
+                let chunk = &data[chunk_idx..chunk_idx + 4];
                 let (r, g, b) = match format {
                     DrmFourcc::Argb8888 | DrmFourcc::Xrgb8888 => {
-                        // Hardware observed order (RGBA) despite DRM label
-                        (chunk[0] as f32, chunk[1] as f32, chunk[2] as f32)
+                        (chunk[2] as f32, chunk[1] as f32, chunk[0] as f32)
                     }
                     _ => (chunk[0] as f32, chunk[1] as f32, chunk[2] as f32),
                 };
-                0.299 * r + 0.587 * g + 0.114 * b
-            })
-            .collect()
+                out[dest_row_start + x] = 0.299 * r + 0.587 * g + 0.114 * b;
+            }
+        }
     }
 
     /// Performs template matching and returns both the match result and the maximum score found.
-    pub fn check_with_score(&mut self, buffer: &DisplayBuffer) -> (bool, f32) {
-        let data = buffer.data();
-        let w = buffer.width();
-        let h = buffer.height();
-
+    pub fn check_with_score(
+        &mut self,
+        data: &[u8],
+        w: usize,
+        h: usize,
+        format: DrmFourcc,
+    ) -> (bool, f32) {
+        log::info!(
+            "check_with_score: input size={}x{}, template size={}x{}",
+            w,
+            h,
+            self.template_width,
+            self.template_height
+        );
         if w < self.template_width || h < self.template_height {
             return (false, 0.0);
         }
 
-        let search_pixels = self.to_grayscale(data, buffer.pixel_format());
+        Self::to_grayscale(data, w, h, format, &mut self.search_pixels);
+        let search_pixels = &self.search_pixels;
 
         // Create integral images for sum and sum of squares for O(1) stats
-        let mut integral_sum = vec![0.0f32; (w + 1) * (h + 1)];
-        let mut integral_sq_sum = vec![0.0f32; (w + 1) * (h + 1)];
+        let size = (w + 1) * (h + 1);
+        self.integral_sum.clear();
+        self.integral_sum.resize(size, 0.0);
+        self.integral_sq_sum.clear();
+        self.integral_sq_sum.resize(size, 0.0);
 
         for y in 0..h {
             let mut row_sum = 0.0f32;
@@ -110,14 +133,17 @@ impl CorrelationFilterMatch {
                 row_sq_sum += val * val;
 
                 if let Some(idx) = next_i_row_offset.checked_add(x + 1) {
-                    integral_sum[idx] = integral_sum[i_row_offset + (x + 1)] + row_sum;
-                    integral_sq_sum[idx] = integral_sq_sum[i_row_offset + (x + 1)] + row_sq_sum;
+                    self.integral_sum[idx] = self.integral_sum[i_row_offset + (x + 1)] + row_sum;
+                    self.integral_sq_sum[idx] =
+                        self.integral_sq_sum[i_row_offset + (x + 1)] + row_sq_sum;
                 }
             }
         }
 
         let n = (self.template_width * self.template_height) as f32;
         let mut max_corr = -1.0f32;
+        let mut best_dx = 0;
+        let mut best_dy = 0;
 
         let dy_range = h - self.template_height;
         let dx_range = w - self.template_width;
@@ -131,14 +157,14 @@ impl CorrelationFilterMatch {
                 let y2 = dy + self.template_height;
 
                 let stride = w + 1;
-                let sum = integral_sum[y2 * stride + x2]
-                    - integral_sum[y1 * stride + x2]
-                    - integral_sum[y2 * stride + x1]
-                    + integral_sum[y1 * stride + x1];
-                let sq_sum = integral_sq_sum[y2 * stride + x2]
-                    - integral_sq_sum[y1 * stride + x2]
-                    - integral_sq_sum[y2 * stride + x1]
-                    + integral_sq_sum[y1 * stride + x1];
+                let sum = self.integral_sum[y2 * stride + x2]
+                    - self.integral_sum[y1 * stride + x2]
+                    - self.integral_sum[y2 * stride + x1]
+                    + self.integral_sum[y1 * stride + x1];
+                let sq_sum = self.integral_sq_sum[y2 * stride + x2]
+                    - self.integral_sq_sum[y1 * stride + x2]
+                    - self.integral_sq_sum[y2 * stride + x1]
+                    + self.integral_sq_sum[y1 * stride + x1];
 
                 let search_mean = sum / n;
                 let search_var = (sq_sum / n) - (search_mean * search_mean);
@@ -164,26 +190,29 @@ impl CorrelationFilterMatch {
 
                     if corr > max_corr {
                         max_corr = corr;
+                        best_dx = dx;
+                        best_dy = dy;
                     }
-                }
-
-                if max_corr >= self.threshold {
-                    log::info!(
-                        "CorrelationFilterMatch succeeded for {}: score={}",
-                        self.name,
-                        max_corr
-                    );
-                    return (true, max_corr);
                 }
             }
         }
 
-        (false, max_corr)
+        let is_matched = max_corr >= self.threshold;
+        log::info!(
+            "CorrelationFilterMatch for {}: is_matched={}, max_score={} at offset ({}, {})",
+            self.name,
+            is_matched,
+            max_corr,
+            best_dx,
+            best_dy
+        );
+        (is_matched, max_corr)
     }
 }
 
 impl TelltaleAlgorithm for CorrelationFilterMatch {
     fn check(&mut self, buffer: &DisplayBuffer) -> bool {
-        self.check_with_score(buffer).0
+        self.check_with_score(buffer.data(), buffer.width(), buffer.height(), buffer.pixel_format())
+            .0
     }
 }

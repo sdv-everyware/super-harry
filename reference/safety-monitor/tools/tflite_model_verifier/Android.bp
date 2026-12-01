@@ -38,6 +38,6 @@ rust_binary {
     proc_macros: [
         "libclap_derive",
     ],
-    vendor_available: true,
+    product_available: true,
     prefer_rlib: true,
 }

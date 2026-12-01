@@ -17,14 +17,14 @@
 //! Graphics abstractions for the HAR platform API.
 
 use crate::error::Error;
-use crate::looper::HarGlDisplay;
 use crate::resource_manager::ResourceManager;
 use dc_bundle::design_compose_definition::DesignComposeDefinition;
 use display_list::DisplayListEntry;
 use external_image::ExternalImage;
+use har_graphics_types::ResourceManagerMessage;
 use har_types::color_format::ColorFormat;
-use har_types::resources::ResourceManagerMessage;
 use std::collections::HashSet;
+use std::ffi::c_void;
 use std::sync::Arc;
 
 /// A trait representing an OpenGL context.
@@ -116,17 +116,10 @@ pub struct HarDirectRenderingContextId {
     /// The path to the DRM device (e.g. "/dev/dri/card0").
     pub path: String,
 
-    /// The type of the interface for this connector. For valid values, see:
-    /// https://docs.rs/drm/0.14.1/drm/control/connector/enum.Interface.html
-    #[deprecated(note = "Use edid_hash instead to uniquely identify displays")]
-    pub interface_type: Option<u32>,
+    /// The connector interface (e.g. "Virtual", "HDMI-A").
+    pub connector_interface: Option<String>,
 
-    /// The identifier for the specific connector.If there are multiple connectors of a given
-    /// interface type, they will have different ids. Note that interface_id is not necessarily
-    /// stable (that is, it's not guaranteed for a particular connector's interface_id to be the
-    /// same across reboots or power cycles). Still, this is currently the only way to disambiguate
-    /// between two (or more) displays if they have the same interface type and native resolution.
-    #[deprecated(note = "Use edid_hash instead to uniquely identify displays")]
+    /// The identifier for the specific connector interface (e.g. 1, 2).
     pub interface_id: Option<u32>,
 
     /// The EDID hash of the connector. This is a unique and stable identifier for
@@ -164,29 +157,177 @@ pub struct HarDirectRenderingContextId {
     pub color_format: Option<ColorFormat>,
 }
 
-/// Unique identifier for a HarPbufferSurfaceContext.
+/// Unique identifier for a HarSurfacelessContext.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
-pub struct HarPbufferSurfaceContextId {
+pub struct HarSurfacelessContextId {
     /// Optional unique id, which can be used if more than one context should exist in parallel.
     pub unique_id: Option<String>,
-    /// Width of the pbuffer surface.
+    /// Width of the offscreen framebuffer.
     pub width: u32,
-    /// Height of the pbuffer surface.
+    /// Height of the offscreen framebuffer.
     pub height: u32,
+}
+
+/// Identifies the protocol backend used for desktop windows.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
+pub enum DesktopBackend {
+    /// X11 protocol backend.
+    X11,
+    /// Wayland protocol backend.
+    Wayland,
+}
+
+/// An EGL display that can be shared between the HAR renderer and other
+/// external renderers. Represented here as a plain pointer to allow interop
+/// between EGL/OpenGL ES APIs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HarGlDisplay {
+    display: *const c_void,
+}
+
+impl HarGlDisplay {
+    /// Creates a `HarGlDisplay` from a raw pointer.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `display_ptr` points to a live, valid platform display.
+    pub unsafe fn from_ptr(display_ptr: *const c_void) -> Self {
+        HarGlDisplay { display: display_ptr }
+    }
+
+    /// Returns the raw pointer to the EGL display.
+    pub fn as_ptr(&self) -> *const c_void {
+        self.display
+    }
+}
+
+/// Statically defined default EGL display token.
+pub const HAR_GL_DEFAULT_DISPLAY: HarGlDisplay = HarGlDisplay { display: std::ptr::null() };
+
+/// SAFETY: EGL Display pointers are thread-safe.
+unsafe impl Send for HarGlDisplay {}
+
+/// A native window handle that can be used to create EGL window surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HarGlWindow {
+    window: *mut c_void,
+}
+
+impl HarGlWindow {
+    /// Creates a `HarGlWindow` from a raw pointer.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `window_ptr` points to a live, valid platform window.
+    pub unsafe fn from_ptr(window_ptr: *mut c_void) -> Self {
+        Self { window: window_ptr }
+    }
+
+    /// Accesses the raw pointer.
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.window
+    }
+}
+
+/// An unforgeable token coupling a native window handle with its parent display connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HarGlSurface {
+    display: Option<HarGlDisplay>,
+    window: HarGlWindow,
+}
+
+impl HarGlSurface {
+    /// Constructs a `HarGlSurface`.
+    pub fn new(display: Option<HarGlDisplay>, window: HarGlWindow) -> Self {
+        Self { display, window }
+    }
+
+    /// Accesses the display token.
+    pub fn display(&self) -> Option<HarGlDisplay> {
+        self.display
+    }
+
+    /// Accesses the window token.
+    pub fn window(&self) -> HarGlWindow {
+        self.window
+    }
+}
+
+/// Identifies and configures a desktop window context.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+pub struct HarWindowContextId {
+    /// The protocol backend used by the window.
+    pub backend: DesktopBackend,
+    /// The unforgeable window surface token.
+    pub surface: HarGlSurface,
+    /// The width of the window in pixels.
+    pub width: u32,
+    /// The height of the window in pixels.
+    pub height: u32,
+}
+
+/// A low-level platform event from a window backend.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlatformEvent {
+    /// The window was requested to be closed.
+    CloseRequested,
+    /// The window was resized.
+    Resized {
+        /// New width in pixels.
+        width: u32,
+        /// New height in pixels.
+        height: u32,
+    },
+    /// A raw user input event (e.g. pointer/touch).
+    UserInput(crate::user_input::RawUserInputEvent),
+    /// A key event.
+    Key(crate::user_input::KeyEvent),
+}
+
+/// Abstraction for native window backends.
+pub trait WindowBackend {
+    /// Create a window and prepare for EGL context attachment.
+    fn new(width: u32, height: u32, title: &str) -> Result<Self, Error>
+    where
+        Self: Sized;
+
+    /// Non-blocking poll of window system events.
+    fn poll_events(&mut self) -> Vec<PlatformEvent>;
+
+    /// Resize the underlying native window and EGL surface.
+    fn resize(&mut self, width: u32, height: u32);
+
+    /// Get the unique window identifier (XID or surface pointer).
+    fn window_handle(&self) -> HarGlWindow;
+
+    /// Get the native display handle (wl_display pointer).
+    fn display_handle(&self) -> Option<HarGlDisplay>;
+
+    /// Returns the protocol backend type.
+    fn backend_type(&self) -> DesktopBackend;
+
+    /// Returns the backend as std::any::Any for downcasting.
+    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 /// A factory for creating `GLContext` instances.
 pub trait GlContextFactory {
-    /// Creates a new pbuffer-based GL context.
-    fn create_pbuffer_context(
+    /// Creates a new surfaceless offscreen GL context.
+    fn create_surfaceless_context(
         &self,
-        pbuffer_context_id: &HarPbufferSurfaceContextId,
+        surfaceless_context_id: &HarSurfacelessContextId,
     ) -> Result<Box<dyn GLContext>, GLContextError>;
 
     /// Creates a new direct rendering GL context.
     fn create_direct_rendering_context(
         &self,
         context_id: &HarDirectRenderingContextId,
+    ) -> Result<Box<dyn GLContext>, GLContextError>;
+
+    /// Creates a new window-based GL context.
+    fn create_window_context(
+        &self,
+        id: &HarWindowContextId,
     ) -> Result<Box<dyn GLContext>, GLContextError>;
 }
 
@@ -242,12 +383,32 @@ pub trait Renderer {
     /// Returns a set of already loaded fonts.
     fn loaded_fonts(&self) -> Result<HashSet<FontInfo>, Error>;
 
+    /// Clears all loaded fonts in the renderer.
+    fn clear_fonts(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Renders a DisplayList.
     ///
     /// # Safety
     ///
     /// The Renderer's GL context must be current on the thread.
+    ///
+    /// TODO: b/535265555 - Check if make_current can be a no-op for !Send renderers.
+    /// If so, this function is always safe to call, and this safety comment should be updated.
     unsafe fn render(&mut self, display_list: &[DisplayListEntry]);
+
+    /// Clears the rendering surface.
+    ///
+    /// # Safety
+    ///
+    /// The Renderer's GL context must be current on the thread.
+    ///
+    /// TODO: b/535265555 - Check if make_current can be a no-op for !Send renderers.
+    /// If so, this function is always safe to call, and this safety comment should be updated.
+    unsafe fn clear(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
 
     /// Sets the display rotation for the renderer.
     fn set_display_rotation(&mut self, rotation: DisplayRotation);

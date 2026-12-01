@@ -107,7 +107,7 @@ pub(crate) struct VariableResolutionInfo<'a> {
 
     /// Sub-tree overrides for Mode, if choosing variables from a specific collection
     /// See View.explicit_variable_modes
-    /// https://github.com/google/automotive-design-compose/blob/dcbcbf20058ad652e64f0da84e8469b0196f66ef/crates/figma_import/src/toolkit_schema.rs#L144
+    /// https://github.com/google/automotive-design-compose/blob/dcbcbf20058ad652e64f0da84e8469b0196f66ef/crates/dc_figma_import/src/toolkit_schema.rs#L144
     pub variable_mode_overrides: HashMap<CollectionId, ModeId>,
 
     /// App level variable mode.
@@ -154,7 +154,7 @@ mod variable_resolution_tests {
     use dc_bundle::variable::variable::VariableValueMap;
     use dc_bundle::variable::variable_value::Value;
     use dc_bundle::variable::{Variable, VariableValue};
-    use har_types::ColorStop;
+    use har_graphics_types::ColorStop;
     use squoosh::drawable::style::{Background, Style};
     use squoosh::drawable::style_bindings::{BindingTarget, VariableBinding};
     use squoosh::view::SquooshViewBuilder;
@@ -180,8 +180,12 @@ mod variable_resolution_tests {
                         end_x: 1.0,
                         end_y: 0.0,
                         color_stops: vec![
-                            ColorStop { position: 0.0, color: DcColor::white().into() },
-                            ColorStop { position: 1.0, color: DcColor::red().into() },
+                            ColorStop {
+                                position: 0.0,
+                                color: DcColor::white().into(),
+                                opacity: 1.0,
+                            },
+                            ColorStop { position: 1.0, color: DcColor::red().into(), opacity: 1.0 },
                         ],
                     },
                     Background::RadialGradient {
@@ -191,8 +195,12 @@ mod variable_resolution_tests {
                         radius_y: 0.5,
                         angle: 0.0,
                         color_stops: vec![
-                            ColorStop { position: 0.0, color: DcColor::white().into() },
-                            ColorStop { position: 1.0, color: DcColor::red().into() },
+                            ColorStop {
+                                position: 0.0,
+                                color: DcColor::white().into(),
+                                opacity: 1.0,
+                            },
+                            ColorStop { position: 1.0, color: DcColor::red().into(), opacity: 1.0 },
                         ],
                     },
                     Background::AngularGradient {
@@ -201,8 +209,12 @@ mod variable_resolution_tests {
                         angle: 0.0,
                         scale: 1.0,
                         color_stops: vec![
-                            ColorStop { position: 0.0, color: DcColor::white().into() },
-                            ColorStop { position: 1.0, color: DcColor::red().into() },
+                            ColorStop {
+                                position: 0.0,
+                                color: DcColor::white().into(),
+                                opacity: 1.0,
+                            },
+                            ColorStop { position: 1.0, color: DcColor::red().into(), opacity: 1.0 },
                         ],
                     },
                 ],
@@ -259,6 +271,7 @@ mod variable_resolution_tests {
                 variable_source: VariableSource::Remote,
                 collection_name: None,
                 variable_mode: VariableMode::named(LIGHT_MODE_NAME),
+                ..Default::default()
             },
             None,
             &mut root_view,
@@ -302,8 +315,8 @@ mod variable_resolution_tests {
             .style(Style {
                 font_weight: 15.0,
                 background: vec![
-                    Background::Solid(DcColor::white().into()),
-                    Background::Solid(DcColor::blue().into()),
+                    Background::Solid { color: DcColor::white().into(), opacity: 1.0 },
+                    Background::Solid { color: DcColor::blue().into(), opacity: 1.0 },
                 ],
                 ..Default::default()
             })
@@ -314,11 +327,11 @@ mod variable_resolution_tests {
                 },
                 VariableBinding {
                     var_id: background_variable_id.to_string(),
-                    target_field: BindingTarget::BackgroundColor(0),
+                    target_field: BindingTarget::BackgroundColor { index: 0 },
                 },
                 VariableBinding {
                     var_id: background_variable_id.to_string(),
-                    target_field: BindingTarget::BackgroundColor(1),
+                    target_field: BindingTarget::BackgroundColor { index: 1 },
                 },
                 VariableBinding {
                     var_id: corner_radius_variable_id.to_string(),
@@ -328,12 +341,15 @@ mod variable_resolution_tests {
             .children(vec![
                 create_builder("View Child 1")
                     .style(Style {
-                        background: vec![Background::Solid(DcColor::green().into())],
+                        background: vec![Background::Solid {
+                            color: DcColor::green().into(),
+                            opacity: 1.0,
+                        }],
                         ..Default::default()
                     })
                     .variable_bindings(vec![VariableBinding {
                         var_id: background_variable_id.to_string(),
-                        target_field: BindingTarget::BackgroundColor(0),
+                        target_field: BindingTarget::BackgroundColor { index: 0 },
                     }])
                     .build(),
                 create_builder("View Child 2")
@@ -403,6 +419,7 @@ mod variable_resolution_tests {
                 variable_source: VariableSource::Remote,
                 collection_name: None,
                 variable_mode: VariableMode::named(LIGHT_MODE_NAME),
+                ..Default::default()
             },
             None,
             &mut root_view,
@@ -412,12 +429,12 @@ mod variable_resolution_tests {
         assert_eq!(root_view.style().font_weight, font_weight_variable_value);
         assert_eq!(
             root_view.style().background[0],
-            Background::Solid(background_variable_value.clone().into())
+            Background::Solid { color: background_variable_value.clone().into(), opacity: 1.0 }
         );
         // Child 1
         assert_eq!(
             root_view.children()[0].style().background[0],
-            Background::Solid(background_variable_value.into())
+            Background::Solid { color: background_variable_value.into(), opacity: 1.0 }
         );
         // Child 2
         assert_eq!(root_view.children()[1].style().font_size, font_size_variable_value);
@@ -432,7 +449,10 @@ mod variable_resolution_tests {
         let mut root_view = create_builder("root_view")
             .style(Style {
                 font_weight: 15.0,
-                background: vec![Background::Solid(DcColor::green().into())],
+                background: vec![Background::Solid {
+                    color: DcColor::green().into(),
+                    opacity: 1.0,
+                }],
                 ..Default::default()
             })
             .variable_bindings(vec![
@@ -442,7 +462,7 @@ mod variable_resolution_tests {
                 },
                 VariableBinding {
                     var_id: background_variable_id.to_string(),
-                    target_field: BindingTarget::BackgroundColor(0),
+                    target_field: BindingTarget::BackgroundColor { index: 0 },
                 },
             ])
             .build();
@@ -456,6 +476,7 @@ mod variable_resolution_tests {
                 variable_source: VariableSource::Remote,
                 collection_name: None,
                 variable_mode: VariableMode::named(LIGHT_MODE_NAME),
+                ..Default::default()
             },
             None,
             &mut root_view,
@@ -463,7 +484,10 @@ mod variable_resolution_tests {
         .unwrap();
 
         assert_eq!(root_view.style().font_weight, 15.0);
-        assert_eq!(root_view.style().background[0], Background::Solid(DcColor::green().into()));
+        assert_eq!(
+            root_view.style().background[0],
+            Background::Solid { color: DcColor::green().into(), opacity: 1.0 }
+        );
     }
 
     #[test]
@@ -482,7 +506,10 @@ mod variable_resolution_tests {
             create_builder("root_view")
                 .style(Style {
                     font_weight: 15.0,
-                    background: vec![Background::Solid(DcColor::green().into())],
+                    background: vec![Background::Solid {
+                        color: DcColor::green().into(),
+                        opacity: 1.0,
+                    }],
                     ..Default::default()
                 })
                 .variable_bindings(vec![
@@ -492,7 +519,7 @@ mod variable_resolution_tests {
                     },
                     VariableBinding {
                         var_id: background_variable_id.to_string(),
-                        target_field: BindingTarget::BackgroundColor(0),
+                        target_field: BindingTarget::BackgroundColor { index: 0 },
                     },
                 ])
                 .build()
@@ -560,6 +587,7 @@ mod variable_resolution_tests {
                 variable_source: VariableSource::Remote,
                 collection_name: None,
                 variable_mode: VariableMode::named(LIGHT_MODE_NAME),
+                ..Default::default()
             },
             None,
             &mut light_value_resolution_root,
@@ -572,6 +600,7 @@ mod variable_resolution_tests {
                 variable_source: VariableSource::Remote,
                 collection_name: None,
                 variable_mode: VariableMode::named(DARK_MODE_NAME),
+                ..Default::default()
             },
             None,
             &mut dark_value_resolution_root,
@@ -585,14 +614,14 @@ mod variable_resolution_tests {
         );
         assert_eq!(
             light_value_resolution_root.style().background[0],
-            Background::Solid(background_light_variable_value.into())
+            Background::Solid { color: background_light_variable_value.into(), opacity: 1.0 }
         );
 
         // Check Dark Mode
         assert_eq!(dark_value_resolution_root.style().font_weight, font_weight_dark_variable_value);
         assert_eq!(
             dark_value_resolution_root.style().background[0],
-            Background::Solid(background_dark_variable_value.into())
+            Background::Solid { color: background_dark_variable_value.into(), opacity: 1.0 }
         );
     }
 
@@ -601,12 +630,15 @@ mod variable_resolution_tests {
         let background_variable_id = "background_variable_id";
         let mut root_view = create_builder("root_view")
             .style(Style {
-                background: vec![Background::Solid(DcColor::green().into())],
+                background: vec![Background::Solid {
+                    color: DcColor::green().into(),
+                    opacity: 1.0,
+                }],
                 ..Default::default()
             })
             .variable_bindings(vec![VariableBinding {
                 var_id: background_variable_id.to_string(),
-                target_field: BindingTarget::BackgroundColor(0),
+                target_field: BindingTarget::BackgroundColor { index: 0 },
             }])
             .build();
 
@@ -623,13 +655,17 @@ mod variable_resolution_tests {
                 variable_source: VariableSource::Local,
                 collection_name: None,
                 variable_mode: VariableMode::named(LIGHT_MODE_NAME),
+                ..Default::default()
             },
             Some(local_collection),
             &mut root_view,
         )
         .unwrap();
 
-        assert_eq!(root_view.style().background[0], Background::Solid(DcColor::red().into()));
+        assert_eq!(
+            root_view.style().background[0],
+            Background::Solid { color: DcColor::red().into(), opacity: 1.0 }
+        );
     }
 
     #[test]
@@ -637,12 +673,15 @@ mod variable_resolution_tests {
         let background_variable_id = "background_variable_id";
         let mut root_view = create_builder("root_view")
             .style(Style {
-                background: vec![Background::Solid(DcColor::green().into())],
+                background: vec![Background::Solid {
+                    color: DcColor::green().into(),
+                    opacity: 1.0,
+                }],
                 ..Default::default()
             })
             .variable_bindings(vec![VariableBinding {
                 var_id: background_variable_id.to_string(),
-                target_field: BindingTarget::BackgroundColor(0),
+                target_field: BindingTarget::BackgroundColor { index: 0 },
             }])
             .build();
 
@@ -658,6 +697,7 @@ mod variable_resolution_tests {
                 variable_source: VariableSource::Local,
                 collection_name: None,
                 variable_mode: VariableMode::named(LIGHT_MODE_NAME),
+                ..Default::default()
             },
             Some(local_collection),
             &mut root_view,
@@ -665,6 +705,9 @@ mod variable_resolution_tests {
         .unwrap();
 
         // Fallback to hot pink as per implementation logic for missing local var
-        assert_eq!(root_view.style().background[0], Background::Solid(DcColor::hot_pink().into()));
+        assert_eq!(
+            root_view.style().background[0],
+            Background::Solid { color: DcColor::hot_pink().into(), opacity: 1.0 }
+        );
     }
 }

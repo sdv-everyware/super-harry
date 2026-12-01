@@ -73,4 +73,7 @@ pub trait HarPerformanceMonitor: Send + Sync {
 
     /// Returns a performance report for the Harry Looper.
     fn looper_performance(&self) -> Result<HarryLooperPerformanceReport, MonitoringError>;
+
+    /// Blocks until the first frame for the given document id has been rendered.
+    fn wait_for_first_frame(&self, document_id: &str) -> Result<(), MonitoringError>;
 }

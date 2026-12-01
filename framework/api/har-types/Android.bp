@@ -27,13 +27,13 @@ rust_defaults {
     rustlibs: [
         "liblog_rust",
         "libdc_bundle",
+        "libprotobuf",
     ],
     apex_available: [
         "//apex_available:platform",
         "//apex_available:anyapex",
     ],
     product_available: true,
-    vendor_available: true,
     host_supported: true,
     min_sdk_version: "29",
     visibility: [
@@ -62,7 +62,10 @@ rust_test {
     rustlibs: [
         "libhar_types",
     ],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     auto_gen_config: true,
     arch: {
         riscv64: {

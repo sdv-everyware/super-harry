@@ -15,40 +15,9 @@
 # Building the app for Android *-linux-android requires the cargo-ndk package.
 # Installation: `cargo install cargo-ndk`
 
-# Allows building binaries for x86_64-linux-android using
-# cargo ndk build --bin harry-app --features harry-sdv --no-default-features --target x86_64-linux-android
-[target.aarch64-linux-android]
-runner = "cargo ndk-runner"
-linker = "aarch64-linux-android33-clang"
-ar = "llvm-ar"
-rustflags = ["--check-cfg=cfg(soong)", "--check-cfg=cfg(feature, values(\"harry-sdv\"))"]
-
-# Required environment variables for Android aarch64
-[target.aarch64-linux-android.env]
-CC = "aarch64-linux-android33-clang"
-CXX =  "aarch64-linux-android33-clang++"
-CXXSTDLIB_aarch64_linux_android =  "c++_static"
-CCFLAGS="${CCFLAGS} -DOPENSSL_NO_ASM"
-ANDROID_ABI="arm64-v8a"
-
-# Allows building binaries for x86_64-linux-android using
-# cargo ndk build --bin harry-app --features harry-sdv --no-default-features --target x86_64-linux-android
-[target.x86_64-linux-android]
-runner = "cargo ndk-runner"
-linker = "x86_64-linux-android33-clang"
-ar = "llvm-ar"
-rustflags = ["--check-cfg=cfg(soong)", "--check-cfg=cfg(feature, values(\"harry-sdv\"))"]
-
-# Required environment variables for Android x86_64
-[target.x86_64-linux-android.env]
-CC ="x86_64-linux-android33-clang"
-CXX = "x86_64-linux-android33-clang++"
-CXXSTDLIB_x86_64_linux_android = "c++_static"
-CCFLAGS="${CCFLAGS} -DOPENSSL_NO_ASM"
-ANDROID_ABI="x86_64"
-
 [build]
 rustflags = ["--check-cfg=cfg(soong)", "--check-cfg=cfg(feature, values(\"harry-sdv\"))"]
+target-dir = "../../../out/cargo_target/packages/services/display_safety"
 
 [env]
 # Avoids build errors from the v4l2 package.

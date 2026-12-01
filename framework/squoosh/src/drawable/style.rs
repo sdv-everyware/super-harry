@@ -26,11 +26,8 @@ use crate::drawable::text::TextAlignVertical;
 use crate::drawable::text::TextDecoration;
 use crate::drawable::text::TextOverflow;
 use crate::drawable::text::TextShadow;
-use crate::drawable::transform::AffineTransform;
 use crate::drawable::transform::Transform;
-use dc_bundle::background::background::Background_type;
-use dc_bundle::background::background::ScaleMode as DcScaleMode;
-use dc_bundle::background::Background as DcBackground;
+
 use dc_bundle::blend::BlendMode as DcBlendMode;
 use dc_bundle::meter_data::MeterData as DcMeterData;
 use dc_bundle::path::stroke_weight::{Individual, Stroke_weight_type};
@@ -48,9 +45,9 @@ use dc_bundle::shadow::box_shadow::Shadow_box;
 use dc_bundle::variable::variable_value::Value;
 use dc_bundle::variable::VariableValue;
 use dc_bundle::view_style::ViewStyle;
-use har_types::Color;
-use har_types::ColorStop;
-use protobuf::{EnumOrUnknown, MessageField};
+use har_graphics_types::Color;
+pub use har_graphics_types::{Background, RenderMethod, ScaleMode};
+use protobuf::EnumOrUnknown;
 
 /// Defines the visual styling attributes for a drawable element.
 ///
@@ -148,7 +145,7 @@ impl Style {
         match field {
             BindingTarget::TextColor => {
                 if let Some(Value::Color(c)) = &value.Value {
-                    self.text_color = Background::Solid(c.into());
+                    self.text_color = Background::Solid { color: c.into(), opacity: 1.0 };
                 }
             }
             BindingTarget::FontSize => {
@@ -176,10 +173,16 @@ impl Style {
                     self.node_size.height = *n;
                 }
             }
-            BindingTarget::BackgroundColor(index) => {
+            BindingTarget::BackgroundColor { index } => {
                 if let Some(background) = self.background.get_mut(index) {
                     if let Some(Value::Color(c)) = &value.Value {
-                        *background = Background::Solid(c.into());
+                        let color: Color = c.into();
+
+                        if let Background::Solid { color: _, opacity } = background {
+                            *background = Background::Solid { color, opacity: *opacity };
+                        } else {
+                            *background = Background::Solid { color, opacity: 1.0 };
+                        }
                     }
                 }
             }
@@ -202,10 +205,12 @@ impl Style {
             BindingTarget::StrokeColor(index) => {
                 if let Some(Value::Color(c)) = &value.Value {
                     if let Some(stroke_bg) = self.stroke.strokes.get_mut(index) {
-                        *stroke_bg = Background::Solid(c.into());
+                        *stroke_bg = Background::Solid { color: c.into(), opacity: 1.0 };
                     } else if index == self.stroke.strokes.len() {
                         // Allow appending if index is exactly next
-                        self.stroke.strokes.push(Background::Solid(c.into()));
+                        self.stroke
+                            .strokes
+                            .push(Background::Solid { color: c.into(), opacity: 1.0 });
                     } else {
                         log::warn!(
                             "StrokeColor binding index {} out of bounds (len: {})",
@@ -639,183 +644,26 @@ impl From<i32> for Overflow {
     }
 }
 
-/// Background to be drawn behind the node's content.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Background {
-    /// No background.
-    None,
-    /// A solid color background.
-    Solid(Color),
-    /// A linear gradient background.
-    LinearGradient {
-        /// The x-coordinate of the gradient's start point.
-        start_x: f32,
-        /// The y-coordinate of the gradient's start point.
-        start_y: f32,
-        /// The x-coordinate of the gradient's end point.
-        end_x: f32,
-        /// The y-coordinate of the gradient's end point.
-        end_y: f32,
-        /// The color stops defining the gradient.
-        color_stops: Vec<ColorStop>,
-    },
-    /// An angular (conic) gradient background.
-    AngularGradient {
-        /// The x-coordinate of the gradient's center point.
-        center_x: f32,
-        /// The y-coordinate of the gradient's center point.
-        center_y: f32,
-        /// The starting angle of the gradient in degrees.
-        angle: f32,
-        /// The scale factor of the gradient.
-        scale: f32,
-        /// The color stops defining the gradient.
-        color_stops: Vec<ColorStop>,
-    },
-    /// A radial gradient background.
-    RadialGradient {
-        /// The x-coordinate of the gradient's center point.
-        center_x: f32,
-        /// The y-coordinate of the gradient's center point.
-        center_y: f32,
-        /// The angle of the gradient in degrees.
-        angle: f32,
-        /// The radius of the gradient along the x-axis.
-        radius_x: f32,
-        /// The radius of the gradient along the y-axis.
-        radius_y: f32,
-        /// The color stops defining the gradient.
-        color_stops: Vec<ColorStop>,
-    },
-    /// An image background.
-    Image {
-        /// A key identifying the image resource.
-        key: String,
-        /// An optional affine transformation to apply to the image.
-        transform: Option<AffineTransform>,
-        /// How the image should be scaled to fit the node.
-        scale_mode: ScaleMode,
-        /// The opacity of the image.
-        opacity: f32,
-        /// An optional resource name for the image.
-        res_name: Option<String>,
-        /// The method used for rendering the image.
-        render_method: RenderMethod,
-    },
-    /// A clear background (fully transparent).
-    Clear,
+/// Extension trait for `har_graphics_types::Background` to support Squoosh animations.
+pub trait BackgroundExt {
+    /// Tries to convert a Squoosh keyframe value into a `Background`.
+    fn try_from_keyframe(kf: &dc_squoosh_animation::KeyframeValue) -> Result<Self, &'static str>
+    where
+        Self: Sized;
+    /// Converts this background into a color KeyframeValue, if possible.
+    fn to_keyframe_color(&self) -> Option<dc_squoosh_animation::KeyframeValue>;
 }
 
-impl From<&DcBackground> for Background {
-    /// Converts a `dc_bundle::background::Background` into a `Background`.
-    fn from(background: &DcBackground) -> Self {
-        let Some(background_type) = &background.background_type else {
-            panic!("Background entry not found!");
-        };
-        match background_type {
-            Background_type::None(_) => Background::None,
-            Background_type::Solid(color) => Background::Solid(Color::from(color)),
-            Background_type::LinearGradient(lg) => Background::LinearGradient {
-                start_x: lg.start_x,
-                start_y: lg.start_y,
-                end_x: lg.end_x,
-                end_y: lg.end_y,
-                color_stops: lg.color_stops.iter().map(Into::into).collect(),
-            },
-            Background_type::AngularGradient(ag) => Background::AngularGradient {
-                center_x: ag.center_x,
-                center_y: ag.center_y,
-                angle: ag.angle,
-                scale: ag.scale,
-                color_stops: ag.color_stops.iter().map(Into::into).collect(),
-            },
-            Background_type::RadialGradient(rg) => Background::RadialGradient {
-                center_x: rg.center_x,
-                center_y: rg.center_y,
-                angle: rg.angle,
-                radius_x: rg.radius_x,
-                radius_y: rg.radius_y,
-                color_stops: rg.color_stops.iter().map(Into::into).collect(),
-            },
-            Background_type::Image(img) => Background::Image {
-                key: img.key.clone(),
-                transform: img.transform.clone().into_option().map(Into::into),
-                scale_mode: img.scale_mode.enum_value_or_default().into(),
-                opacity: img.opacity,
-                res_name: img.res_name.clone(),
-                render_method: RenderMethod::Default,
-            },
-            Background_type::Clear(_) => Background::Clear,
-            other => panic!("Unexpected background type: {:?}", other),
-        }
+impl BackgroundExt for Background {
+    fn try_from_keyframe(kf: &dc_squoosh_animation::KeyframeValue) -> Result<Self, &'static str> {
+        color_try_from_keyframe(kf).map(|color| Background::Solid { color, opacity: 1.0 })
     }
-}
 
-impl From<&Background> for DcBackground {
-    /// Converts a `Background` back into a `dc_bundle::background::Background`.
-    fn from(val: &Background) -> Self {
-        DcBackground {
-            background_type: Some(match val {
-                Background::None => Background_type::None(Default::default()),
-                Background::Solid(color) => Background_type::Solid(color.into()),
-                Background::LinearGradient { start_x, start_y, end_x, end_y, color_stops } => {
-                    Background_type::LinearGradient(
-                        dc_bundle::background::background::LinearGradient {
-                            start_x: *start_x,
-                            end_x: *end_x,
-                            start_y: *start_y,
-                            end_y: *end_y,
-                            color_stops: color_stops.iter().map(Into::into).collect(),
-                            ..Default::default()
-                        },
-                    )
-                }
-                Background::AngularGradient { center_x, center_y, angle, scale, color_stops } => {
-                    Background_type::AngularGradient(
-                        dc_bundle::background::background::AngularGradient {
-                            center_x: *center_x,
-                            center_y: *center_y,
-                            angle: *angle,
-                            scale: *scale,
-                            color_stops: color_stops.iter().map(Into::into).collect(),
-                            ..Default::default()
-                        },
-                    )
-                }
-                Background::RadialGradient {
-                    center_x,
-                    center_y,
-                    angle,
-                    radius_x,
-                    radius_y,
-                    color_stops,
-                } => Background_type::RadialGradient(
-                    dc_bundle::background::background::RadialGradient {
-                        center_x: *center_x,
-                        center_y: *center_y,
-                        angle: *angle,
-                        radius_x: *radius_x,
-                        radius_y: *radius_y,
-                        color_stops: color_stops.iter().map(Into::into).collect(),
-                        ..Default::default()
-                    },
-                ),
-                Background::Image { key, transform, scale_mode, opacity, res_name, .. } => {
-                    Background_type::Image(dc_bundle::background::background::Image {
-                        key: key.clone(),
-                        filters: Vec::new(),
-                        transform: MessageField::from(
-                            transform.as_ref().map(|t: &AffineTransform| t.into()),
-                        ),
-                        scale_mode: EnumOrUnknown::new((*scale_mode).into()),
-                        opacity: *opacity,
-                        res_name: res_name.clone(),
-                        ..Default::default()
-                    })
-                }
-                Background::Clear => Background_type::Clear(Default::default()),
-            }),
-            ..Default::default()
+    fn to_keyframe_color(&self) -> Option<dc_squoosh_animation::KeyframeValue> {
+        if let Background::Solid { color, opacity: _ } = self {
+            Some(color.to_keyframe())
+        } else {
+            None
         }
     }
 }
@@ -964,58 +812,36 @@ impl From<&DcStrokeWeight> for StrokeWeight {
     }
 }
 
-/// How to scale an Image Background to match the available space in the node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ScaleMode {
-    /// Scale mode is not specified.
-    Unspecified = 0,
-    /// Scale the image to fill the bounds, cropping if necessary to maintain aspect ratio.
-    ///
-    Fill = 1,
-    /// Scale the image to fit within the bounds, maintaining aspect ratio (letterboxing may occur).
-    ///
-    Fit = 2,
-    /// Tile the image to fill the bounds, without scaling.
-    Tile = 3,
-    /// Stretch the image to fill the bounds, potentially changing the aspect ratio.
-    ///
-    Stretch = 4,
+/// Extension trait for `har_graphics_types::Color` to support Squoosh animations.
+pub trait ColorExt {
+    /// Converts the color to a Squoosh keyframe value.
+    fn to_keyframe(&self) -> dc_squoosh_animation::KeyframeValue;
 }
 
-/// Specifies the rendering method, particularly for images.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
-pub enum RenderMethod {
-    /// Default rendering method, typically uses anti-aliasing.
-    #[default]
-    Default = 0,
-    /// Render with pixel-perfect alignment, often disabling anti-aliasing for
-    /// a crisp look.
-    PixelPerfect = 1,
-}
-
-impl From<DcScaleMode> for ScaleMode {
-    /// Converts a `dc_bundle::background::background::ScaleMode` into a `ScaleMode`.
-    fn from(value: DcScaleMode) -> Self {
-        match value {
-            DcScaleMode::SCALE_MODE_UNSPECIFIED => ScaleMode::Unspecified,
-            DcScaleMode::SCALE_MODE_FILL => ScaleMode::Fill,
-            DcScaleMode::SCALE_MODE_FIT => ScaleMode::Fit,
-            DcScaleMode::SCALE_MODE_TILE => ScaleMode::Tile,
-            DcScaleMode::SCALE_MODE_STRETCH => ScaleMode::Stretch,
-        }
+impl ColorExt for Color {
+    fn to_keyframe(&self) -> dc_squoosh_animation::KeyframeValue {
+        dc_squoosh_animation::KeyframeValue::Color(dc_squoosh_animation::Rgba {
+            r: (self.r * 255.0).round() as u8,
+            g: (self.g * 255.0).round() as u8,
+            b: (self.b * 255.0).round() as u8,
+            a: (self.a * 255.0).round() as u8,
+        })
     }
 }
 
-impl From<ScaleMode> for DcScaleMode {
-    /// Converts a `ScaleMode` back into a `dc_bundle::background::background::ScaleMode`.
-    fn from(val: ScaleMode) -> Self {
-        match val {
-            ScaleMode::Unspecified => DcScaleMode::SCALE_MODE_UNSPECIFIED,
-            ScaleMode::Fill => DcScaleMode::SCALE_MODE_FILL,
-            ScaleMode::Fit => DcScaleMode::SCALE_MODE_FIT,
-            ScaleMode::Tile => DcScaleMode::SCALE_MODE_TILE,
-            ScaleMode::Stretch => DcScaleMode::SCALE_MODE_STRETCH,
-        }
+/// Tries to convert a Squoosh keyframe value back to a `har_graphics_types::Color`.
+pub fn color_try_from_keyframe(
+    kf: &dc_squoosh_animation::KeyframeValue,
+) -> Result<Color, &'static str> {
+    if let dc_squoosh_animation::KeyframeValue::Color(c) = kf {
+        Ok(Color {
+            r: c.r as f32 / 255.0,
+            g: c.g as f32 / 255.0,
+            b: c.b as f32 / 255.0,
+            a: c.a as f32 / 255.0,
+        })
+    } else {
+        Err("Not a color keyframe")
     }
 }
 
@@ -1161,12 +987,17 @@ impl From<&DcMeterData> for MeterData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dc_bundle::background::background::Background_type;
     use dc_bundle::background::background::ColorStop as DcColorStop;
+    use dc_bundle::background::background::ScaleMode as DcScaleMode;
+    use dc_bundle::background::Background as DcBackground;
     use dc_bundle::color::Color as DcColor;
     use dc_bundle::meter_data::meter_data::Meter_data_type;
     use dc_bundle::variable::color_or_var::ColorOrVarType;
     use dc_bundle::variable::variable_value::Value;
     use dc_bundle::variable::ColorOrVar;
+    use har_graphics_types::transform::AffineTransform;
+    use har_graphics_types::ColorStop;
 
     #[test]
     fn test_apply_binding_text_color() {
@@ -1176,7 +1007,7 @@ mod tests {
 
         style.apply_binding(BindingTarget::TextColor, &value);
 
-        if let Background::Solid(c) = style.text_color {
+        if let Background::Solid { color: c, opacity: _ } = style.text_color {
             assert_eq!(c, color);
         } else {
             panic!("Expected text_color to be Solid");
@@ -1206,13 +1037,13 @@ mod tests {
     #[test]
     fn test_apply_binding_background_color() {
         let mut style = Style::default();
-        style.background.push(Background::Solid(Color::BLACK)); // Initial background
+        style.background.push(Background::Solid { color: Color::BLACK, opacity: 1.0 }); // Initial background
         let color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }; // Green
         let value = VariableValue { Value: Some(Value::Color(color.into())), ..Default::default() };
 
-        style.apply_binding(BindingTarget::BackgroundColor(0), &value);
+        style.apply_binding(BindingTarget::BackgroundColor { index: 0 }, &value);
 
-        if let Background::Solid(c) = &style.background[0] {
+        if let Background::Solid { color: c, opacity: _ } = &style.background[0] {
             assert_eq!(*c, color);
         } else {
             panic!("Expected background[0] to be Solid");
@@ -1227,7 +1058,7 @@ mod tests {
             VariableValue { Value: Some(Value::Color(Color::RED.into())), ..Default::default() };
 
         // Should not panic
-        style.apply_binding(BindingTarget::BackgroundColor(0), &value);
+        style.apply_binding(BindingTarget::BackgroundColor { index: 0 }, &value);
         assert!(style.background.is_empty());
     }
 
@@ -1296,15 +1127,15 @@ mod tests {
         let backgrounds = vec![
             Background::None,
             Background::Clear,
-            Background::Solid(Color::RED),
+            Background::Solid { color: Color::RED, opacity: 1.0 },
             Background::LinearGradient {
                 start_x: 0.0,
                 start_y: 0.0,
                 end_x: 1.0,
                 end_y: 1.0,
                 color_stops: vec![
-                    ColorStop { position: 0.0, color: Color::BLACK },
-                    ColorStop { position: 1.0, color: Color::WHITE },
+                    ColorStop { position: 0.0, color: Color::BLACK, opacity: 1.0 },
+                    ColorStop { position: 1.0, color: Color::WHITE, opacity: 1.0 },
                 ],
             },
             Background::AngularGradient {
@@ -1354,7 +1185,7 @@ mod tests {
         let original_stroke = Stroke {
             stroke_align: StrokeAlign::Center,
             stroke_weight: StrokeWeight::Uniform(2.0),
-            strokes: vec![Background::Solid(Color::BLUE)],
+            strokes: vec![Background::Solid { color: Color::BLUE, opacity: 1.0 }],
         };
         let dc_stroke: DcStroke = (&original_stroke).into();
         let new_stroke = Stroke::from(&dc_stroke);
@@ -1422,7 +1253,7 @@ mod tests {
 
     #[test]
     fn test_color_stop_round_trip() {
-        let original_stop = ColorStop { position: 0.5, color: Color::GREEN };
+        let original_stop = ColorStop { position: 0.5, color: Color::GREEN, opacity: 1.0 };
         let dc_stop: DcColorStop = (&original_stop).into();
         let new_stop = ColorStop::from(&dc_stop);
         assert_eq!(original_stop, new_stop);

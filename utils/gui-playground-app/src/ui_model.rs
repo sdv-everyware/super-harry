@@ -22,6 +22,7 @@ use customizations::{
 use derive_customizations::DesignDocument;
 use derive_customizations::IntoVariantCustomizer;
 use har_platform_api::looper::DisplayId;
+use har_types::resources::ResourceToken;
 use har_ui_model_derive::HarUiModel;
 use har_ui_model_derive::NoDesignTokensOrVariables;
 use harry_animation::animations::Animations;
@@ -274,7 +275,16 @@ impl UiModel {
             progress_display: Progress::BeforeWelcome,
             prnd: GearView::Closed,
             background_overlay: Background::Visible,
-            t1_image: image_map.get("map.png").cloned().unwrap(),
+            t1_image: image_map
+                .get("map.svg")
+                .or_else(|| image_map.get("map.png"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    log::warn!(
+                        "Neither 'map.svg' nor 'map.png' found in data path, using placeholder"
+                    );
+                    ImageContentData::new_placeholder(ResourceToken::new(0, 0))
+                }),
             image_map,
             animations: AnimationControl {
                 customizers: AnimationControlCustomizers::default(),
@@ -360,7 +370,10 @@ impl UiModel {
     }
     #[tracing::instrument(skip_all)]
     pub fn get_image(&self, name: &str) -> ImageContentData {
-        self.image_map.get(name).cloned().unwrap()
+        self.image_map.get(name).cloned().unwrap_or_else(|| {
+            log::warn!("Image '{}' not found in data path, using placeholder", name);
+            ImageContentData::new_placeholder(ResourceToken::new(0, 0))
+        })
     }
 }
 

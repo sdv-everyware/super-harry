@@ -20,6 +20,7 @@ use crate::render_customizations::{
     NodeSizeOverride, RenderCustomization,
 };
 use crate::{AnimationOverride, Customizer, CustomizerOutput, DesignDocument};
+use har_types::animation::AnimationName;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
@@ -140,6 +141,37 @@ impl<T: Clone + PartialEq + Debug + CustomizableListItem + DesignDocument> Custo
 
         let list_customization = ListCustomization::new(customization_list);
         CustomizerOutput::new_finished(RenderCustomization::ListCustomization(list_customization))
+    }
+}
+
+/// A wrapper for controlling a UI component variant and its animation override.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnimationControl<T> {
+    /// The ui variant.
+    pub variant: T,
+    /// The animation override.
+    pub animation_name: Option<AnimationName>,
+}
+
+/// A customizer that returns both the variant customization and an animation override.
+#[derive(Debug, Default, Copy, Clone)]
+pub struct AnimationControlCustomizer;
+
+impl<T: Into<CustomizerOutput>> Customizer<AnimationControl<T>> for AnimationControlCustomizer {
+    fn format(&mut self, value: AnimationControl<T>) -> CustomizerOutput {
+        let variant_output: CustomizerOutput = value.variant.into();
+        let variant_customization = variant_output.result;
+
+        if let Some(animation_name) = value.animation_name {
+            CustomizerOutput::new_finished(RenderCustomization::Multiple(vec![
+                variant_customization,
+                RenderCustomization::AnimationOverride(AnimationOverride::PlayNamed(
+                    animation_name,
+                )),
+            ]))
+        } else {
+            CustomizerOutput::new_finished(variant_customization)
+        }
     }
 }
 

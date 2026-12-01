@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
+use har_graphics_types::{PathCommand, PathElement, WindingRule};
 use squoosh::drawable::bounds::Point;
-use squoosh::drawable::shape::{PathCommand, PathElement, WindingRule};
 
 // Tolerance for adaptive subdivision. A smaller value means more subdivisions
 // and greater accuracy.
@@ -297,7 +297,7 @@ mod tests {
     use super::*;
 
     macro_rules! assert_relative_eq {
-        ($left:expr, $right:expr, epsilon = $epsilon:expr) => {
+        ($left:expr_2021, $right:expr_2021, epsilon = $epsilon:expr_2021) => {
             let left = $left as f32;
             let right = $right as f32;
             let epsilon = $epsilon as f32;

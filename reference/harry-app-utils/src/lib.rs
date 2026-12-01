@@ -20,3 +20,6 @@ pub mod document_loader;
 
 /// Helps with layout calculations.
 pub mod layout_helper;
+
+/// Manages graphics resources and fonts.
+pub mod resources;

@@ -21,7 +21,6 @@ rust_defaults {
     name: "libktx_utils_defaults",
     crate_name: "ktx_utils",
     edition: "2021",
-    vendor_available: true,
     product_available: true,
     host_supported: true,
     rustlibs: [
@@ -63,6 +62,7 @@ rust_test {
         "//vendor:__subpackages__",
         "//packages/services/display_safety:__subpackages__",
     ],
+    test_suites: ["display-safety-unit-tests"],
 }
 
 rust_binary {

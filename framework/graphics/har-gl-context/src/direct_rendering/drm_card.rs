@@ -36,15 +36,29 @@ impl std::os::unix::io::AsFd for DrmCard {
 impl DrmDevice for DrmCard {}
 impl ControlDevice for DrmCard {}
 
+const DRM_NODE_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const DRM_NODE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
 impl DrmCard {
-    /// Opens the FD for a DRM Card (e.g. /dev/dri/card0).
+    /// Opens the FD for a DRM Card (e.g. /dev/dri/card0) with a retry mechanism.
     pub fn open(path: &str) -> Result<Self, Error> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         options.write(true);
-        let file = options.open(path)?;
 
-        Ok(DrmCard { file })
+        let start_time = std::time::Instant::now();
+
+        loop {
+            match options.open(path) {
+                Ok(file) => return Ok(DrmCard { file }),
+                Err(err) => {
+                    if start_time.elapsed() >= DRM_NODE_RETRY_TIMEOUT {
+                        return Err(err);
+                    }
+                    std::thread::sleep(DRM_NODE_POLL_INTERVAL);
+                }
+            }
+        }
     }
 
     /// Opens the FD for a DRM Card wrapped as a GBM Device.

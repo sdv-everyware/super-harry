@@ -16,25 +16,43 @@
 
 use std::time::Duration;
 
-use customizations::render_customizations::RenderCustomization;
+use customizations::render_customizations::{DisplayState, RenderCustomization};
 use customizations::Customizer;
 use customizations::CustomizerOutput;
 
 use crate::ui::model::{GearVariant, TextContentInt};
 
 use crate::state::app_state::{DistanceUnit, TemperatureUnit};
-#[cfg(feature = "ego-car")]
 use customizations::ExternalImageContent;
 use harry_animation::animated_value::AnimatedF32;
 use harry_animation::api::{Animator, UpdateRequest};
 use log::trace;
-#[cfg(feature = "ego-car")]
-use std::marker::PhantomData;
 // From<CustomType> for CustomizerOutput is generally recommended to use for custom types on the model.
 // Customizer implementations can be used if the customizer needs to have an internal state
 // that can be modified while the Customizer::format(&mut self, ..) function is running or from the
 // reducer to update settings for a converter (mph/kph), but the same can be implemented with a
 // custom type that includes the units and can be updated from the reducer.
+
+/// A customizer for the animation name.
+#[derive(Clone, Debug, Default)]
+pub struct AnimationNameCustomizer;
+
+use customizations::AnimationOverride;
+use har_types::animation::AnimationName;
+
+impl Customizer<Option<String>> for AnimationNameCustomizer {
+    fn format(&mut self, value: Option<String>) -> CustomizerOutput {
+        if let Some(name) = value {
+            CustomizerOutput::new_finished(RenderCustomization::AnimationOverride(
+                AnimationOverride::PlayNamed(AnimationName::from(name)),
+            ))
+        } else {
+            CustomizerOutput::new_finished(RenderCustomization::AnimationOverride(
+                AnimationOverride::PlayNamed(AnimationName::from("")),
+            ))
+        }
+    }
+}
 
 /// A customizer for speed.
 #[derive(Clone, Debug)]
@@ -136,9 +154,15 @@ impl Customizer<f32> for DistanceCustomizer {
             DistanceUnit::SomethingElse => value / 2.0,
         };
 
+        let unit_str = match self.unit {
+            DistanceUnit::Metric => "KM",
+            DistanceUnit::Imperial => "MI",
+            _ => "MI",
+        };
+
         CustomizerOutput::new_finished(RenderCustomization::TextContent(format!(
-            "{:.0}",
-            distance_converted
+            "{:.0} {}",
+            distance_converted, unit_str
         )))
     }
 }
@@ -200,18 +224,10 @@ impl From<TextContentInt> for CustomizerOutput {
     }
 }
 
-#[cfg(feature = "ego-car")]
-#[derive(Clone, Debug)]
+/// Customizer for applying externally rendered image data to the cluster display placeholder.
+#[derive(Clone, Debug, Default)]
 pub struct EgoCarCustomizer {}
 
-#[cfg(feature = "ego-car")]
-impl Default for EgoCarCustomizer {
-    fn default() -> Self {
-        EgoCarCustomizer {}
-    }
-}
-
-#[cfg(feature = "ego-car")]
 impl Customizer<bool> for EgoCarCustomizer {
     fn format(&mut self, _value: bool) -> CustomizerOutput {
         CustomizerOutput::new_update_in(
@@ -263,9 +279,19 @@ impl Customizer<AnimatedF32> for AnimatedValueToOpacity {
             }
         } else if current_state == 0.0 {
             trace!("Finished animating with visibility off");
-            CustomizerOutput::new_finished(RenderCustomization::Visibility(false))
+            CustomizerOutput::new_finished(RenderCustomization::Display(DisplayState::Invisible))
         } else {
             CustomizerOutput::new_finished(RenderCustomization::Opacity(current_state))
         }
+    }
+}
+
+/// A generic meter customizer that maps raw float values directly to the JNI MeterValue.
+#[derive(Clone, Debug, Default)]
+pub struct DefaultMeterCustomizer;
+
+impl Customizer<f32> for DefaultMeterCustomizer {
+    fn format(&mut self, value: f32) -> CustomizerOutput {
+        CustomizerOutput::new_finished(RenderCustomization::MeterValue(value.clamp(0.0, 100.0)))
     }
 }

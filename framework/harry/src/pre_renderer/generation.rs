@@ -30,6 +30,7 @@ use squoosh::drawable::bounds::Rect;
 use squoosh::drawable::drawable::Drawable;
 use squoosh::drawable::layout::Dimension;
 use squoosh::drawable::shape::Shape;
+use squoosh::drawable::style::MeterData;
 use squoosh::drawable::style::Overflow;
 use squoosh::drawable::style::StrokeAlign;
 use squoosh::drawable::style::StrokeWeight;
@@ -42,14 +43,19 @@ use squoosh::view::SquooshView;
 /// The name is included if `_override` is true, if debug assertions are enabled or
 /// if the "force-include-dl-names" feature is enabled.
 macro_rules! get_name {
-    ($name:expr, $override:expr) => {
+    ($allocator:expr, $name:expr_2021, $override:expr_2021) => {
         if $override || cfg!(debug_assertions) || cfg!(feature = "force-include-dl-names") {
-            Some($name)
+            let name_str = $name;
+            let allocated = $allocator.alloc_str(name_str.as_ref()).unwrap_or("");
+            Some(std::borrow::Cow::Borrowed(allocated))
         } else {
             None
         }
     };
 }
+
+/// Epsilon value for floating point comparisons to account for rounding errors.
+const LAYOUT_EPSILON: f32 = 0.001;
 
 impl<'a> PreRenderer<'a> {
     /// Converts a resolved `SquooshView` tree into a linear list of `DisplayListEntry`
@@ -65,12 +71,13 @@ impl<'a> PreRenderer<'a> {
     /// * `view` - The root of the `SquooshView` tree to generate instructions for.
     /// * `parent_absolute_bounds` - The absolute bounds of the parent node (used for calculating
     ///   absolute positions). None for the root.
-    pub fn generate_dl(
+    pub fn generate_dl<'bump>(
         &mut self,
-        dl: &mut DisplayList,
+        dl: &mut DisplayList<'bump>,
         view: &SquooshView,
         parent_absolute_bounds: Option<Rect>,
-    ) {
+        allocator: &mut rustutils::bump::Bump<'bump>,
+    ) -> Result<(), rustutils::bump::AllocError> {
         self.generate_dl_recursive(
             dl,
             view,
@@ -78,24 +85,25 @@ impl<'a> PreRenderer<'a> {
             &self.customizations.clone(),
             0,
             parent_absolute_bounds,
-        );
+            allocator,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn generate_dl_recursive(
+    fn generate_dl_recursive<'bump>(
         &mut self,
-        dl: &mut DisplayList,
+        dl: &mut DisplayList<'bump>,
         view: &SquooshView,
         parent: Option<&SquooshView>,
         customizations: &RenderCustomizations,
         level: i32,
         parent_absolute_bounds: Option<Rect>,
-    ) {
-        let style = view.style();
+        allocator: &mut rustutils::bump::Bump<'bump>,
+    ) -> Result<(), rustutils::bump::AllocError> {
         let view_name = view.node_name();
         let Some(bounds) = view.layout_params().bounds().copied() else {
             log::warn!("Node {} has no layout bounds. Skipping render.", view_name);
-            return;
+            return Ok(());
         };
 
         let view_customization = customizations.get(view_name);
@@ -104,11 +112,14 @@ impl<'a> PreRenderer<'a> {
         // - drawing it, its masks and children.
         // , but only if the opacity is also zero
         let node_visible = view_customization.get_visibility().unwrap_or(true);
-        let node_opacity = view_customization.get_opacity().unwrap_or(1.0);
-        let should_render_subtree = node_visible && node_opacity > 0.0;
+        let node_opacity = view_customization.get_opacity().unwrap_or(view.style().opacity);
+        let style = view.style();
+        let should_render_subtree = node_visible
+            && node_opacity > 0.0
+            && style.layout.display != squoosh::drawable::layout::Display::None;
 
         if !should_render_subtree {
-            return;
+            return Ok(());
         }
 
         // We provide lots of debug information during display list build.
@@ -159,14 +170,14 @@ impl<'a> PreRenderer<'a> {
             bounds,
             absolute_bounds,
             appearance: DisplayListAppearance::PushTransform3D { transform: matrix.clone(), level },
-            name: get_name!(format!("{}_PushTransform", view_name), false),
+            name: get_name!(allocator, format!("{}_PushTransform", view_name), false),
             interactive: false,
         });
         trailing_entries.push(DisplayListEntry {
             bounds,
             absolute_bounds,
             appearance: DisplayListAppearance::PopTransform3D { level },
-            name: get_name!(format!("{}_PopTransform", view_name), false),
+            name: get_name!(allocator, format!("{}_PopTransform", view_name), false),
             interactive: false,
         });
 
@@ -176,14 +187,22 @@ impl<'a> PreRenderer<'a> {
                 bounds,
                 absolute_bounds,
                 appearance: DisplayListAppearance::PushTransform3D { transform: xform, level },
-                name: get_name!(format!("{}_RotationMeterPushTransform", view_name), false),
+                name: get_name!(
+                    allocator,
+                    format!("{}_RotationMeterPushTransform", view_name),
+                    false
+                ),
                 interactive: false,
             });
             trailing_entries.push(DisplayListEntry {
                 bounds,
                 absolute_bounds,
                 appearance: DisplayListAppearance::PopTransform3D { level },
-                name: get_name!(format!("{}_RotationMeterPopTransform", view_name), false),
+                name: get_name!(
+                    allocator,
+                    format!("{}_RotationMeterPopTransform", view_name),
+                    false
+                ),
                 interactive: false,
             });
         }
@@ -201,26 +220,41 @@ impl<'a> PreRenderer<'a> {
         // the plugin, the bounds of the meter will be set according to that value
         // here, and we need to cancel that out, so that the y coordinate of the
         // meter rectangle ends up at the right place).
-        if override_rect.is_some() {
+        let is_vertical_meter = match &style.meter_data {
+            Some(MeterData::ProgressBar { is_vertical, .. }) => *is_vertical,
+            Some(MeterData::ProgressMarker { is_vertical, .. }) => *is_vertical,
+            _ => false,
+        };
+
+        if override_rect.is_some() && is_vertical_meter {
             let xform = Transform::make_translate(0.0, -bounds.y, 0.0);
             dl.push(DisplayListEntry {
                 bounds,
                 absolute_bounds,
                 appearance: DisplayListAppearance::PushTransform3D { transform: xform, level },
-                name: get_name!(format!("{}_ProgressMeterPushTransform", view_name), false),
+                name: get_name!(
+                    allocator,
+                    format!("{}_ProgressMeterPushTransform", view_name),
+                    false
+                ),
                 interactive: false,
             });
             trailing_entries.push(DisplayListEntry {
                 bounds,
                 absolute_bounds,
                 appearance: DisplayListAppearance::PopTransform3D { level },
-                name: get_name!(format!("{}_ProgressMeterPopTransform", view_name), false),
+                name: get_name!(
+                    allocator,
+                    format!("{}_ProgressMeterPopTransform", view_name),
+                    false
+                ),
                 interactive: false,
             });
         }
         // Only visible items are interactive. When a node becomes invisible, might still animate
         // its opacity towards zero, but it should be already not interactive.
         let interactive = node_visible && view_customization.is_interactive().unwrap_or_default();
+
         // Try to generate a display list entry for this view's drawable data
         // (if any).
         match &view.drawable() {
@@ -251,7 +285,7 @@ impl<'a> PreRenderer<'a> {
                             bounds,
                             absolute_bounds,
                             appearance: DisplayListAppearance::Rect { style: style.clone(), rect },
-                            name: get_name!(view_name.to_string(), interactive),
+                            name: get_name!(allocator, view_name, interactive),
                             interactive,
                         });
 
@@ -264,10 +298,14 @@ impl<'a> PreRenderer<'a> {
                                         .unwrap(),
                                     level: 0,
                                 },
-                                name: get_name!(format!("{}_PushClipRegion", view_name), false),
+                                name: get_name!(
+                                    allocator,
+                                    format!("{}_PushClipRegion", view_name),
+                                    false
+                                ),
                                 interactive: false,
                             });
-                            trailing_entries.push(pop_clip_region(view_name, level));
+                            trailing_entries.push(pop_clip_region(view_name, level, allocator));
                         }
 
                         if let Some(image_desc) = view_customization.get_image_content() {
@@ -285,7 +323,7 @@ impl<'a> PreRenderer<'a> {
                                         .cloned()
                                         .unwrap_or(style.opacity),
                                 },
-                                name: get_name!(view_name.to_string(), interactive),
+                                name: get_name!(allocator, view_name, interactive),
                                 interactive,
                             });
                         }
@@ -293,11 +331,13 @@ impl<'a> PreRenderer<'a> {
                         if let Some(external_image_content) =
                             view_customization.get_external_image_content()
                         {
+                            let tag_allocated =
+                                allocator.alloc_str(&external_image_content.tag).unwrap_or("");
                             dl.push(DisplayListEntry {
                                 bounds,
                                 absolute_bounds,
                                 appearance: DisplayListAppearance::ExternalImage {
-                                    tag: external_image_content.tag.clone(),
+                                    tag: std::borrow::Cow::Borrowed(tag_allocated),
                                     rect,
                                     opacity: view
                                         .layout_params()
@@ -305,7 +345,7 @@ impl<'a> PreRenderer<'a> {
                                         .cloned()
                                         .unwrap_or(style.opacity),
                                 },
-                                name: get_name!(view_name.to_string(), interactive),
+                                name: get_name!(allocator, view_name, interactive),
                                 interactive,
                             });
                         };
@@ -342,7 +382,7 @@ impl<'a> PreRenderer<'a> {
                                 bounds,
                                 absolute_bounds,
                                 appearance: arc_meter,
-                                name: get_name!(view_name.to_string(), interactive),
+                                name: get_name!(allocator, view_name, interactive),
                                 interactive,
                             });
                         } else {
@@ -361,7 +401,7 @@ impl<'a> PreRenderer<'a> {
                                     corner_radius: *corner_radius,
                                     style: style.clone(),
                                 },
-                                name: get_name!(view_name.to_string(), interactive),
+                                name: get_name!(allocator, view_name, interactive),
                                 interactive,
                             });
                         }
@@ -381,7 +421,7 @@ impl<'a> PreRenderer<'a> {
                                 stroke,
                                 style: style.clone(),
                             },
-                            name: get_name!(view_name.to_string(), interactive),
+                            name: get_name!(allocator, view_name, interactive),
                             interactive,
                         });
 
@@ -397,10 +437,14 @@ impl<'a> PreRenderer<'a> {
                                     },
                                     level,
                                 },
-                                name: get_name!(format!("{}_PushClipRegion", view_name), false),
+                                name: get_name!(
+                                    allocator,
+                                    format!("{}_PushClipRegion", view_name),
+                                    false
+                                ),
                                 interactive: false,
                             });
-                            trailing_entries.push(pop_clip_region(view_name, level));
+                            trailing_entries.push(pop_clip_region(view_name, level, allocator));
                         }
                     }
                     Shape::RoundRect { corner_radii, corner_smoothing, .. } => {
@@ -436,7 +480,7 @@ impl<'a> PreRenderer<'a> {
                                 style: style.clone(),
                                 rect,
                             },
-                            name: get_name!(view_name.to_string(), interactive),
+                            name: get_name!(allocator, view_name, interactive),
                             interactive,
                         });
 
@@ -449,10 +493,14 @@ impl<'a> PreRenderer<'a> {
                                         .unwrap(),
                                     level,
                                 },
-                                name: get_name!(format!("{}_PushClipRegion", view_name), false),
+                                name: get_name!(
+                                    allocator,
+                                    format!("{}_PushClipRegion", view_name),
+                                    false
+                                ),
                                 interactive: false,
                             });
-                            trailing_entries.push(pop_clip_region(view_name, level));
+                            trailing_entries.push(pop_clip_region(view_name, level, allocator));
                         }
                     }
                     Shape::VectorRect { paths, strokes, corner_radii, .. } => {
@@ -478,7 +526,7 @@ impl<'a> PreRenderer<'a> {
                                         height: progress.height,
                                     },
                                 },
-                                name: get_name!(view_name.to_string(), interactive),
+                                name: get_name!(allocator, view_name, interactive),
                                 interactive,
                             });
                         } else {
@@ -491,7 +539,7 @@ impl<'a> PreRenderer<'a> {
                                     corner_radius: *corner_radii,
                                     style: style.clone(),
                                 },
-                                name: get_name!(view_name.to_string(), interactive),
+                                name: get_name!(allocator, view_name, interactive),
                                 interactive,
                             });
                         }
@@ -499,29 +547,39 @@ impl<'a> PreRenderer<'a> {
                 }
             }
             Drawable::Text { content, res_name } => {
-                log::trace!("DL: Text name: {:?}, content: {:?}", view_name, content);
-                // TODO: b/338266491 correctly handle blend modes.
-                log::trace!("  Drawing text: '{}' with bounds {:?}", content, bounds);
-
+                log::trace!("DL: Text name \"{}\", content: {:?}", view_name, content);
+                let appearance = self
+                    .text_helper
+                    .create_text_appearance(view_name, style, &bounds, res_name, content);
+                let final_appearance = match appearance {
+                    DisplayListAppearance::Text { area, text, style } => {
+                        let text_allocated = allocator.alloc_str(text.as_ref())?;
+                        DisplayListAppearance::Text {
+                            area,
+                            text: std::borrow::Cow::Borrowed(text_allocated),
+                            style,
+                        }
+                    }
+                    _ => unreachable!("create_text_appearance must return Text"),
+                };
                 dl.push(DisplayListEntry {
                     bounds,
                     absolute_bounds,
-                    appearance: self
-                        .text_helper
-                        .create_text_appearance(view_name, style, &bounds, res_name, content),
-                    name: get_name!(view_name.to_string(), interactive),
+                    appearance: final_appearance,
+                    name: get_name!(allocator, view_name, interactive),
                     interactive,
                 })
             }
             Drawable::StyledText { content, res_name } => {
-                // TODO: b/338266491 correctly handle blend modes.
+                log::trace!("DL: StyledText name \"{}\", content: {:?}", view_name, content);
+                let final_appearance = self
+                    .text_helper
+                    .create_styled_text_appearance(style, &bounds, res_name, content, allocator)?;
                 dl.push(DisplayListEntry {
                     bounds,
                     absolute_bounds,
-                    appearance: self
-                        .text_helper
-                        .create_styled_text_appearance(style, &bounds, res_name, content),
-                    name: get_name!(view_name.to_string(), interactive),
+                    appearance: final_appearance,
+                    name: get_name!(allocator, view_name, interactive),
                     interactive,
                 })
             }
@@ -531,14 +589,161 @@ impl<'a> PreRenderer<'a> {
         let mut current_mask_layer: Option<String> = None;
         let mask_bounds = Rect::new(0.0, 0.0, bounds.width, bounds.height);
 
+        // Check if this container is a horizontal baseline-aligned auto-layout row.
+        let is_baseline_row =
+            matches!(style.layout.align_items, squoosh::drawable::layout::AlignItems::Baseline);
+        fn find_text_node_and_y(
+            v: &squoosh::view::SquooshView,
+        ) -> Option<(&squoosh::view::SquooshView, f32)> {
+            match v.drawable() {
+                squoosh::drawable::drawable::Drawable::Text { .. }
+                | squoosh::drawable::drawable::Drawable::StyledText { .. } => Some((v, 0.0)),
+                _ => v.children().iter().find_map(|child| {
+                    if let Some((t, child_y)) = find_text_node_and_y(child) {
+                        let y = child.layout_params().bounds().copied().unwrap_or(Rect::zero()).y;
+                        Some((t, y + child_y))
+                    } else {
+                        None
+                    }
+                }),
+            }
+        }
+        let mut row_group_shift: f32 = 0.0;
+        let mut child_shifts = std::collections::HashMap::new();
+
+        if is_baseline_row {
+            // Natively, Taffy aligns mixed text bounding boxes level with the icon box
+            // bottom edge. However, Taffy vertically centers the icon box cross-axis,
+            // introducing a downward cell displacement coordinate offset (cb.y). To
+            // cancel out this cross-axis group offset error dynamically and return the
+            // icon top back to y=0.0 (matching Figma designed padding), we calculate
+            // the negative displacement magnitude of the graphic node sibling element.
+            let mut tallest_shape_height = 0.0;
+            let mut matching_shape_y = 0.0;
+            for (c, _) in get_customized_children(view, view_customization) {
+                if find_text_node_and_y(c).is_none() {
+                    let cb = c.layout_params().bounds().copied().unwrap_or(Rect::zero());
+                    if cb.height > tallest_shape_height {
+                        tallest_shape_height = cb.height;
+                        matching_shape_y = cb.y;
+                    }
+                }
+            }
+            row_group_shift = -matching_shape_y;
+
+            // If no non-text shapes were found, let's do individual text node baseline alignment.
+            if tallest_shape_height <= LAYOUT_EPSILON {
+                let mut true_baselines = Vec::new();
+                let mut rendered_baselines = Vec::new();
+                match self.text_helper.baseline_cache.lock() {
+                    Ok(cache) => {
+                        for (idx, (c, _)) in
+                            get_customized_children(view, view_customization).enumerate()
+                        {
+                            if let Some((t, child_y)) = find_text_node_and_y(c) {
+                                let cb_y =
+                                    c.layout_params().bounds().copied().unwrap_or(Rect::zero()).y;
+                                let uid = t.unique_id();
+                                if let Some(&baseline) = cache.get(&uid) {
+                                    let true_baseline_depth = cb_y + child_y + baseline;
+                                    true_baselines.push(true_baseline_depth);
+
+                                    let t_bounds =
+                                        t.layout_params().bounds().copied().unwrap_or(Rect::zero());
+                                    let local_rendered_baseline = match t
+                                        .style()
+                                        .text_align_vertical
+                                    {
+                                        // Taffy aligns mixed text node bounding boxes level
+                                        // with the shape bottoms at bounds.height.
+                                        squoosh::drawable::text::TextAlignVertical::Baseline => {
+                                            t_bounds.height
+                                        }
+                                        _ => baseline,
+                                    };
+                                    let rendered_baseline_depth =
+                                        cb_y + child_y + local_rendered_baseline;
+                                    rendered_baselines.push((idx, rendered_baseline_depth));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "Failed to lock baseline cache due to poisoned mutex: {:?}",
+                            err
+                        );
+                    }
+                }
+
+                if !true_baselines.is_empty() {
+                    let min_true_baseline = true_baselines.iter().copied().fold(f32::MAX, f32::min);
+                    for (idx, rendered_baseline_depth) in rendered_baselines {
+                        let shift = min_true_baseline - rendered_baseline_depth;
+                        if shift.abs() > LAYOUT_EPSILON {
+                            child_shifts.insert(idx, shift);
+                        }
+                    }
+                }
+            }
+        }
+
+        let current_trailing_index = trailing_entries.len();
+        if row_group_shift.abs() > LAYOUT_EPSILON {
+            let group_xform = Transform::make_translate(0.0, row_group_shift, 0.0);
+            dl.push(DisplayListEntry {
+                bounds,
+                absolute_bounds,
+                appearance: DisplayListAppearance::PushTransform3D {
+                    transform: group_xform,
+                    level,
+                },
+                name: get_name!(allocator, format!("{}_RowGroupSyncPush", view_name), false),
+                interactive: false,
+            });
+            trailing_entries.insert(
+                current_trailing_index,
+                DisplayListEntry {
+                    bounds,
+                    absolute_bounds,
+                    appearance: DisplayListAppearance::PopTransform3D { level },
+                    name: get_name!(allocator, format!("{}_RowGroupSyncPop", view_name), false),
+                    interactive: false,
+                },
+            );
+        }
+
         // Recursively traverse this view's children (if any).
-        for (child, child_customization) in get_customized_children(view, view_customization) {
+        for (child_idx, (child, child_customization)) in
+            get_customized_children(view, view_customization).enumerate()
+        {
+            let child_level = level + 1;
+
+            let child_shift = child_shifts.get(&child_idx).copied().unwrap_or(0.0);
+            if child_shift.abs() > LAYOUT_EPSILON {
+                let xform = Transform::make_translate(0.0, child_shift, 0.0);
+                dl.push(DisplayListEntry {
+                    bounds,
+                    absolute_bounds,
+                    appearance: DisplayListAppearance::PushTransform3D {
+                        transform: xform,
+                        level: child_level,
+                    },
+                    name: get_name!(
+                        allocator,
+                        format!("{}_{}_BaselineSyncPush", view_name, child.node_name()),
+                        false
+                    ),
+                    interactive: false,
+                });
+            }
+
             // Check to see if this child is a mask layer, and push a mask layer entry to
             // the display list if so.
             if let Some(mask_layer) = maybe_get_mask_layer(child.drawable(), &mask_bounds, false) {
                 // Pop the previous mask layer, if any.
                 if let Some(mask_layer_name) = current_mask_layer {
-                    pop_mask_layer(dl, view_name, &mask_layer_name, level);
+                    pop_mask_layer(dl, view_name, &mask_layer_name, level, allocator);
                 }
 
                 // Push the new mask layer.
@@ -547,7 +752,11 @@ impl<'a> PreRenderer<'a> {
                     bounds,
                     absolute_bounds,
                     appearance: DisplayListAppearance::PushMaskLayer { mask_layer, level },
-                    name: get_name!(format!("{}_{}_PushMask", view_name, child.node_name()), false),
+                    name: get_name!(
+                        allocator,
+                        format!("{}_{}_PushMask", view_name, child.node_name()),
+                        false
+                    ),
                     interactive: false,
                 });
             }
@@ -559,18 +768,21 @@ impl<'a> PreRenderer<'a> {
                 self.text_helper.enter_customized_subtree(child_customizations);
             }
 
-            self.generate_dl_recursive(
+            let res = self.generate_dl_recursive(
                 dl,
                 child,
                 Some(view),
                 child_customization.unwrap_or(customizations),
-                level + 1,
+                child_level,
                 Some(absolute_bounds),
+                allocator,
             );
 
             if child_customization.is_some() {
                 self.text_helper.exit_customized_subtree();
             }
+
+            res?;
 
             // If this child was a mask layer, push another mask layer that will allow the
             // subsequent layers under the mask to be blended normally (otherwise, they might
@@ -582,7 +794,22 @@ impl<'a> PreRenderer<'a> {
                     absolute_bounds,
                     appearance: DisplayListAppearance::PushMaskLayer { mask_layer, level },
                     name: get_name!(
+                        allocator,
                         format!("{}_{}_PushMaskedLayers", view_name, child.node_name()),
+                        false
+                    ),
+                    interactive: false,
+                });
+            }
+
+            if child_shift.abs() > LAYOUT_EPSILON {
+                dl.push(DisplayListEntry {
+                    bounds,
+                    absolute_bounds,
+                    appearance: DisplayListAppearance::PopTransform3D { level: child_level },
+                    name: get_name!(
+                        allocator,
+                        format!("{}_{}_BaselineSyncPop", view_name, child.node_name()),
                         false
                     ),
                     interactive: false,
@@ -592,7 +819,7 @@ impl<'a> PreRenderer<'a> {
 
         // If we found a mask layer while traversing children, pop that layer now.
         if let Some(mask_layer_name) = current_mask_layer {
-            pop_mask_layer(dl, view_name, &mask_layer_name, level);
+            pop_mask_layer(dl, view_name, &mask_layer_name, level, allocator);
         }
 
         // Add debug outline if present.
@@ -605,7 +832,7 @@ impl<'a> PreRenderer<'a> {
                     rect: Rect { x: 0.0, y: 0.0, width: bounds.width, height: bounds.height },
                     color: debug_color,
                 },
-                name: get_name!(format!("{}_DebugOutline", view_name), false),
+                name: get_name!(allocator, format!("{}_DebugOutline", view_name), false),
                 interactive: false,
             });
         }
@@ -613,6 +840,8 @@ impl<'a> PreRenderer<'a> {
         while let Some(entry) = trailing_entries.pop() {
             dl.push(entry);
         }
+
+        Ok(())
     }
 }
 
@@ -652,12 +881,22 @@ fn maybe_get_mask_layer(drawable: &Drawable, bounds: &Rect, is_masked: bool) -> 
     }
 }
 
-fn pop_mask_layer(dl: &mut DisplayList, view_name: &str, mask_layer_name: &str, level: i32) {
+fn pop_mask_layer<'bump>(
+    dl: &mut DisplayList<'bump>,
+    view_name: &str,
+    mask_layer_name: &str,
+    level: i32,
+    allocator: &mut rustutils::bump::Bump<'bump>,
+) {
     dl.push(DisplayListEntry {
         bounds: Rect::zero(),
         absolute_bounds: Rect::zero(),
         appearance: DisplayListAppearance::PopMaskLayer { level },
-        name: get_name!(format!("{}_{}_PopMaskedLayers", view_name, mask_layer_name), false),
+        name: get_name!(
+            allocator,
+            format!("{}_{}_PopMaskedLayers", view_name, mask_layer_name),
+            false
+        ),
         interactive: false,
     });
 
@@ -665,16 +904,22 @@ fn pop_mask_layer(dl: &mut DisplayList, view_name: &str, mask_layer_name: &str, 
         bounds: Rect::zero(),
         absolute_bounds: Rect::zero(),
         appearance: DisplayListAppearance::PopMaskLayer { level },
-        name: get_name!(format!("{}_{}_PopMask", view_name, mask_layer_name), false),
+        name: get_name!(allocator, format!("{}_{}_PopMask", view_name, mask_layer_name), false),
         interactive: false,
     });
 }
 
 fn rectangular_clip_region(shape: &Shape, rect: &Rect, style: &Style) -> Result<ClipRegion, Error> {
+    let stroke_weight = if style.stroke.strokes.is_empty() {
+        &StrokeWeight::Uniform(0.0)
+    } else {
+        &style.stroke.stroke_weight
+    };
+
     let StrokeWeight::Individual { top, right, bottom, left } = (match &style.stroke.stroke_align {
-        StrokeAlign::Unspecified => scale_to_individual(&style.stroke.stroke_weight, 0.5),
-        StrokeAlign::Inside => scale_to_individual(&style.stroke.stroke_weight, 1.0),
-        StrokeAlign::Center => scale_to_individual(&style.stroke.stroke_weight, 0.5),
+        StrokeAlign::Unspecified => scale_to_individual(stroke_weight, 0.5),
+        StrokeAlign::Inside => scale_to_individual(stroke_weight, 1.0),
+        StrokeAlign::Center => scale_to_individual(stroke_weight, 0.5),
         StrokeAlign::Outside => scale_to_individual(&StrokeWeight::Uniform(0.0), 0.0),
     }) else {
         return Err(Error::from("Error adjusting clip regions for stroke weight"));
@@ -716,12 +961,36 @@ fn scale_to_individual(weight: &StrokeWeight, scale: f32) -> StrokeWeight {
     }
 }
 
-fn pop_clip_region(view_name: &str, level: i32) -> DisplayListEntry {
+pub(crate) trait BumpExt<'bump> {
+    fn alloc_str(&mut self, s: &str) -> Result<&'bump str, rustutils::bump::AllocError>;
+}
+
+impl<'bump> BumpExt<'bump> for rustutils::bump::Bump<'bump> {
+    fn alloc_str(&mut self, s: &str) -> Result<&'bump str, rustutils::bump::AllocError> {
+        let mem = self.alloc_for_array::<u8>(s.len())?;
+        // SAFETY: `s.as_ptr()` points to `s.len()` valid bytes. `mem` points to `s.len()` bytes of uninitialized memory.
+        // Regions are disjoint so copy_nonoverlapping is safe.
+        unsafe {
+            core::ptr::copy_nonoverlapping(s.as_ptr(), mem.as_mut_ptr() as *mut u8, s.len());
+        }
+        // SAFETY: The allocated memory is fully initialized with valid UTF-8 bytes from the input string slice.
+        Ok(unsafe {
+            let bytes = core::slice::from_raw_parts(mem.as_ptr() as *const u8, s.len());
+            core::str::from_utf8_unchecked(bytes)
+        })
+    }
+}
+
+fn pop_clip_region<'bump>(
+    view_name: &str,
+    level: i32,
+    allocator: &mut rustutils::bump::Bump<'bump>,
+) -> DisplayListEntry<'bump> {
     DisplayListEntry {
         bounds: Rect::zero(),
         absolute_bounds: Rect::zero(),
         appearance: DisplayListAppearance::PopClipRegion { level },
-        name: get_name!(format!("{}_PopClipRegion", view_name), false),
+        name: get_name!(allocator, format!("{}_PopClipRegion", view_name), false),
         interactive: false,
     }
 }
@@ -750,9 +1019,11 @@ mod tests {
     use customizations::render_customizations::{ListCustomization, RenderCustomizationCollection};
     use customizations::render_customizations::{NodeSelector, RenderCustomizations};
     use dc_bundle::design_compose_definition::DesignComposeDefinition;
+    use har_graphics_types::Color;
     use squoosh::drawable::bounds::Size;
-    use squoosh::drawable::layout::Dimension;
-    use squoosh::drawable::style::{StrokeWeight, Style};
+    use squoosh::drawable::layout::{AlignItems, Dimension};
+    use squoosh::drawable::style::{Background, StrokeWeight, Style};
+    use squoosh::drawable::text::TextAlignVertical;
     use squoosh::repository::SquooshVariantRepository;
     use squoosh::view::SquooshViewBuilder;
     use squoosh::view_params::SquooshViewParams;
@@ -866,6 +1137,7 @@ mod tests {
         let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
         let mut style = Style::default();
         style.stroke.stroke_weight = StrokeWeight::Uniform(10.0);
+        style.stroke.strokes = vec![Background::Solid { color: Color::BLACK, opacity: 1.0 }];
 
         // Inside
         style.stroke.stroke_align = StrokeAlign::Inside;
@@ -897,7 +1169,10 @@ mod tests {
 
     #[test]
     fn test_generate_dl_skip_invisible_node() {
-        let mut dl = DisplayList::new();
+        let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+        let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
+        let entries = bump.alloc_vec(2048).unwrap();
+        let mut dl = DisplayList::new(entries);
         let child_bounds = Rect::new(10.0, 10.0, 100.0, 100.0);
         let child_params = SquooshViewParams {
             bounds: Some(child_bounds),
@@ -944,17 +1219,18 @@ mod tests {
         let mut repository = SquooshVariantRepository::new(None);
         let mut prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
 
-        prerenderer.generate_dl(&mut dl, &parent, parent.layout_params().bounds().cloned());
+        prerenderer
+            .generate_dl(&mut dl, &parent, parent.layout_params().bounds().cloned(), &mut bump)
+            .unwrap();
 
         // The display list should contain entries for the parent, but not the child.
         // The exact number of entries for the parent is 2 (PushTransform3D and PopTransform3D)
         assert_eq!(dl.len(), 2);
         // We can only identify nodes by name in debug builds.
         #[cfg(debug_assertions)]
-        assert!(dl.iter().all(|entry| entry
-            .name
-            .as_ref()
-            .is_some_and(|name_str| name_str.starts_with("parent"))));
+        assert!(dl.iter().all(|entry| {
+            entry.name.as_ref().is_some_and(|name_str| name_str.starts_with("parent"))
+        }));
         // Try to identify the nodes by their appearance.
         assert!(
             dl.iter().any(|entry| {
@@ -973,5 +1249,115 @@ mod tests {
             "DL: {:?}",
             dl
         );
+    }
+
+    #[test]
+    fn test_generate_dl_baseline_text_only() {
+        let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+        let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
+        let entries = bump.alloc_vec(2048).unwrap();
+        let mut dl = DisplayList::new(entries);
+        let child1_bounds = Rect::new(0.0, 1.0, 43.0, 32.0);
+        let child1_params = SquooshViewParams {
+            bounds: Some(child1_bounds),
+            view_size: Some(child1_bounds.size()),
+            transform: None,
+            opacity: Some(1.0),
+            backgrounds: Some(vec![]),
+            stroke: Some(Default::default()),
+            container_shape: None,
+        };
+        let child1_style = Style {
+            text_align_vertical: TextAlignVertical::Baseline,
+            opacity: 1.0,
+            ..Default::default()
+        };
+
+        let child1 = SquooshViewBuilder::new()
+            .node_name("child1".to_string())
+            .unique_id(1)
+            .style(child1_style)
+            .drawable(Drawable::Text { content: "120".to_string(), res_name: None })
+            .layout_params(child1_params)
+            .build();
+
+        let child2_bounds = Rect::new(50.0, 14.0, 44.0, 20.0);
+        let child2_params = SquooshViewParams {
+            bounds: Some(child2_bounds),
+            view_size: Some(child2_bounds.size()),
+            transform: None,
+            opacity: Some(1.0),
+            backgrounds: Some(vec![]),
+            stroke: Some(Default::default()),
+            container_shape: None,
+        };
+
+        let child2_style = Style {
+            text_align_vertical: TextAlignVertical::Baseline,
+            opacity: 1.0,
+            ..Default::default()
+        };
+
+        let child2 = SquooshViewBuilder::new()
+            .node_name("child2".to_string())
+            .unique_id(2)
+            .style(child2_style)
+            .drawable(Drawable::Text { content: "mph".to_string(), res_name: None })
+            .layout_params(child2_params)
+            .build();
+
+        let mut parent_style = Style::default();
+        parent_style.layout.align_items = AlignItems::Baseline;
+        parent_style.opacity = 1.0;
+
+        let parent_bounds = Rect::new(0.0, 0.0, 100.0, 36.0);
+        let parent_params = SquooshViewParams {
+            bounds: Some(parent_bounds),
+            view_size: Some(parent_bounds.size()),
+            transform: None,
+            opacity: Some(1.0),
+            backgrounds: Some(vec![]),
+            stroke: Some(Default::default()),
+            container_shape: None,
+        };
+        let parent = SquooshViewBuilder::new()
+            .node_name("parent".to_string())
+            .unique_id(0)
+            .style(parent_style)
+            .children(vec![child1, child2])
+            .layout_params(parent_params)
+            .build();
+
+        let customizations = RenderCustomizations::new();
+        let doc = DesignComposeDefinition::default();
+        let mut repository = SquooshVariantRepository::new(None);
+        let mut prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
+
+        // Populate the baseline cache
+        prerenderer.text_helper.baseline_cache.lock().unwrap().insert(1, 27.44);
+        prerenderer.text_helper.baseline_cache.lock().unwrap().insert(2, 16.66);
+
+        prerenderer
+            .generate_dl(&mut dl, &parent, parent.layout_params().bounds().cloned(), &mut bump)
+            .unwrap();
+
+        // Verify the exact injected PushTransform3D translation matrices for baseline sync
+        let mut shifts = Vec::new();
+        for entry in dl.iter() {
+            if let DisplayListAppearance::PushTransform3D { transform, .. } = &entry.appearance {
+                if transform.m42 < -1.0 {
+                    shifts.push(transform.m42);
+                }
+            }
+        }
+
+        assert_eq!(
+            shifts.len(),
+            2,
+            "Expected exactly two child baseline shifts, found: {:?}",
+            shifts
+        );
+        assert!((shifts[0] - (-4.56)).abs() < 0.01, "Unexpected shift for child1: {}", shifts[0]);
+        assert!((shifts[1] - (-5.56)).abs() < 0.01, "Unexpected shift for child2: {}", shifts[1]);
     }
 }

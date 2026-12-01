@@ -21,6 +21,7 @@ use impeller::FragmentProgram;
 use impeller::ImpellerMapping;
 use impeller::Texture;
 
+use har_graphics_types::VectorImage;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -83,6 +84,8 @@ pub struct Resources {
     external_images: HashMap<String, ExternallyBackedImage>,
     /// Stores compiled shaders and their metadata, keyed by a unique string identifier.
     shaders: HashMap<String, ShaderAsset>,
+    /// Stores parsed vector images, keyed by a unique string identifier.
+    vector_images: HashMap<String, Arc<VectorImage>>,
 }
 
 impl Resources {
@@ -92,6 +95,7 @@ impl Resources {
             images: HashMap::new(),
             external_images: HashMap::new(),
             shaders: HashMap::new(),
+            vector_images: HashMap::new(),
         }
     }
 
@@ -234,6 +238,17 @@ impl Resources {
     pub fn get_shader(&self, shader_key: &str) -> Option<ShaderAsset> {
         self.shaders.get(shader_key).cloned()
     }
+
+    /// Adds a vector image to the resources.
+    #[allow(dead_code)]
+    pub fn add_vector_image(&mut self, image_key: String, image: Arc<VectorImage>) {
+        self.vector_images.insert(image_key, image);
+    }
+
+    /// Retrieves a vector image by its key.
+    pub fn get_vector_image(&self, image_key: &str) -> Option<Arc<VectorImage>> {
+        self.vector_images.get(image_key).cloned()
+    }
 }
 
 #[cfg(test)]
@@ -271,5 +286,18 @@ mod tests {
         // Test invalidation on missing image (should not panic)
         resources.invalidate_image("missing");
         resources.mark_clean("missing");
+    }
+
+    #[test]
+    fn test_resources_vector_image() {
+        let mut resources = Resources::new();
+        assert!(resources.get_vector_image("test_vector").is_none());
+
+        let image = Arc::new(VectorImage { width: 100.0, height: 100.0, elements: vec![] });
+        resources.add_vector_image("test_vector".to_string(), image.clone());
+
+        let retrieved = resources.get_vector_image("test_vector").unwrap();
+        assert_eq!(retrieved.width, 100.0);
+        assert_eq!(retrieved.height, 100.0);
     }
 }

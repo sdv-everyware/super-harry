@@ -20,11 +20,13 @@ use harry_vehicle_data_grpc::vehicledata_grpc_service_grpc::*;
 
 use crate::model::current_gear_request_to_message;
 use crate::model::engine_rpm_request_to_message;
+use crate::model::range_remaining_request_to_message;
 use crate::model::telltale_status_request_to_message;
 use crate::model::tire_pressure_request_to_message;
 use crate::model::vehicle_speed_request_to_message;
 use crate::model::Error;
 use crate::HarryVehicleDataPublishers;
+use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishRangeRemainingRequest;
 use log::error;
 use log::trace;
 use log::warn;
@@ -166,6 +168,32 @@ impl SdvVehicleDataGrpc for VehicleDataGrpcServer {
             }),
         };
     }
+
+    #[instrument(skip_all)]
+    fn publish_range_remaining(
+        &mut self,
+        ctx: RpcContext<'_>,
+        req: PublishRangeRemainingRequest,
+        sink: UnarySink<PublishVehicleDataResponse>,
+    ) {
+        trace!("publish_range_remaining {:?}", req);
+        let service = self.service.clone();
+
+        match range_remaining_request_to_message(req) {
+            Ok((topic, message)) => ctx.spawn(async move {
+                service.range_remaining_publish(topic, message).await;
+                Self::send_response(sink, Self::convert_result_to_status(Ok(())))
+                    .await
+                    .unwrap_or_else(|err| error!("Error sending GRPC response: {:?}", err));
+            }),
+            Err(err) => ctx.spawn(async move {
+                let err_msg = format!("Error converting GRPC message: {:?}", err);
+                Self::send_response(sink, Self::convert_result_to_status(Err(err_msg)))
+                    .await
+                    .unwrap_or_else(|err| error!("Error sending GRPC error response: {:?}", err));
+            }),
+        };
+    }
 }
 
 impl VehicleDataGrpcServer {
@@ -262,5 +290,15 @@ mod tests {
         let req = PublishEngineRpmRequest::default();
         // Just verify we can call it. Result correctness is tested in model.rs
         let _ = engine_rpm_request_to_message(req);
+    }
+
+    #[test]
+    fn test_range_remaining_request_to_message_usage() {
+        use crate::model::range_remaining_request_to_message;
+        use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishRangeRemainingRequest;
+
+        let req = PublishRangeRemainingRequest::default();
+        // Just verify we can call it. Result correctness is tested in model.rs
+        let _ = range_remaining_request_to_message(req);
     }
 }

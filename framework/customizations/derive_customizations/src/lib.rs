@@ -32,12 +32,12 @@ use syn::parse_macro_input;
 mod macro_impl;
 
 /// Implements From<EnumType> for CustomizerResult.
-#[proc_macro_derive(IntoVariantCustomizer, attributes(DesignVariant))]
+#[proc_macro_derive(IntoVariantCustomizer, attributes(DesignVariant, Design))]
 pub fn derive_enum_into_customizer(input: TokenStream) -> TokenStream {
     let parsed_input = parse_macro_input!(input as syn::DeriveInput);
-    let receiver = macro_impl::IntoVariantEnumReceiver::from_derive_input(&parsed_input)
-        .expect("Failed to parse enum receiver");
-    macro_impl::generate_enum_into_customizer_impl(receiver).into()
+    let receiver = macro_impl::IntoVariantReceiver::from_derive_input(&parsed_input)
+        .expect("Failed to parse receiver");
+    macro_impl::generate_into_variant_customizer_impl(receiver).into()
 }
 
 /// Implements the DesignDocument trait for the struct marked with #[DesignDocument(...)].

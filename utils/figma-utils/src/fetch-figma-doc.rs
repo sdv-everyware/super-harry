@@ -19,8 +19,8 @@
 use clap::Parser;
 
 use dc_bundle::definition_file::{load_design_def, save_design_def};
-use figma_import::tools::fetch::fetch;
-use figma_import::tools::fetch::Args;
+use dc_figma_import::tools::fetch::fetch;
+use dc_figma_import::tools::fetch::Args;
 use ktx_utils::is_ktx2;
 
 #[derive(Parser, Debug)]
@@ -36,7 +36,7 @@ struct FetchArgs {
 
 /// Thin wrapper for the fetch tool defined by design compose.
 /// Fetches a DC Design doc, and stores it in a file.
-/// https://github.com/google/automotive-design-compose/blob/f2c05ab419161dc3a592c2cd18c9818e10cb0044/crates/figma_import/src/tools/fetch.rs
+/// https://github.com/google/automotive-design-compose/blob/f2c05ab419161dc3a592c2cd18c9818e10cb0044/crates/dc_figma_import/src/tools/fetch.rs
 fn main() {
     let args = FetchArgs::parse();
     let doc_path = args.fetch_args.output.clone();
@@ -46,16 +46,23 @@ fn main() {
         std::process::exit(1);
     }
 
-    if args.precondition_images {
-        // Load the serialized doc using dc_bundle.
-        let (doc_header, mut doc) = match load_design_def(&doc_path) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("Failed to load document {}: {:?}", doc_path.display(), e);
-                std::process::exit(1);
-            }
-        };
+    // Load the serialized doc using dc_bundle.
+    let (mut doc_header, mut doc) = match load_design_def(&doc_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Failed to load document {}: {:?}", doc_path.display(), e);
+            std::process::exit(1);
+        }
+    };
 
+    // Set the header ID to the file name, so it matches logical names
+    if let Some(file_name) = doc_path.file_name() {
+        if let Some(file_name_str) = file_name.to_str() {
+            doc_header.id = file_name_str.to_string();
+        }
+    }
+
+    if args.precondition_images {
         // Iterate over all stored images.
         for (key, image_data) in doc.images.iter_mut() {
             println!("Processing image key: {}", key);
@@ -103,18 +110,18 @@ fn main() {
                 println!("Failed to encode image with key {}", key);
             }
         }
-
-        // Save the doc back to the serialized file using dc_bundle.
-        match save_design_def(&doc_path, &doc_header, &doc) {
-            Ok(_) => {
-                println!("Successfully saved modified document to: {}", doc_path.display());
-            }
-            Err(e) => {
-                eprintln!("Failed to save document {}: {:?}", doc_path.display(), e);
-                std::process::exit(1);
-            }
-        }
     } else {
         println!("Skipping image preconditioning.");
+    }
+
+    // Save the doc back to the serialized file using dc_bundle.
+    match save_design_def(&doc_path, &doc_header, &doc) {
+        Ok(_) => {
+            println!("Successfully saved modified document to: {}", doc_path.display());
+        }
+        Err(e) => {
+            eprintln!("Failed to save document {}: {:?}", doc_path.display(), e);
+            std::process::exit(1);
+        }
     }
 }

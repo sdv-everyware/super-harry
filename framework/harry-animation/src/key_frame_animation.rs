@@ -15,15 +15,16 @@
  */
 
 use crate::api::{Animation, AnimationResult, RepeatType, RunningAnimationStatus, UpdateRequest};
+use har_graphics_types::{f32_eq, normalize_f32};
 use log::trace;
 use std::ops::{Add, Mul, Sub};
 use std::time::Duration;
 
 /// A key frame animation will play a series of steps, where each step will produce a single value
 /// then wait for a given time.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KeyFrameAnimation {
-    steps: Vec<KeyFrame>,
+    steps: Box<[KeyFrame]>,
     steps_duration: Duration,
     repeat_type: RepeatType,
     total_duration: Duration,
@@ -40,14 +41,14 @@ impl KeyFrameAnimation {
             steps_duration.as_millis()
         );
         Self {
-            steps,
+            steps: steps.into_boxed_slice(),
             total_duration: repeat_type.total_duration(steps_duration),
             repeat_type,
             steps_duration,
         }
     }
 
-    fn aggregate_steps_duration(steps: &Vec<KeyFrame>) -> Duration {
+    fn aggregate_steps_duration(steps: &[KeyFrame]) -> Duration {
         let mut total_duration = Duration::from_millis(0);
         for step in steps {
             total_duration = total_duration.add(step.duration);
@@ -149,10 +150,25 @@ impl Animation<f32> for KeyFrameAnimation {
 
 /// A Key frame defines a certain fixed value (0-1.0) as a percentage between start-end states,
 /// and a duration for this frame.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct KeyFrame {
     value: f32,
     duration: Duration,
+}
+
+impl PartialEq for KeyFrame {
+    fn eq(&self, other: &Self) -> bool {
+        f32_eq(self.value, other.value) && self.duration == other.duration
+    }
+}
+
+impl Eq for KeyFrame {}
+
+impl std::hash::Hash for KeyFrame {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        normalize_f32(self.value).hash(state);
+        self.duration.hash(state);
+    }
 }
 
 impl KeyFrame {

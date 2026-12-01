@@ -1,0 +1,24 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+aconfig_declarations {
+    name: "display_safety_flags",
+    package: "com.android.car.displaysafety",
+    container: "com.google.sdv.display_safety.har",
+    srcs: ["display_safety.aconfig"],
+}
+
+rust_aconfig_library {
+    name: "libdisplay_safety_flags_rust",
+    crate_name: "display_safety_flags",
+    aconfig_declarations: "display_safety_flags",
+    host_supported: true,
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    product_available: true,
+    vendor_available: true,
+    min_sdk_version: "29",
+}

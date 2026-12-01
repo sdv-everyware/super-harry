@@ -42,7 +42,7 @@ pub trait RenderObserver {
     fn extract_data(
         display_id: DisplayId,
         renderer: &mut dyn TakeScreenshot,
-        display_list: &[DisplayListEntry],
+        display_list: &[DisplayListEntry<'_>],
     ) -> FrameMetadata;
 }
 
@@ -105,7 +105,7 @@ impl RenderObserver for SimpleRenderObserver {
     fn extract_data(
         display_id: DisplayId,
         renderer: &mut dyn TakeScreenshot,
-        display_list: &[DisplayListEntry],
+        display_list: &[DisplayListEntry<'_>],
     ) -> FrameMetadata {
         // Screenshot returns a Result<screenshot, Error>
         // so we need to coerce into a Result<screenshot, Error> (i.e. use this crate's error)
@@ -118,8 +118,10 @@ impl RenderObserver for SimpleRenderObserver {
                 display_list
                     .iter()
                     .filter_map(|item| {
-                        Some(item.absolute_bounds)
-                            .map(|bounds| FrameViewData { name: item.name.clone(), bounds })
+                        Some(item.absolute_bounds).map(|bounds| FrameViewData {
+                            name: item.name.as_ref().map(|n| n.to_string()),
+                            bounds,
+                        })
                     })
                     .collect(),
             ),
@@ -217,10 +219,13 @@ mod tests {
         assert!(metadata.get_screenshot().is_err());
     }
 
-    fn create_display_list() -> DisplayList {
-        let mut display_list = DisplayList::new();
-        display_list.push(DisplayListEntry {
-            name: Some("view1".to_string()),
+    fn create_display_list() -> DisplayList<'static> {
+        let backing =
+            Box::leak(vec![core::mem::MaybeUninit::new(0u8); 1024 * 1024].into_boxed_slice());
+        let bump = Box::leak(Box::new(rustutils::bump::Bump::new_slice(backing)));
+        let mut entries = bump.alloc_vec(2).unwrap();
+        let _ = entries.push(DisplayListEntry {
+            name: Some("view1".into()),
             bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
             absolute_bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
             appearance: DisplayListAppearance::Rect {
@@ -229,8 +234,8 @@ mod tests {
             },
             interactive: false,
         });
-        display_list.push(DisplayListEntry {
-            name: Some("view2".to_string()),
+        let _ = entries.push(DisplayListEntry {
+            name: Some("view2".into()),
             bounds: Rect::new(20.0, 0.0, 100.0, 10.0),
             absolute_bounds: Rect::new(20.0, 0.0, 100.0, 10.0),
             appearance: DisplayListAppearance::Rect {
@@ -239,6 +244,6 @@ mod tests {
             },
             interactive: false,
         });
-        display_list
+        DisplayList::new(entries)
     }
 }

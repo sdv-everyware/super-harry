@@ -31,9 +31,11 @@ display_list = { workspace = true }
 external-image = { workspace = true }
 dc_bundle = { workspace = true }
 har-types = { path = "../har-types" }
+har-graphics-types = { path = "../../graphics/har-graphics-types" }
 log = { workspace = true }
 har_monitoring = { workspace = true }
 protobuf = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 squoosh = { workspace = true }
 thiserror = { workspace = true }
@@ -42,6 +44,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 glam.workspace = true
+libc = { workspace = true }
+rustutils = { workspace = true }
 
 [build-dependencies]
 protobuf-codegen = { workspace = true }

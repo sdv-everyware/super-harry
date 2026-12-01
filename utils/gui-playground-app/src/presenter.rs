@@ -45,7 +45,7 @@ impl Presenter<State, UiModel> for UiModelPresenter {
 
         // Link the displayed image to the gear selector for simplicity.
         model.set_custom_image(match state.gear() {
-            Gear::P => model.get_image("map.png"),
+            Gear::P => model.get_image("map.svg"),
             Gear::R => model.get_image("location_on.png"),
             Gear::N => model.get_image("handyman.png"),
             Gear::D => model.get_image("gas_station.png"),

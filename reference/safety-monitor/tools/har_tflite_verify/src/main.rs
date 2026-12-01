@@ -29,7 +29,7 @@ use zerocopy::IntoBytes;
 
 /// Default path for telltale artifacts on the device.
 pub const ARTIFACTS_PATH: &str =
-    "/data/vendor/com.google.display_safety.har/assets/common/artifacts/display-1/";
+    "/data/com.google.sdv.display_safety.har/assets/common/artifacts/display-2/";
 
 #[derive(Deserialize, Debug)]
 struct StaticUiElement {

@@ -21,6 +21,7 @@ rust_defaults {
     name: "libtinyalsa_rs_defaults",
     crate_name: "tinyalsa_rs",
     edition: "2021",
+    product_available: true,
     vendor_available: true,
     rustlibs: [
         "libtinyalsa_bindgen_har",
@@ -89,6 +90,7 @@ rust_binary {
 rust_bindgen {
     name: "libtinyalsa_bindgen_har",
     crate_name: "tinyalsa_bindgen_har",
+    product_available: true,
     vendor_available: true,
     source_stem: "tinyalsa_bindings",
     wrapper_src: "bindings.h",

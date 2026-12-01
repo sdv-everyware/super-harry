@@ -26,59 +26,64 @@ genrule {
 
 genrule {
     name: "unzip_impeller_sdk_arm64",
-
+    tools: ["zipsync"],
     srcs: ["impeller/android/arm64/impeller_sdk.zip"],
-
     out: ["libimpeller.so"],
-
-    cmd: "unzip -p $(in) 'lib/libimpeller.so' > $(out)",
+    cmd: "$(location zipsync) -d $(genDir)/extracted -f libimpeller.so $(in) && cp $(genDir)/extracted/lib/libimpeller.so $(out)",
 }
 
 genrule {
     name: "unzip_impeller_sdk_x86_64",
-
+    tools: ["zipsync"],
     srcs: ["impeller/android/x86_64/impeller_sdk.zip"],
-
     out: ["libimpeller.so"],
-
-    cmd: "unzip -p $(in) 'lib/libimpeller.so' > $(out)",
+    cmd: "$(location zipsync) -d $(genDir)/extracted -f libimpeller.so $(in) && cp $(genDir)/extracted/lib/libimpeller.so $(out)",
 }
 
 genrule {
     name: "unzip_impeller_sdk_arm",
-
+    tools: ["zipsync"],
     srcs: ["impeller/android/arm/impeller_sdk.zip"],
-
     out: ["libimpeller.so"],
-
-    cmd: "unzip -p $(in) 'lib/libimpeller.so' > $(out)",
+    cmd: "$(location zipsync) -d $(genDir)/extracted -f libimpeller.so $(in) && cp $(genDir)/extracted/lib/libimpeller.so $(out)",
 }
 
 genrule {
     name: "unzip_impeller_sdk_x86",
-
+    tools: ["zipsync"],
     srcs: ["impeller/android/x86/impeller_sdk.zip"],
-
     out: ["libimpeller.so"],
-
-    cmd: "unzip -p $(in) 'lib/libimpeller.so' > $(out)",
+    cmd: "$(location zipsync) -d $(genDir)/extracted -f libimpeller.so $(in) && cp $(genDir)/extracted/lib/libimpeller.so $(out)",
 }
 
 genrule {
     name: "unzip_impeller_sdk_linux",
-
+    tools: ["zipsync"],
     srcs: ["impeller/linux/x86_64/impeller_sdk.zip"],
-
     out: ["libimpeller.so"],
+    cmd: "$(location zipsync) -d $(genDir)/extracted -f libimpeller.so $(in) && cp $(genDir)/extracted/lib/libimpeller.so $(out)",
+}
 
-    cmd: "unzip -p $(in) 'lib/libimpeller.so' > $(out)",
+genrule {
+    name: "unzip_impeller_sdk_linux_musl",
+    tools: ["zipsync"],
+    srcs: ["impeller/linux/x86_64/impeller_sdk.zip"],
+    out: ["libimpeller.so"],
+    // TODO(b/487407628): use the glibc libimpeller.so for musl builds
+    // for now.  Use a hack to rewrite the dependency on ld-linux-x86-64.so.2
+    // to libc_musl.so.  The other glibc dependencies (libc.so.6, libm.so.6,
+    // etc.) are rewritten by musl's dynamic loader.  This is sufficient to
+    // allow impeller_renderer_tests to pass, but may not work for other host
+    // tools.  It also may break if an update to libimpeller.so adds
+    // dependencies on new glibc symbols that are not provided by musl.
+    cmd: "$(location zipsync) -d $(genDir)/extracted -f libimpeller.so $(in) && " +
+        "python3 -c 'import sys; sys.stdout.buffer.write(open(sys.argv[1], \"rb\").read().replace(b\"ld-linux-x86-64.so.2\", b\"libc_musl.so\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\"))' $(genDir)/extracted/lib/libimpeller.so > $(out)",
 }
 
 cc_prebuilt_library_shared {
     name: "libimpeller",
     sdk_version: "current",
     product_available: true,
-    vendor_available: true,
     host_supported: true,
 
     srcs: select((os(), arch()), {
@@ -87,6 +92,7 @@ cc_prebuilt_library_shared {
         ("android", "x86"): [":unzip_impeller_sdk_x86"],
         ("android", "x86_64"): [":unzip_impeller_sdk_x86_64"],
         ("linux_glibc", default): [":unzip_impeller_sdk_linux"],
+        ("linux_musl", default): [":unzip_impeller_sdk_linux_musl"],
         (default, default): [":impeller_binary_placeholder"],
     }),
 

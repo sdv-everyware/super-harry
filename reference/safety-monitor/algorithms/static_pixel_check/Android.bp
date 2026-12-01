@@ -30,6 +30,18 @@ rust_library {
         "//apex_available:anyapex",
     ],
     min_sdk_version: "29",
-    vendor_available: true,
+    product_available: true,
+}
+
+rust_test {
+    name: "libhar_static_pixel_check_algorithm_test",
+    crate_name: "har_static_pixel_check_algorithm_inline_test",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: [
+        "libhar_screencap",
+        "libhar_telltale_algorithm_interface",
+    ],
+    min_sdk_version: "29",
     product_available: true,
 }

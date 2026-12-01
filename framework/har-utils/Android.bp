@@ -31,7 +31,6 @@ rust_library {
         "//apex_available:anyapex",
     ],
     product_available: true,
-    vendor_available: true,
     min_sdk_version: "29",
     arch: {
         riscv64: {
@@ -48,7 +47,10 @@ rust_test {
     name: "libhar_utils_test",
     crate_name: "har_utils",
     srcs: ["src/lib.rs"],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     auto_gen_config: true,
     test_options: {
         unit_test: true,

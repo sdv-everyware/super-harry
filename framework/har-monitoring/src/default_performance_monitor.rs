@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use harry_test_log::TestHarnessLogger;
 use protobuf::SpecialFields;
 
 use crate::event_rate::EventRateCounter;
@@ -27,9 +28,9 @@ use crate::monitoring::HarryLooperPerformanceReport;
 use crate::monitoring::RendererPerformanceReport;
 use crate::monitoring_error::MonitoringError;
 use crate::time_provider::TimeProvider;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::{Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 /// The number of seconds retained in Rate Counters. e.g. if looking at FPS for a renderer, this
@@ -37,7 +38,6 @@ use std::time::Duration;
 const RATE_RETAINED_SECONDS: Seconds = Seconds(30);
 
 /// Default implementation of the HarPerformanceMonitor trait.
-
 pub struct DefaultPerformanceMonitor {
     time_provider: Arc<TimeProvider>,
     /// Metrics per renderers.
@@ -46,6 +46,14 @@ pub struct DefaultPerformanceMonitor {
     current_document: RwLock<Option<String>>,
 
     action_processing_rate: EventRateCounter,
+
+    /// Notifier for first frame rendered events.
+    first_frame_notifier: Arc<(Mutex<HashSet<String>>, Condvar)>,
+
+    test_log: TestHarnessLogger,
+
+    display_names: RwLock<HashMap<u32, String>>,
+    document_names: RwLock<HashMap<String, String>>,
 }
 
 /// Grouping of metrics which are measured per renderer.
@@ -98,12 +106,15 @@ impl RendererMetrics {
 
 impl DefaultPerformanceMonitor {
     /// Creates a new Performance Monitor
-    pub fn new() -> Result<Self, MonitoringError> {
+    pub fn new(test_log: TestHarnessLogger) -> Result<Self, MonitoringError> {
         let time_provider = Arc::new(TimeProvider::new());
-        Self::new_internal(time_provider)
+        Self::new_internal(time_provider, test_log)
     }
 
-    fn new_internal(time_provider: Arc<TimeProvider>) -> Result<Self, MonitoringError> {
+    fn new_internal(
+        time_provider: Arc<TimeProvider>,
+        test_log: TestHarnessLogger,
+    ) -> Result<Self, MonitoringError> {
         Ok(DefaultPerformanceMonitor {
             time_provider: Arc::clone(&time_provider),
             rendering_metrics: RwLock::new(HashMap::new()),
@@ -112,7 +123,24 @@ impl DefaultPerformanceMonitor {
                 Arc::clone(&time_provider),
                 RATE_RETAINED_SECONDS,
             )?,
+            first_frame_notifier: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
+            test_log,
+            display_names: RwLock::new(HashMap::new()),
+            document_names: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Registers a display name for a display ID.
+    pub fn register_display_name(&self, display_id: u32, name: String) {
+        self.display_names.write().expect("display_names lock poisoned").insert(display_id, name);
+    }
+
+    /// Registers a document name for a document ID.
+    pub fn register_document_name(&self, document_id: String, name: String) {
+        self.document_names
+            .write()
+            .expect("document_names lock poisoned")
+            .insert(document_id, name);
     }
 
     /// Returns a reference to the metrics object for the given renderer.
@@ -142,30 +170,58 @@ impl HarPerformanceMonitor for Arc<DefaultPerformanceMonitor> {
         let metrics_ref = self.get_or_create_rendering_metrics(renderer)?;
         let current_doc_id = self.current_document.read().unwrap().clone();
         let time_provider_ref = Arc::clone(&self.time_provider);
+        let first_frame_notifier = Arc::clone(&self.first_frame_notifier);
+        let self_clone = Arc::clone(self);
         Ok(ResolveLatencyToken::new(Arc::clone(&self.time_provider), move |latency| {
-            if let Ok(mut first_frame_ref) = metrics_ref.first_frame_rendered_millis.write() {
-                if let Some(current_doc_id) = &current_doc_id {
-                    if !first_frame_ref.contains_key(current_doc_id.as_str()) {
-                        let renderer = format!("{:?}", metrics_ref.renderer);
-                        let doc = current_doc_id.as_str();
-                        let time = time_provider_ref.elapsed().as_millis();
-                        first_frame_ref.insert(current_doc_id.clone(), time as u64);
-                        #[cfg(not(feature = "tracing"))]
-                        log::info!(
-                            "First frame was rendered for {:?} \
-                            with document {} after app runtime {:?}",
-                            renderer,
-                            doc,
-                            time
+            let mut first_frame_ref = metrics_ref
+                .first_frame_rendered_millis
+                .write()
+                .expect("first_frame_rendered_millis lock poisoned");
+            if let Some(current_doc_id) = &current_doc_id {
+                if !first_frame_ref.contains_key(current_doc_id.as_str()) {
+                    {
+                        let (lock, cvar) = &*first_frame_notifier;
+                        let mut rendered_docs = lock.lock().unwrap();
+                        rendered_docs.insert(current_doc_id.clone());
+                        cvar.notify_all();
+                    }
+                    let renderer = format!("{:?}", metrics_ref.renderer);
+                    let doc = current_doc_id.as_str();
+                    let time = time_provider_ref.elapsed().as_millis();
+                    first_frame_ref.insert(current_doc_id.clone(), time as u64);
+                    #[cfg(not(feature = "tracing"))]
+                    log::info!(
+                        "First frame was rendered for {:?} \
+                        with document {} after app runtime {:?}",
+                        renderer,
+                        doc,
+                        time
+                    );
+                    #[cfg(feature = "tracing")]
+                    tracing::info!(renderer, doc, time, "First frame");
+
+                    let display_name = match &metrics_ref.renderer {
+                        Renderer::DisplayId(id) => {
+                            self_clone.display_names.read().unwrap().get(id).cloned()
+                        }
+                        Renderer::ExternalContext(name) => Some(name.clone()),
+                    };
+                    let document_name =
+                        self_clone.document_names.read().unwrap().get(current_doc_id).cloned();
+
+                    if let (Some(display_name), Some(document_name)) = (display_name, document_name)
+                    {
+                        let metric = format!(
+                            "startup-first-frame-dcf_{}-display_{}",
+                            document_name, display_name
                         );
-                        #[cfg(feature = "tracing")]
-                        tracing::info!(renderer, doc, time, "First frame");
+                        self_clone.test_log.debug(&metric);
                     }
                 }
-                metrics_ref.render_rate.increment();
-                metrics_ref.render_latency.increment(latency);
-                metrics_ref.frame_time_accumulator.add_frame(time_provider_ref.elapsed(), latency);
             }
+            metrics_ref.render_rate.increment();
+            metrics_ref.render_latency.increment(latency);
+            metrics_ref.frame_time_accumulator.add_frame(time_provider_ref.elapsed(), latency);
         }))
     }
     fn renderer_performance(
@@ -209,6 +265,15 @@ impl HarPerformanceMonitor for Arc<DefaultPerformanceMonitor> {
             special_fields: SpecialFields::new(),
         })
     }
+
+    fn wait_for_first_frame(&self, document_id: &str) -> Result<(), MonitoringError> {
+        let (lock, cvar) = &*self.first_frame_notifier;
+        let mut rendered_docs = lock.lock().unwrap();
+        while !rendered_docs.contains(document_id) {
+            rendered_docs = cvar.wait(rendered_docs).unwrap();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -232,8 +297,10 @@ mod tests {
     #[test]
     fn har_performance_monitor_tracks_rendering_metrics() -> Result<(), MonitoringError> {
         let time_provider = Arc::new(TimeProvider::new());
-        let mut performance_monitor =
-            Arc::new(DefaultPerformanceMonitor::new_internal(Arc::clone(&time_provider))?);
+        let mut performance_monitor = Arc::new(DefaultPerformanceMonitor::new_internal(
+            Arc::clone(&time_provider),
+            TestHarnessLogger::new(false),
+        )?);
         let display_0 = Renderer::DisplayId(0);
         let external_context = Renderer::ExternalContext("external-renderer".into());
 
@@ -399,8 +466,10 @@ mod tests {
     #[test]
     fn har_performance_monitor_tracks_looper_metrics() -> Result<(), MonitoringError> {
         let time_provider = Arc::new(TimeProvider::new());
-        let performance_monitor =
-            Arc::new(DefaultPerformanceMonitor::new_internal(Arc::clone(&time_provider))?);
+        let performance_monitor = Arc::new(DefaultPerformanceMonitor::new_internal(
+            Arc::clone(&time_provider),
+            TestHarnessLogger::new(false),
+        )?);
 
         time_provider.progress_time(Duration::from_millis(500));
 

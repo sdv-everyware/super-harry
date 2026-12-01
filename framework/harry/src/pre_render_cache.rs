@@ -1,6 +1,9 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use har_graphics_types::normalize_f32;
 
 use crate::design_tokens_and_variables::local_variable_collection::LocalVariableCollection;
 use crate::design_tokens_and_variables::DesignTokensAndVariables;
@@ -8,6 +11,10 @@ use crate::pre_renderer::layout::DynamicLayout;
 use customizations::render_customizations::RenderCustomizations;
 use customizations::Customized;
 use squoosh::view::SquooshView;
+
+/// A type alias for the persistent baseline cache mapping text view unique IDs
+/// to typographic baselines.
+pub type BaselineCache = Arc<Mutex<HashMap<u32, f32>>>;
 
 /// A cache that persists state between frames to optimize the rendering pipeline.
 ///
@@ -65,6 +72,10 @@ pub struct PreRenderCache {
 
     /// The ID of the root node requested in the last frame.
     pub last_root_node_id: String,
+
+    /// A persistent cache mapping text view unique IDs to typographic baseline offsets
+    /// across frames.
+    pub baseline_cache: BaselineCache,
 }
 
 /// Calculates stable hashes for `RenderCustomizations`.
@@ -91,9 +102,7 @@ pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u
             has_structural_layout = true;
         }
         if let Some(v) = collection.get_list_customization() {
-            // TODO: Implement Hash for ListCustomization properly.
-            // For now, use Debug as a placeholder for stability.
-            format!("{:?}", v).hash(&mut node_structural_hasher);
+            v.hash(&mut node_structural_hasher);
             has_structural_layout = true;
         }
         if let Some(v) = collection.get_text() {
@@ -101,19 +110,19 @@ pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u
             has_structural_layout = true;
         }
         if let Some(v) = collection.get_image_content() {
-            format!("{:?}", v).hash(&mut node_structural_hasher);
+            v.hash(&mut node_structural_hasher);
             has_structural_layout = true;
         }
         if let Some(v) = collection.get_external_image_content() {
-            format!("{:?}", v).hash(&mut node_structural_hasher);
+            v.hash(&mut node_structural_hasher);
             has_structural_layout = true;
         }
         if let Some(v) = collection.get_node_size_override() {
-            format!("{:?}", v).hash(&mut node_structural_hasher);
+            v.hash(&mut node_structural_hasher);
             has_structural_layout = true;
         }
         if let Some(v) = collection.get_node_position_override() {
-            format!("{:?}", v).hash(&mut node_structural_hasher);
+            v.hash(&mut node_structural_hasher);
             has_structural_layout = true;
         }
 
@@ -138,11 +147,11 @@ pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u
             has_display = true;
         }
         if let Some(v) = collection.get_opacity() {
-            v.to_bits().hash(&mut node_display_hasher);
+            normalize_f32(v).hash(&mut node_display_hasher);
             has_display = true;
         }
         if let Some(v) = collection.get_meter_value() {
-            v.to_bits().hash(&mut node_display_hasher);
+            normalize_f32(v).hash(&mut node_display_hasher);
             has_display = true;
         }
         if let Some(v) = collection.get_background_clear() {
@@ -154,7 +163,11 @@ pub fn compute_customization_hashes(customizations: &RenderCustomizations) -> (u
             has_display = true;
         }
         if let Some(v) = collection.get_animation_customization() {
-            format!("{:?}", v).hash(&mut node_display_hasher);
+            v.hash(&mut node_display_hasher);
+            has_display = true;
+        }
+        if let Some(v) = collection.get_debug_outline() {
+            v.hash(&mut node_display_hasher);
             has_display = true;
         }
 
@@ -363,5 +376,109 @@ mod tests {
         use customizations::AnimationOverride;
         c_anim.set_animation_override("n", AnimationOverride::DisableAnimation);
         assert_ne!(compute_customization_hashes(&c_anim).1, base_disp);
+    }
+
+    #[test]
+    fn test_list_customization_hash_changes() {
+        use customizations::render_customizations::{ListItem, NodeSelector};
+
+        let mut c1 = RenderCustomizations::new();
+        c1.set_list_override("list", ListCustomization::new(vec![]));
+
+        let mut c2 = RenderCustomizations::new();
+        c2.set_list_override(
+            "list",
+            ListCustomization::new(vec![ListItem::new(
+                "item1".to_string(),
+                "desc1".to_string(),
+                NodeSelector::simple_node("node1"),
+                RenderCustomizations::new(),
+            )]),
+        );
+
+        let (struct1, _) = compute_customization_hashes(&c1);
+        let (struct2, _) = compute_customization_hashes(&c2);
+        assert_ne!(struct1, struct2, "List length change should affect structural hash");
+
+        let mut c3 = RenderCustomizations::new();
+        c3.set_list_override(
+            "list",
+            ListCustomization::new(vec![ListItem::new(
+                "item1".to_string(),
+                "desc2".to_string(),
+                NodeSelector::simple_node("node1"),
+                RenderCustomizations::new(),
+            )]),
+        );
+        let (struct3, _) = compute_customization_hashes(&c3);
+        assert_ne!(struct2, struct3, "List item descriptor change should affect structural hash");
+    }
+
+    #[test]
+    fn test_float_normalization_hashing() {
+        let mut c1 = RenderCustomizations::new();
+        c1.set_node_size_override("node", NodeSizeOverride::new(Some(0.0), Some(1.0)));
+
+        let mut c2 = RenderCustomizations::new();
+        c2.set_node_size_override("node", NodeSizeOverride::new(Some(-0.0), Some(1.0)));
+
+        let (struct1, _) = compute_customization_hashes(&c1);
+        let (struct2, _) = compute_customization_hashes(&c2);
+        assert_eq!(struct1, struct2, "0.0 and -0.0 must result in the same structural hash");
+
+        let mut c3 = RenderCustomizations::new();
+        c3.set_opacity("node", 0.0);
+
+        let mut c4 = RenderCustomizations::new();
+        c4.set_opacity("node", -0.0);
+
+        let (_, disp3) = compute_customization_hashes(&c3);
+        let (_, disp4) = compute_customization_hashes(&c4);
+        assert_eq!(disp3, disp4, "0.0 and -0.0 opacity must result in the same display hash");
+    }
+
+    #[test]
+    fn test_animation_override_hash_changes() {
+        use customizations::AnimationOverride;
+        use harry_animation::animations::Animations;
+        use harry_animation::api::RepeatType;
+        use harry_animation::smooth_animation::{Easing, SmoothAnimation};
+        use std::time::Duration;
+
+        let anim1 = Animations::Smooth(SmoothAnimation::new(
+            Duration::from_millis(100),
+            RepeatType::NoRepeat,
+            Easing::linear(),
+        ));
+        let mut c1 = RenderCustomizations::new();
+        c1.set_animation_override(
+            "node",
+            AnimationOverride::new_custom(Some(Duration::from_secs(1)), anim1.clone()),
+        );
+
+        let mut c2 = RenderCustomizations::new();
+        c2.set_animation_override(
+            "node",
+            AnimationOverride::new_custom(Some(Duration::from_secs(2)), anim1.clone()),
+        );
+
+        let (_, disp1) = compute_customization_hashes(&c1);
+        let (_, disp2) = compute_customization_hashes(&c2);
+        assert_ne!(disp1, disp2, "Animation initial delay change should affect display hash");
+    }
+
+    #[test]
+    fn test_debug_outline_hash_changes() {
+        use har_graphics_types::Color;
+
+        let mut c1 = RenderCustomizations::new();
+        c1.set_debug_outline("node", Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+
+        let mut c2 = RenderCustomizations::new();
+        c2.set_debug_outline("node", Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 });
+
+        let (_, disp1) = compute_customization_hashes(&c1);
+        let (_, disp2) = compute_customization_hashes(&c2);
+        assert_ne!(disp1, disp2, "Debug outline color change should affect display hash");
     }
 }

@@ -74,6 +74,11 @@ const EGL_NO_NATIVE_FENCE_FD_ANDROID: i32 = -1;
 /// The number of buffers used for direct rendering.
 const NUM_BUFFERS: usize = 3;
 
+/// Timeout in milliseconds when waiting for the native EGL display to initialize during startup.
+const EGL_DISPLAY_INIT_TIMEOUT_MS: u64 = 5_000;
+/// Polling interval in milliseconds when waiting for the native EGL display to initialize.
+const EGL_DISPLAY_POLL_INTERVAL_MS: u64 = 50;
+
 /// Context using Linux DRM (Direct Rendering Manager) to render content to a display.
 ///
 /// This context manages DRM/GBM resources, EGL contexts, and OpenGL framebuffers
@@ -172,7 +177,7 @@ impl HarDirectRenderingContext {
         // &*gbm_device gives us &GbmDevice, which satisfies the trait bound.
         let kms = get_kernel_mode_setting(
             &*gbm_device,
-            context_id.interface_type,
+            context_id.connector_interface.as_deref(),
             context_id.interface_id,
             context_id.edid_hash,
             if context_id.use_exact_size { size } else { None },
@@ -180,12 +185,41 @@ impl HarDirectRenderingContext {
         )?;
 
         let egl_display_type = gbm_device.as_raw() as khronos_egl::NativeDisplayType;
-        // SAFETY: The `egl_display_type` is obtained from a valid `GbmDevice`
-        // that has been successfully used to query DRM/KMS information. It is
-        // therefore considered a valid native display type for EGL.
-        // If gbm_device were invalid, get_kernel_mode_setting would return an error
-        // and would trigger an exit already.
-        let display = unsafe { Display::create_native(egl_display_type) }?;
+
+        let mut disp = None;
+        let mut last_error = None;
+        let start_time = std::time::Instant::now();
+        loop {
+            // SAFETY: The `egl_display_type` is obtained from a valid `GbmDevice`
+            // that has been successfully used to query DRM/KMS information. It is
+            // therefore considered a valid native display type for EGL.
+            // If gbm_device were invalid, get_kernel_mode_setting would return an error.
+            match unsafe { Display::create_native(egl_display_type) } {
+                Ok(d) => {
+                    disp = Some(d);
+                    break;
+                }
+                Err(e) => {
+                    last_error = Some(e);
+                    if start_time.elapsed().as_millis() as u64 > EGL_DISPLAY_INIT_TIMEOUT_MS {
+                        log::error!(
+                            "Timeout waiting for EGL display to initialize: {:?}",
+                            last_error
+                        );
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        EGL_DISPLAY_POLL_INTERVAL_MS,
+                    ));
+                }
+            }
+        }
+        let display = disp.ok_or_else(|| {
+            HarGlError::new(
+                crate::ErrorKind::Egl,
+                format!("Timeout waiting for EGL to initialize: {:?}", last_error),
+            )
+        })?;
 
         let egl_context = create_surfaceless_context(&display)?;
         EGL.make_current(display.as_egl_display(), None, None, Some(egl_context))
@@ -305,7 +339,7 @@ impl HarDirectRenderingContext {
     /// - The provided `sync` object must be a valid EGL sync object created on the
     ///   same Display as the context.
     unsafe fn wait_for_sync(&mut self, sync: khronos_egl::Sync) -> bool {
-        log::debug!("Sync: Waiting for hardware to release resources...");
+        log::trace!("Sync: Waiting for hardware to release resources...");
         let wait_span = tracing::info_span!("kms_wait").entered();
 
         // SAFETY: `sync` is a valid EGL sync object created on the same display connection
@@ -707,7 +741,7 @@ unsafe impl GLContext for HarDirectRenderingContext {
         self.crtc_fence = unsafe { self.extract_kms_fence(out_fence_fd_64, retire_fence_fd_64) };
 
         if self.crtc_fence.is_some() {
-            log::debug!("Sync: Assigned new release fence to CRTC");
+            log::trace!("Sync: Assigned new release fence to CRTC");
         }
 
         // Rotate buffers.
@@ -721,9 +755,11 @@ unsafe impl GLContext for HarDirectRenderingContext {
     // dropped when all contexts relying on that display are also dropped. Hence, the
     // returned HarGlDisplay will be valid for at least as long as this context is valid.
     fn get_egl_display(&self) -> Option<har_platform_api::looper::HarGlDisplay> {
-        Some(har_platform_api::looper::HarGlDisplay::from_ptr(
-            self.display.as_egl_display().as_ptr(),
-        ))
+        // SAFETY: The HarGlDisplay is created from the same display used by the context and
+        // will be valid for at least as long as this context is valid.
+        Some(unsafe {
+            har_platform_api::looper::HarGlDisplay::from_ptr(self.display.as_egl_display().as_ptr())
+        })
     }
 }
 

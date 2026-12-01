@@ -20,11 +20,11 @@ edition = "2021"
 [features]
 default = ["linux"]
 linux = ["har-platform-linux/platform-test-support"]
-android = ["har-platform-android"]
+android = []
 
 # Headless tests are especially needed on linux since Winit (windowed) can't run
 # in rust test frameworks (due to threading issues).
-headless = ["dep:har-looper-headless", "har-looper-headless/headless", "har-platform-linux?/headless", "har-platform-android?/headless"]
+headless = ["dep:har-looper-headless", "har-looper-headless/headless", "har-platform-linux?/headless"]
 
 # TODO: I'd like to bring these in as [dev-dependencies] since they're only used for testing
 # but our need for platform specific feature flags complicate that.
@@ -33,12 +33,13 @@ dc_bundle = { workspace = true }
 display_list = { workspace = true }
 env_logger.workspace = true
 googletest = "0.14.0"
-har-platform-android = { workspace = true, optional = true }
 har-platform-api = { workspace = true }
 har-platform-linux = { workspace = true, optional = true }
+har-graphics-types = { workspace = true }
 har-types = { workspace = true }
 impeller-renderer = { workspace = true }
 log.workspace = true
 once_cell.workspace = true
 squoosh = { workspace = true }
 har-looper-headless = { workspace = true, optional = true }
+rustutils = { path = "../../../../../system/librustutils/rustutils" }

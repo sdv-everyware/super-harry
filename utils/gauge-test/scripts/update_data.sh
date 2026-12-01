@@ -29,9 +29,10 @@ if [[ -z "$FIGMA_ACCESS_TOKEN" ]]; then
 fi
 
 
+
 cargo run \
     --bin fetch-figma-doc -- \
     --doc-id="LLJtuJldSDcOexRyhmXodq" \
     --api-key="$FIGMA_ACCESS_TOKEN" \
     --nodes="#root" \
-    --output="${REPO_ROOT}/crates/utils/gauge-test/data/gauge-test-doc"
+    --output="${REPO_ROOT}/utils/gauge-test/data/gauge-test-doc"

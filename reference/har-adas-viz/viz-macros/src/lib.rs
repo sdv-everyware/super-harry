@@ -1,4 +1,4 @@
-// Copyright (C) 2024 The Android Open Source Project
+// Copyright (C) 2026 The Android Open Source Project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,8 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::Span;
+
+pub(crate) mod helpers;
 use quote::{ToTokens, quote};
 use std::env;
 use std::fs;
@@ -173,7 +175,7 @@ pub fn shader_material_derive(input: TokenStream) -> TokenStream {
         let matched_uniform = glsl_uniforms.iter().find(|u| {
             u.name == *rust_name
                 || u.name == format!("u_{}", rust_name)
-                || u.name == format!("u_{}", to_camel_case(rust_name))
+                || u.name == format!("u_{}", helpers::to_camel_case(rust_name))
                 || u.name.to_lowercase() == rust_name.to_lowercase()
                 || u.name.to_lowercase() == format!("u_{}", rust_name).to_lowercase()
                 || u.name.to_lowercase() == format!("u{}", rust_name).to_lowercase()
@@ -273,7 +275,7 @@ pub fn shader_material_derive(input: TokenStream) -> TokenStream {
         let has_match = struct_fields.iter().any(|(rust_name, _, _)| {
             rust_name == &glsl_u.name
                 || format!("u_{}", rust_name) == glsl_u.name
-                || format!("u_{}", to_camel_case(rust_name)) == glsl_u.name
+                || format!("u_{}", helpers::to_camel_case(rust_name)) == glsl_u.name
                 || glsl_u.name.to_lowercase() == rust_name.to_lowercase()
                 || glsl_u.name.to_lowercase() == format!("u_{}", rust_name).to_lowercase()
                 || glsl_u.name.to_lowercase() == format!("u{}", rust_name).to_lowercase()
@@ -290,10 +292,19 @@ pub fn shader_material_derive(input: TokenStream) -> TokenStream {
         });
 
         if !has_match {
-            errors.push(syn::Error::new(
-                Span::call_site(),
-                format!("Error: Uniform '{}' declared in GLSL but missing from Rust struct. Please add '{}: {}' to the struct.", glsl_u.name, glsl_u.name.replace("u_", "").to_lowercase(), map_glsl_to_rust_type(&glsl_u.ty)),
-            ).to_compile_error());
+            errors.push(
+                syn::Error::new(
+                    Span::call_site(),
+                    format!(
+                        "Error: Uniform '{}' declared in GLSL but missing from Rust struct. \
+                     Please add '{}: {}' to the struct.",
+                        glsl_u.name,
+                        glsl_u.name.replace("u_", "").to_lowercase(),
+                        helpers::map_glsl_to_rust_type(&glsl_u.ty)
+                    ),
+                )
+                .to_compile_error(),
+            );
         }
     }
 
@@ -357,52 +368,4 @@ pub fn shader_material_derive(input: TokenStream) -> TokenStream {
     };
 
     expanded.into()
-}
-
-fn to_camel_case(s: &str) -> String {
-    let mut result = String::new();
-    let mut capitalize_next = true;
-    for c in s.chars() {
-        if c == '_' {
-            capitalize_next = true;
-        } else if capitalize_next {
-            result.push(c.to_ascii_uppercase());
-            capitalize_next = false;
-        } else {
-            result.push(c);
-        }
-    }
-    result
-}
-
-fn map_glsl_to_rust_type(glsl_ty: &str) -> &str {
-    match glsl_ty {
-        "float" => "f32",
-        "vec2" => "[f32; 2]",
-        "vec3" => "[f32; 3]",
-        "vec4" => "[f32; 4]",
-        "int" => "i32",
-        _ => "unknown",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_to_camel_case() {
-        assert_eq!(to_camel_case("test_case"), "TestCase");
-        assert_eq!(to_camel_case("test"), "Test");
-    }
-
-    #[test]
-    fn test_map_glsl_to_rust_type() {
-        assert_eq!(map_glsl_to_rust_type("float"), "f32");
-        assert_eq!(map_glsl_to_rust_type("vec2"), "[f32; 2]");
-        assert_eq!(map_glsl_to_rust_type("vec3"), "[f32; 3]");
-        assert_eq!(map_glsl_to_rust_type("vec4"), "[f32; 4]");
-        assert_eq!(map_glsl_to_rust_type("int"), "i32");
-        assert_eq!(map_glsl_to_rust_type("other"), "unknown");
-    }
 }

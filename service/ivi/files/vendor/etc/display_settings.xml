@@ -22,6 +22,7 @@
     <!-- Display settings for main display -->
     <display
         name="port:0"
+        forcedDensity="140"
         ignoreOrientationRequest="true" />
 
     <!-- Display settings for cluster -->

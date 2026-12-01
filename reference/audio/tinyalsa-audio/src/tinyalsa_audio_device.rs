@@ -45,6 +45,11 @@ impl TinyalsaPCMPointer {
     pub fn update(&mut self, pcm: *mut tinyalsa_rs::pcm) {
         self.0 = pcm;
     }
+
+    /// Returns whether the underlying PCM stream is currently open.
+    pub fn is_open(&self) -> bool {
+        !self.0.is_null()
+    }
 }
 
 /// FFI Pointers can never safely implement Send or Sync, so access should always

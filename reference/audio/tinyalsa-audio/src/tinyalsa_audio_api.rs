@@ -226,6 +226,9 @@ impl AudioApi<TinyalsaAudioDevice, TinyalsaFlushCompletionToken, TinyalsaPlaybac
 
     fn open_device(&self, audio_device: &AudioDevice<TinyalsaAudioDevice>) -> Result<(), Error> {
         let mut pcm = audio_device.platform_audio_device.pcm_pointer.lock()?;
+        if pcm.is_open() {
+            return Ok(());
+        }
         let mut flags = tinyalsa_rs::PCM_OUT | tinyalsa_rs::PCM_MMAP;
         if matches!(self.playback_mode, PlaybackMode::NonBlocking) {
             flags |= tinyalsa_rs::PCM_NONBLOCK;

@@ -23,18 +23,14 @@
 #![allow(clippy::large_enum_variant, clippy::needless_borrow, clippy::too_many_arguments)]
 
 pub mod vehicledata {
-    tonic::include_proto!("com.sdv.google.display_safety");
+    tonic::include_proto!("com.google.sdv.display_safety");
 }
 
 // Bring vehicledata into root so `super::` references in the grpc module work!
 pub use vehicledata::*;
 
-pub mod com_sdv_google_display_safety_grpc {
-    tonic::include_proto!("com.sdv.google.display_safety.grpc");
-}
-
-pub mod legacy_vehicledata {
-    tonic::include_proto!("har.vehicledata");
+pub mod com_google_sdv_display_safety_grpc {
+    tonic::include_proto!("com.google.sdv.display_safety.grpc");
 }
 
 pub mod driverui {

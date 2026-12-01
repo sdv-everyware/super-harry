@@ -21,19 +21,13 @@ rust_protobuf {
     name: "libhar_grpc_services",
     crate_name: "har_grpc_services",
     grpc_protos: [
-        "src/proto/vehicledata.proto",
         "src/proto/driverui.proto",
     ],
 
     source_stem: "generated_har_grpc_services",
-    vendor_available: true,
     product_available: true,
     host_supported: true,
     min_sdk_version: "29",
-    apex_available: [
-        "//apex_available:platform",
-        "//apex_available:anyapex",
-    ],
     arch: {
         riscv64: {
             enabled: false,
@@ -60,7 +54,6 @@ java_genrule {
         " --grpc-java_out=lite:$(genDir)/gen $(in) && " +
         " $(location soong_zip) -o $(out) -C $(genDir)/gen -D $(genDir)/gen",
     srcs: [
-        "src/proto/vehicledata.proto",
         "src/proto/driverui.proto",
         ":libprotobuf-internal-protos",
     ],
@@ -79,7 +72,6 @@ java_library {
         ],
     },
     srcs: [
-        "src/proto/vehicledata.proto",
         "src/proto/driverui.proto",
         ":hargrpcservice-grpc-java-stub-lite",
         ":libprotobuf-internal-protos",

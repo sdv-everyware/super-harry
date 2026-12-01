@@ -21,7 +21,8 @@ use crate::renderer::image;
 use crate::renderer::resources::Resources;
 use crate::renderer::shader_meta;
 use crate::renderer::utils::squoosh_transform_2_impeller_rowmatrix4;
-use har_types::Color;
+use har_graphics_types::Color;
+use har_graphics_types::ColorStop;
 use impeller::ColorSource;
 use impeller::ImpellerBlendMode;
 use impeller::ImpellerBlurStyle;
@@ -48,6 +49,68 @@ use squoosh::drawable::text::TextShadow;
 use squoosh::drawable::transform::AffineTransform;
 use squoosh::drawable::transform::Transform;
 
+fn prepare_gradient_stops(color_stops: &[ColorStop]) -> (Vec<ImpellerColor>, Vec<f32>) {
+    if color_stops.is_empty() {
+        return (vec![], vec![]);
+    }
+    if color_stops.len() == 1 {
+        let (r, g, b, a) = color_stops[0].color.as_f32_tuple();
+        let final_a = a * color_stops[0].opacity;
+        let color: ImpellerColor = (r, g, b, final_a).into();
+        return (vec![color, color], vec![0.0, 1.0]);
+    }
+
+    let mut out_colors = Vec::new();
+    let mut out_stops = Vec::new();
+
+    const STEPS_PER_SEGMENT: usize = 16;
+
+    for i in 0..color_stops.len() - 1 {
+        let cs1 = &color_stops[i];
+        let cs2 = &color_stops[i + 1];
+
+        let (r1, g1, b1, a1) = cs1.color.as_f32_tuple();
+        let final_a1 = a1 * cs1.opacity;
+
+        let (r2, g2, b2, a2) = cs2.color.as_f32_tuple();
+        let final_a2 = a2 * cs2.opacity;
+
+        let pos1 = cs1.position;
+        let pos2 = cs2.position;
+
+        // If stops are coincident (hard edge) or alpha is constant across the segment,
+        // straight-space interpolation is identical to linear GPU interpolation,
+        // so skip resampling.
+        if (pos2 - pos1).abs() < 1e-6 || (final_a1 - final_a2).abs() < 1e-6 {
+            out_colors.push((r1, g1, b1, final_a1).into());
+            out_stops.push(pos1);
+            if i == color_stops.len() - 2 {
+                out_colors.push((r2, g2, b2, final_a2).into());
+                out_stops.push(pos2);
+            }
+            continue;
+        }
+
+        let num_steps =
+            if i == color_stops.len() - 2 { STEPS_PER_SEGMENT + 1 } else { STEPS_PER_SEGMENT };
+
+        for step in 0..num_steps {
+            let t = step as f32 / STEPS_PER_SEGMENT as f32;
+            let pos = pos1 + t * (pos2 - pos1);
+
+            let r = r1 + t * (r2 - r1);
+            let g = g1 + t * (g2 - g1);
+            let b = b1 + t * (b2 - b1);
+            let a = final_a1 + t * (final_a2 - final_a1);
+
+            out_colors.push((r, g, b, a).into());
+            out_stops.push(pos);
+        }
+    }
+
+    (out_colors, out_stops)
+}
+
 /// Create a paint that will be used to paint (typically fill) a background.
 /// The paints returned by this method are also sometimes used to fill
 /// "stroke" like fill areas.
@@ -68,16 +131,17 @@ pub fn to_bg_paint(
     }
 
     match bg {
-        Background::Solid(color) => Some({
+        Background::Solid { color, opacity: solid_opacity } => Some({
             // Color shouldn't be missing. Resolve to hot pink if it is.
             let mut color: ImpellerColor = color.as_f32_tuple().into();
-            color.alpha *= opacity;
+            color.alpha *= opacity * solid_opacity;
             log::trace!(
-                "Paint color r:{} g:{} b:{} a:{}",
+                "Solid paint color r:{} g:{} b:{} a:{} (node opacity: {})",
                 color.red,
                 color.green,
                 color.blue,
-                color.alpha
+                color.alpha,
+                opacity
             );
             paint.set_color(&color);
             paint
@@ -92,17 +156,17 @@ pub fn to_bg_paint(
                 None
             } else {
                 Some({
-                    let start_point =
-                        ImpellerPoint { x: rect.width * start_x, y: rect.height * start_y };
-                    let end_point = ImpellerPoint { x: rect.width * end_x, y: rect.height * end_y };
+                    let start_point = ImpellerPoint {
+                        x: rect.x + rect.width * start_x,
+                        y: rect.y + rect.height * start_y,
+                    };
+                    let end_point = ImpellerPoint {
+                        x: rect.x + rect.width * end_x,
+                        y: rect.y + rect.height * end_y,
+                    };
 
-                    let colors = color_stops
-                        .iter()
-                        .map(|cs| cs.color.as_f32_tuple())
-                        .map(Into::into)
-                        .collect::<Vec<_>>();
-                    let stops = color_stops.iter().map(|cs| cs.position).collect::<Vec<_>>();
-                    let stop_count = color_stops.len() as u32;
+                    let (colors, stops) = prepare_gradient_stops(color_stops);
+                    let stop_count = colors.len() as u32;
 
                     let color_source = ColorSource::create_linear_gradient(
                         &start_point,
@@ -114,13 +178,13 @@ pub fn to_bg_paint(
                         None,
                     );
                     paint.set_color_source(&color_source);
-                    let alpha = ImpellerColor::from_rgba(0.0, 0.0, 0.0, opacity);
+                    let alpha = ImpellerColor::from_rgba(1.0, 1.0, 1.0, opacity);
                     paint.set_color(&alpha);
                     paint
                 })
             }
         }
-        // angle is angle clockwise in radians from striaght up.
+        // angle is angle clockwise in radians from straight up.
         // Center_x, Center_y are [0, 1.0] coordinates within bounding rect
         // Radius (x, y) are [0, 1.0] portions of width, height, respectively.
         Background::RadialGradient {
@@ -149,17 +213,11 @@ pub fn to_bg_paint(
                     color_stops.len()
                 );
                 Some({
-                    let colors = color_stops
-                        .iter()
-                        .map(|cs| cs.color.as_f32_tuple())
-                        .map(Into::into)
-                        .collect::<Vec<_>>();
-                    let stops = color_stops.iter().map(|cs| cs.position).collect::<Vec<_>>();
-                    let stop_count = color_stops.len() as u32;
+                    let (colors, stops) = prepare_gradient_stops(color_stops);
+                    let stop_count = colors.len() as u32;
 
                     // NOTE: the radius of the radial gradient is calculated as if it's a point
-                    // along
-                    // an ellipse.
+                    // along an ellipse.
                     // The FRAC_1_SQRT_2 factors are due to taking the point at 45 degrees
                     // (cos(45) and sin(45) = sqrt(2)/2))
                     let point_along_ellipse_x = rect.width * std::f32::consts::FRAC_1_SQRT_2;
@@ -173,8 +231,8 @@ pub fn to_bg_paint(
                     let scale = Transform::make_scale(*radius_x, *radius_y, 1.0);
                     let rotate = Transform::make_rotate_z(*angle);
                     let translate = Transform::make_translate(
-                        center_x * rect.width,
-                        center_y * rect.height,
+                        rect.x + center_x * rect.width,
+                        rect.y + center_y * rect.height,
                         0.0,
                     );
                     let transform = scale * rotate * translate;
@@ -190,7 +248,7 @@ pub fn to_bg_paint(
                         ImpellerTileMode::kImpellerTileModeClamp,
                         Some(&transform),
                     );
-                    paint.set_color(&ImpellerColor::from_rgba(0.0, 0.0, 0.0, opacity));
+                    paint.set_color(&ImpellerColor::from_rgba(1.0, 1.0, 1.0, opacity));
                     paint.set_color_source(&color_source);
                     paint
                 })
@@ -376,7 +434,7 @@ pub fn to_bg_paint(
                     Some(&transform),
                 ));
 
-                paint.set_color(&ImpellerColor::from_rgba(0.0, 0.0, 0.0, opacity));
+                paint.set_color(&ImpellerColor::from_rgba(1.0, 1.0, 1.0, opacity));
 
                 paint
             })
@@ -392,13 +450,8 @@ pub fn to_bg_paint(
                 None
             } else {
                 Some({
-                    let colors = color_stops
-                        .iter()
-                        .map(|cs| cs.color.as_f32_tuple())
-                        .map(Into::into)
-                        .collect::<Vec<_>>();
-                    let stops = color_stops.iter().map(|cs| cs.position).collect::<Vec<_>>();
-                    let stop_count = color_stops.len() as u32;
+                    let (colors, stops) = prepare_gradient_stops(color_stops);
+                    let stop_count = colors.len() as u32;
 
                     let center = impeller::ImpellerPoint { x: 0.0, y: 0.0 };
 
@@ -430,7 +483,7 @@ pub fn to_bg_paint(
                         Some(&transform),
                     );
                     paint.set_color_source(&color_source);
-                    let color = impeller::ImpellerColor::from_rgba(0.0, 0.0, 0.0, opacity);
+                    let color = impeller::ImpellerColor::from_rgba(1.0, 1.0, 1.0, opacity);
                     paint.set_color(&color);
                     paint
                 })
@@ -664,7 +717,7 @@ pub fn to_shader_paint(
 mod tests {
     use super::*;
     use crate::renderer::resources::Resources;
-    use har_types::Color;
+    use har_graphics_types::Color;
     use impeller::{ImpellerBlendMode, ImpellerRect};
     use squoosh::drawable::style::{Background, BlendMode, BoxShadow, ShadowStyle, StrokeAlign};
 
@@ -741,7 +794,8 @@ mod tests {
 
     #[test]
     fn test_to_bg_paint_solid() {
-        let bg = Background::Solid(Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 });
+        let bg =
+            Background::Solid { color: Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }, opacity: 1.0 };
         let rect = ImpellerRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
         let resources = Resources::new();
         let blend_mode = BlendMode::Normal;
@@ -770,5 +824,123 @@ mod tests {
 
         let paint = to_bg_paint(&bg, &rect, &resources, &blend_mode, 1.0);
         assert!(paint.is_none());
+    }
+
+    #[test]
+    fn test_to_bg_paint_radial_gradient_circular() {
+        let bg = Background::RadialGradient {
+            center_x: 0.5,
+            center_y: 0.5,
+            angle: 0.0,
+            radius_x: 0.5,
+            radius_y: 0.5,
+            color_stops: vec![
+                ColorStop {
+                    position: 0.0,
+                    color: Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+                    opacity: 1.0,
+                },
+                ColorStop {
+                    position: 1.0,
+                    color: Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 },
+                    opacity: 1.0,
+                },
+            ],
+        };
+        let rect = ImpellerRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
+        let resources = Resources::new();
+        let blend_mode = BlendMode::Normal;
+
+        let paint = to_bg_paint(&bg, &rect, &resources, &blend_mode, 1.0);
+        assert!(paint.is_some());
+    }
+
+    #[test]
+    fn test_to_bg_paint_radial_gradient_elliptical_radii() {
+        let bg = Background::RadialGradient {
+            center_x: 0.5,
+            center_y: 0.5,
+            angle: 0.0,
+            radius_x: 0.5,
+            radius_y: 0.25,
+            color_stops: vec![
+                ColorStop {
+                    position: 0.0,
+                    color: Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+                    opacity: 1.0,
+                },
+                ColorStop {
+                    position: 1.0,
+                    color: Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 },
+                    opacity: 1.0,
+                },
+            ],
+        };
+        let rect = ImpellerRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
+        let resources = Resources::new();
+        let blend_mode = BlendMode::Normal;
+
+        let paint = to_bg_paint(&bg, &rect, &resources, &blend_mode, 1.0);
+        assert!(paint.is_some());
+    }
+
+    #[test]
+    fn test_to_bg_paint_radial_gradient_elliptical_non_square() {
+        let bg = Background::RadialGradient {
+            center_x: 0.5,
+            center_y: 0.5,
+            angle: 0.0,
+            radius_x: 0.5,
+            radius_y: 0.5,
+            color_stops: vec![
+                ColorStop {
+                    position: 0.0,
+                    color: Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+                    opacity: 1.0,
+                },
+                ColorStop {
+                    position: 1.0,
+                    color: Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 },
+                    opacity: 1.0,
+                },
+            ],
+        };
+        // Non-square rect (200x100) causes rx_pixels (100) != ry_pixels (50),
+        // triggering elliptical transform
+        let rect = ImpellerRect { x: 0.0, y: 0.0, width: 200.0, height: 100.0 };
+        let resources = Resources::new();
+        let blend_mode = BlendMode::Normal;
+
+        let paint = to_bg_paint(&bg, &rect, &resources, &blend_mode, 1.0);
+        assert!(paint.is_some());
+    }
+
+    #[test]
+    fn test_to_bg_paint_radial_gradient_rotated() {
+        let bg = Background::RadialGradient {
+            center_x: 0.5,
+            center_y: 0.5,
+            angle: std::f32::consts::FRAC_PI_4,
+            radius_x: 0.5,
+            radius_y: 0.25,
+            color_stops: vec![
+                ColorStop {
+                    position: 0.0,
+                    color: Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+                    opacity: 1.0,
+                },
+                ColorStop {
+                    position: 1.0,
+                    color: Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 },
+                    opacity: 1.0,
+                },
+            ],
+        };
+        let rect = ImpellerRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
+        let resources = Resources::new();
+        let blend_mode = BlendMode::Normal;
+
+        let paint = to_bg_paint(&bg, &rect, &resources, &blend_mode, 1.0);
+        assert!(paint.is_some());
     }
 }

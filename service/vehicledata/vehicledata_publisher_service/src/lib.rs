@@ -38,13 +38,14 @@ use log::info;
 use oem_harry_vehicle_messages_catalog_v1::vehicle_tire::TirePressure;
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::CurrentGear;
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::EngineRpm;
+use oem_harry_vehicle_messages_catalog_v1::vehicledata::RangeRemaining;
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::TellTaleStatus;
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::VehicleSpeed;
 use sdv::mw::clientlib::publish::IntoPublisherAttributes;
 use sdv::mw::Communicate;
 use sdv::mw::Publisher;
 use sdv::status::SdvStatus;
-use sdv_mw_rs_com_sdv_google_display_safety_har_sdv_vehicle_data_publisher::PublisherDescriptors;
+use sdv_mw_rs_com_google_sdv_display_safety_har_sdv_vehicle_data_publisher::PublisherDescriptors;
 use tracing::instrument;
 
 use std::sync::Arc;
@@ -77,6 +78,9 @@ pub struct HarryVehicleDataPublishers {
     pub(crate) gear_map: std::collections::HashMap<String, Arc<Mutex<Publisher<CurrentGear>>>>,
     /// Single engine RPM publisher, mapped by topic name string.
     pub(crate) engine_rpm_map: std::collections::HashMap<String, Arc<Mutex<Publisher<EngineRpm>>>>,
+    /// Single EV status publisher, mapped by topic name string.
+    pub(crate) range_remaining_map:
+        std::collections::HashMap<String, Arc<Mutex<Publisher<RangeRemaining>>>>,
 }
 
 fn get_topic_name<Proto: protobuf::Message>(
@@ -131,6 +135,22 @@ impl HarryVehicleDataPublishers {
         let topic = get_topic_name(PublisherDescriptors::<EngineRpm>::ENGINE_RPM);
         if let Some(publisher) = self.engine_rpm_map.get(&topic) {
             Self::publish_locked(publisher.clone(), rpm).await;
+        }
+    }
+
+    /// Publishes a remaining range update to the given topic.
+    pub async fn range_remaining_publish(&self, topic: String, range_remaining: RangeRemaining) {
+        if let Some(publisher) = self.range_remaining_map.get(&topic) {
+            Self::publish_locked(publisher.clone(), range_remaining).await;
+        } else {
+            // Also check using the descriptor name in case it's passed differently
+            let default_topic =
+                get_topic_name(PublisherDescriptors::<RangeRemaining>::RANGE_REMAINING);
+            if let Some(publisher) = self.range_remaining_map.get(&default_topic) {
+                Self::publish_locked(publisher.clone(), range_remaining).await;
+            } else {
+                log::warn!("No EV status publisher found for topic: {}", topic);
+            }
         }
     }
 
@@ -283,6 +303,18 @@ impl AsyncServiceBundleLauncher for HarSdvVehicleDataPublisher {
             PublisherDescriptors::<TellTaleStatus>::EMERGENCY_LIGHT,
         )
         .await?;
+        Self::map_publisher(
+            &mut telltale_map,
+            self.comms.as_ref(),
+            PublisherDescriptors::<TellTaleStatus>::OPEN_DOORS,
+        )
+        .await?;
+        Self::map_publisher(
+            &mut telltale_map,
+            self.comms.as_ref(),
+            PublisherDescriptors::<TellTaleStatus>::OPEN_TRUNK,
+        )
+        .await?;
 
         let mut speed_map = std::collections::HashMap::new();
         Self::map_publisher(
@@ -352,12 +384,21 @@ impl AsyncServiceBundleLauncher for HarSdvVehicleDataPublisher {
         )
         .await?;
 
+        let mut range_remaining_map = std::collections::HashMap::new();
+        Self::map_publisher(
+            &mut range_remaining_map,
+            self.comms.as_ref(),
+            PublisherDescriptors::<RangeRemaining>::RANGE_REMAINING,
+        )
+        .await?;
+
         let publishers = HarryVehicleDataPublishers {
             telltale_map,
             speed_map,
             tire_pressure_map,
             gear_map,
             engine_rpm_map,
+            range_remaining_map,
         };
 
         info!("HAR-SDV Vehicle data publisher GRPC server is starting.");

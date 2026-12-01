@@ -25,6 +25,7 @@ use crate::driver_ui::{
     LocaleUpdateRequest, LocaleUpdateResponse,
 };
 use crate::vehicle_data::PublishVehicleDataRequest;
+use std::sync::Arc;
 
 /// Contains driver UI data structures.
 pub mod driver_ui;
@@ -94,4 +95,68 @@ pub trait DebugCallback {
         &self,
         request: debug::SetDebugOutlinesRequest,
     ) -> Result<debug::DebugResponse, String>;
+}
+
+impl VehicleDataCallback for Arc<dyn DataCallback + Send + Sync> {
+    fn publish_vehicle_data(&self, request: PublishVehicleDataRequest) -> Result<(), String> {
+        (**self).publish_vehicle_data(request)
+    }
+}
+
+impl DriverUiCallback for Arc<dyn DataCallback + Send + Sync> {
+    fn heartbeat(&self, request: HeartbeatRequest) -> Result<HeartbeatResponse, String> {
+        (**self).heartbeat(request)
+    }
+
+    fn document_switched(
+        &self,
+        request: DocumentSwitchedRequest,
+    ) -> Result<DocumentSwitchedResponse, String> {
+        (**self).document_switched(request)
+    }
+
+    fn document_updated(
+        &self,
+        request: DocumentUpdatedRequest,
+    ) -> Result<DocumentUpdatedResponse, String> {
+        (**self).document_updated(request)
+    }
+
+    fn design_token_update(
+        &self,
+        request: DesignTokenUpdateRequest,
+    ) -> Result<DesignTokenUpdateResponse, String> {
+        (**self).design_token_update(request)
+    }
+
+    fn locale_update(&self, request: LocaleUpdateRequest) -> Result<LocaleUpdateResponse, String> {
+        (**self).locale_update(request)
+    }
+
+    fn change_variant(
+        &self,
+        request: ChangeVariantRequest,
+    ) -> Result<ChangeVariantResponse, String> {
+        (**self).change_variant(request)
+    }
+
+    fn change_container_configuration(
+        &self,
+        request: ChangeContainerConfigurationRequest,
+    ) -> Result<ChangeContainerConfigurationResponse, String> {
+        (**self).change_container_configuration(request)
+    }
+}
+
+impl DebugCallback for Arc<dyn DataCallback + Send + Sync> {
+    fn move_buggy(&self, request: debug::MoveBuggyRequest) -> Result<debug::DebugResponse, String> {
+        (**self).move_buggy(request)
+    }
+
+    fn set_debug_outlines(
+        &self,
+        request: debug::SetDebugOutlinesRequest,
+    ) -> Result<debug::DebugResponse, String> {
+        (**self).set_debug_outlines(request)
+    }
 }

@@ -36,8 +36,8 @@ use log::warn;
 #[cfg(feature = "health-monitoring")]
 pub fn start_audio_health_checker<
     PlatformAudioDevice: BaseAudioDevice + Debug + Send + Sync,
-    PlatformFlushCompletionToken: Debug,
-    PlatformPlaybackMetadata: PlaybackMetadata + Debug,
+    PlatformFlushCompletionToken: Debug + 'static,
+    PlatformPlaybackMetadata: PlaybackMetadata + Debug + 'static,
     PerformanceMonitor: HarPerformanceMonitor + 'static,
     PlatformPlaybackMetadataProvider: PlaybackMetadataProvider<PlatformPlaybackMetadata>,
 >(
@@ -73,7 +73,11 @@ pub fn start_audio_health_checker<
                             previous_not_healthy_result.get(&audio_device_id)
                         {
                             if previous_result == &health_check_result {
-                                debug!("Audio Device {:?} logged previous health issues, no new issues detected.", audio_device_id);
+                                debug!(
+                                    "Audio Device {:?} logged previous health issues, no new \
+                                     issues detected.",
+                                    audio_device_id
+                                );
                                 continue;
                             }
                         }

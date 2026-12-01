@@ -120,6 +120,19 @@ pub struct DocumentUpdatedResponse {
     pub status: DocumentUpdatedResponseStatus,
 }
 
+/// Represents a color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct Color {
+    /// Red value.
+    pub r: u32,
+    /// Green value.
+    pub g: u32,
+    /// Blue value.
+    pub b: u32,
+    /// Alpha value.
+    pub a: u32,
+}
+
 /// The design token update request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DesignTokenUpdateRequest {
@@ -127,6 +140,8 @@ pub struct DesignTokenUpdateRequest {
     pub theme: String,
     /// The variable mode to use.
     pub variable_mode: String,
+    /// Color tokens map.
+    pub color_tokens: std::collections::HashMap<String, Color>,
 }
 
 /// The design token update response.
@@ -151,6 +166,8 @@ pub struct ChangeVariantRequest {
     pub node_id: String,
     /// The variant spec.
     pub variant_spec: String,
+    /// The animation name.
+    pub animation_name: Option<String>,
 }
 
 /// The status of the change variant response.

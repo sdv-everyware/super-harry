@@ -32,7 +32,7 @@ use har_monitoring::performance_logger::{
 use har_platform_api::looper::{DisplayId, Looper, LooperOptions};
 use harry::reducer::{Actions, DefaultReducer, InputDispatcherCallback};
 
-use crate::images::load_images;
+use crate::images::{load_images, LoadedResource};
 
 use customizations::AnimationSpec;
 use customizations::ImageContentData;
@@ -92,8 +92,10 @@ fn main() {
     #[cfg(feature = "harry-tracing")]
     harry_app_platform_specific::init_tracing().expect("Unable to initialize tracing");
     har_log::init_logger("gui-playground-app");
-    let performance_monitor =
-        Arc::new(DefaultPerformanceMonitor::new().expect("Error creating performance monitor."));
+    let performance_monitor = Arc::new(
+        DefaultPerformanceMonitor::new(harry_test_log::TestHarnessLogger::new(false))
+            .expect("Error creating performance monitor."),
+    );
 
     let args = config::get_commandline_args();
 
@@ -112,20 +114,7 @@ fn main() {
 
     let image_map_loaded = load_images(args.data_path.as_str()).expect("Failed to load images");
     let mut resource_manager = ImpellerResourceManager::new();
-    let mut image_map = HashMap::new();
-
-    for (key, loaded_image) in image_map_loaded {
-        if let Ok(token) = resource_manager.add_resource(RawImageData::new(
-            loaded_image.0.as_bytes().to_vec(),
-            loaded_image.0.width(),
-            loaded_image.0.height(),
-        )) {
-            image_map.insert(
-                key,
-                ImageContentData::new(token, loaded_image.0.width(), loaded_image.0.height()),
-            );
-        }
-    }
+    let image_map = map_loaded_images(image_map_loaded, &mut resource_manager);
 
     let ui_model = UiModel::new(display_root_node_map, image_map);
     let (actions_tx, actions_rx) = channel();
@@ -161,7 +150,7 @@ fn main() {
 
     let renderers =
         displays.iter().map(|display| Renderer::DisplayId(display.id.get_raw_id())).collect();
-    let mut looper = create_looper(&displays, resource_manager);
+    let mut looper = create_looper(&displays, resource_manager, actions_tx.clone());
 
     let (cancellation_tx, cancellation_rx) = mpsc::channel();
 
@@ -185,6 +174,10 @@ fn main() {
     actions
         .send(Actions::CustomAction(PlaygroundAction::StartScene(Scene::BeforeWelcome)))
         .expect("Cannot send initial welcome action");
+
+    actions
+        .send(Actions::CustomAction(PlaygroundAction::SwitchGear(Gear::P)))
+        .expect("Cannot send initial gear action");
 
     // Start monitoring the document loading process and exit the app if it failed.
     let _document_load_response_monitor = ResponseMonitorThread::new(
@@ -272,9 +265,10 @@ fn main() {
 }
 
 #[tracing::instrument(skip_all)]
-fn create_looper(
+fn create_looper<ActionType: 'static + Send>(
     displays: &[Display],
     resource_manager: ImpellerResourceManager,
+    actions_tx: Sender<Actions<ActionType>>,
 ) -> impl Looper<ResourceManager> {
     let looper_options: Vec<LooperOptions> = displays
         .iter()
@@ -295,6 +289,7 @@ fn create_looper(
     let mut looper = harry_app_platform_specific::create_looper(
         first_options,
         ResourceManager::new(resource_manager),
+        harry::reducer::create_on_frame_complete_listener(actions_tx),
     )
     .expect("Cannot initialize renderer");
     // Add any additional configured displays.
@@ -340,5 +335,200 @@ fn init_reducer(
         args.default_animation_spec,
         Some(args.performance_monitor),
         Some(layout_helper_manager),
+        2, // render_ahead_budget
     )
+}
+
+fn map_loaded_images(
+    image_map_loaded: HashMap<String, LoadedResource>,
+    resource_manager: &mut ImpellerResourceManager,
+) -> HashMap<String, ImageContentData> {
+    let mut image_map = HashMap::new();
+
+    let (rasters, vectors): (Vec<_>, Vec<_>) = image_map_loaded
+        .into_iter()
+        .partition(|(_, resource)| matches!(resource, LoadedResource::Raster(_)));
+
+    for (key, resource) in rasters {
+        if let LoadedResource::Raster(img) = resource {
+            if let Ok(token) = resource_manager.add_resource(RawImageData::new(
+                img.as_bytes().to_vec(),
+                img.width(),
+                img.height(),
+            )) {
+                image_map.insert(key, ImageContentData::new(token, img.width(), img.height()));
+            }
+        }
+    }
+
+    for (key, resource) in vectors {
+        if let LoadedResource::Vector(vector_image) = resource {
+            // TODO(b/536029311): Casting to u32 here might lose precision for SVG assets
+            // designed with fractional dimensions.
+            let width = vector_image.width as u32;
+            let height = vector_image.height as u32;
+            if let Ok(token) = resource_manager.add_vector_resource(vector_image) {
+                let content_data = ImageContentData::new(token, width, height);
+                image_map.insert(key.clone(), content_data.clone());
+                if let Some(stem) = key.strip_suffix(".svg") {
+                    let png_key = format!("{}.png", stem);
+                    if image_map.contains_key(&png_key) {
+                        image_map.insert(png_key, content_data.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    image_map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::images::LoadedResource;
+    use har_graphics_types::VectorImage;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_map_loaded_images_svg_mapping_and_overwriting() {
+        let mut resource_manager = ImpellerResourceManager::new();
+
+        // 1. Create a dummy raster image (foo.png)
+        let dummy_png = image::DynamicImage::ImageRgb8(image::RgbImage::new(10, 20));
+
+        // 2. Create a dummy vector image (foo.svg)
+        let dummy_svg = VectorImage { width: 30.0, height: 40.0, elements: vec![] };
+
+        // 3. Put them into a loaded map
+        let mut image_map_loaded = HashMap::new();
+        image_map_loaded.insert("foo.png".to_string(), LoadedResource::Raster(dummy_png));
+        image_map_loaded.insert("foo.svg".to_string(), LoadedResource::Vector(dummy_svg));
+
+        // 4. Map them
+        let image_map = map_loaded_images(image_map_loaded, &mut resource_manager);
+
+        // 5. Verify results:
+        // - "foo.svg" exists
+        // - "foo.png" exists
+        // - Both "foo.svg" and "foo.png" map to the SAME Vector resource token, NOT the raster one!
+        // The width and height of both should be the vector's width and height (30 and 40).
+        let svg_data = image_map.get("foo.svg").expect("foo.svg missing");
+        let png_data = image_map.get("foo.png").expect("foo.png missing");
+
+        assert_eq!(svg_data.width, 30);
+        assert_eq!(svg_data.height, 40);
+        assert_eq!(png_data.width, 30);
+        assert_eq!(png_data.height, 40);
+
+        assert_eq!(svg_data.id, png_data.id);
+
+        // Ensure the token corresponds to a Vector resource in the resource manager
+        let resource = resource_manager
+            .get_resource(svg_data.id)
+            .expect("Resource token not found in manager");
+        assert!(matches!(resource, har_graphics_types::Resource::Vector(_)));
+    }
+
+    #[test]
+    fn test_map_loaded_images_determinism() {
+        // We will construct the inputs in all possible permutations of order
+        // and verify that the output image_map is identical.
+
+        let inputs = vec![
+            (
+                "foo.png".to_string(),
+                LoadedResource::Raster(image::DynamicImage::ImageRgb8(image::RgbImage::new(
+                    10, 20,
+                ))),
+            ),
+            (
+                "foo.svg".to_string(),
+                LoadedResource::Vector(VectorImage { width: 30.0, height: 40.0, elements: vec![] }),
+            ),
+            (
+                "bar.png".to_string(),
+                LoadedResource::Raster(image::DynamicImage::ImageRgb8(image::RgbImage::new(
+                    50, 60,
+                ))),
+            ),
+        ];
+
+        // Helper to generate all permutations of indices
+        fn permute<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+            if items.is_empty() {
+                return vec![vec![]];
+            }
+            let mut result = Vec::new();
+            for i in 0..items.len() {
+                let mut remaining = items.to_vec();
+                let current = remaining.remove(i);
+                for p in permute(&remaining) {
+                    let mut perm = vec![current.clone()];
+                    perm.extend(p);
+                    result.push(perm);
+                }
+            }
+            result
+        }
+
+        let permutations = permute(&inputs);
+        assert_eq!(permutations.len(), 6);
+
+        let mut expected_map: Option<HashMap<String, ImageContentData>> = None;
+
+        for perm in permutations {
+            let mut resource_manager = ImpellerResourceManager::new();
+            let mut image_map_loaded = HashMap::new();
+            for (key, resource) in perm {
+                image_map_loaded.insert(key, resource);
+            }
+
+            let image_map = map_loaded_images(image_map_loaded, &mut resource_manager);
+
+            // Verify basic expectations for each run
+            assert!(image_map.contains_key("foo.png"));
+            assert!(image_map.contains_key("foo.svg"));
+            assert!(image_map.contains_key("bar.png"));
+
+            let foo_svg = image_map.get("foo.svg").unwrap();
+            let foo_png = image_map.get("foo.png").unwrap();
+            let bar_png = image_map.get("bar.png").unwrap();
+
+            // foo.png must be overwritten by foo.svg (width 30, height 40)
+            assert_eq!(foo_svg.width, 30);
+            assert_eq!(foo_svg.height, 40);
+            assert_eq!(foo_png.width, 30);
+            assert_eq!(foo_png.height, 40);
+            assert_eq!(foo_svg.id, foo_png.id);
+
+            // bar.png must remain raster (width 50, height 60)
+            assert_eq!(bar_png.width, 50);
+            assert_eq!(bar_png.height, 60);
+
+            // Compare maps (we can't direct assert_eq the maps because tokens
+            // are created in different ResourceManagers, but we can assert
+            // their structure and relationship)
+            if let Some(ref expected) = expected_map {
+                // Ensure structure matches
+                assert_eq!(image_map.len(), expected.len());
+                for (k, val) in &image_map {
+                    let exp_val = expected.get(k).unwrap();
+                    assert_eq!(val.width, exp_val.width);
+                    assert_eq!(val.height, exp_val.height);
+                }
+
+                // Ensure relative token identity matches
+                let expected_foo_svg = expected.get("foo.svg").unwrap();
+                let expected_foo_png = expected.get("foo.png").unwrap();
+                let expected_bar_png = expected.get("bar.png").unwrap();
+
+                assert_eq!(foo_svg.id == foo_png.id, expected_foo_svg.id == expected_foo_png.id);
+                assert_ne!(foo_svg.id, bar_png.id);
+                assert_ne!(expected_foo_svg.id, expected_bar_png.id);
+            } else {
+                expected_map = Some(image_map);
+            }
+        }
+    }
 }

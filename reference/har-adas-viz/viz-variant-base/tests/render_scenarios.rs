@@ -32,7 +32,8 @@ use viz_variant_base::{
 
 mod common;
 use common::{
-    create_headless_renderer, get_ego_model, get_other_car_model, get_traffic_light_red_model,
+    create_headless_renderer, get_adas_asset_base, get_ego_model, get_other_car_model,
+    get_traffic_light_red_model,
 };
 
 fn compare_images(actual: &[u8], expected_path: &Path, width: u32, height: u32) -> bool {
@@ -84,11 +85,10 @@ fn main() {
 
     renderer.viewport(width, height);
 
-    let base = Path::new("../../");
+    let base = get_adas_asset_base();
     let models = renderer
         .load_model_collection(io::BufReader::new(
-            File::open(base.join("resources/run/road_scene/visualization.modelcollection"))
-                .unwrap(),
+            File::open(base.join("run/road_scene/visualization.modelcollection")).unwrap(),
         ))
         .unwrap();
 
@@ -352,7 +352,13 @@ fn main() {
             _ => {}
         }
 
-        update_assets(&mut assets, &mut renderer, &front_parking_sensors, &rear_parking_sensors);
+        update_assets(
+            &mut assets,
+            &mut renderer,
+            &front_parking_sensors,
+            &rear_parking_sensors,
+            0.0,
+        );
 
         let mut frame_context = viz_framework::frame::FrameContext::new();
         frame_context.begin_frame();

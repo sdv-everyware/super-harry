@@ -17,7 +17,7 @@ use oem_signals_reference::models::adas::{CarVizObjectTrackingState, CarVizObjec
 use oem_signals_reference::models::core::Blindspots;
 use oem_signals_reference::FilteredVehicleSignals;
 use std::time::Duration;
-use viz_framework::Color;
+use viz_framework::{Color, Spring};
 
 use super::{
     ego_customizations::EgoCustomizations, lane_highlight::LaneHighlightMaterial,
@@ -61,6 +61,8 @@ pub struct VisualizationState {
     /// should be displayed.
     pub lateral_control_indicator_settings:
         lateral_control_indicator::LateralControlIndicatorSettings,
+    /// Springs controlling the animation of the 6 doors (fl, fr, rl, rr, hood, trunk).
+    pub door_springs: [Spring; 6],
 }
 
 impl VisualizationAssets {
@@ -85,6 +87,7 @@ impl VisualizationState {
             ego_model_info,
             lateral_control_indicator_settings:
                 lateral_control_indicator::LateralControlIndicatorSettings::default(),
+            door_springs: [Spring::new(0.0, 400.0, 40.0); 6],
         }
     }
 }
@@ -96,8 +99,9 @@ pub fn update_assets(
     renderer: &mut Renderer,
     front_parking_sensors: &[f32],
     rear_parking_sensors: &[f32],
+    dt: f32,
 ) {
-    assets.parking_spline.evaluate(renderer, front_parking_sensors, rear_parking_sensors);
+    assets.parking_spline.evaluate(renderer, front_parking_sensors, rear_parking_sensors, dt);
 }
 
 /// The core visualization command generator. Translates raw `FilteredVehicleSignals`
@@ -121,6 +125,22 @@ pub fn visualization_function<'a>(
     state.wheel_rotation_angle = (state.wheel_rotation_angle
         + (signals.speed.min(MAX_VELOCITY) * dt * 180.0 / SCALE_FACTOR))
         % 360.0;
+
+    // Update door springs
+    let signals_doors = [
+        signals.body_state.door_state_driver,
+        signals.body_state.door_state_passenger,
+        signals.body_state.door_state_rl,
+        signals.body_state.door_state_rr,
+        signals.body_state.door_state_front_trunk,
+        signals.body_state.door_state_rear_trunk,
+    ];
+
+    let animation_duration = Duration::from_secs_f32(dt);
+    for i in 0..6 {
+        state.door_springs[i].set_target(if signals_doors[i].is_open() { 1.0 } else { 0.0 });
+        state.door_springs[i].update(animation_duration);
+    }
 
     // 2. Generate commands
     frame.clear(state.background_color);
@@ -247,6 +267,14 @@ pub fn visualization_function<'a>(
     let model_width = ego_bounds.max[0] - ego_bounds.min[0];
     let ego_scale = desired_width / model_width;
     let ego_center_x = -(ego_bounds.max[0] + ego_bounds.min[0]) / 2.0;
+    state.ego_customizations.door_opening = [
+        state.door_springs[0].value,
+        state.door_springs[1].value,
+        state.door_springs[2].value,
+        state.door_springs[3].value,
+        state.door_springs[4].value,
+        state.door_springs[5].value,
+    ];
 
     let (paint_customizations, node_customizations) =
         state.ego_customizations.compute(state.wheel_rotation_angle, state.time_elapsed);

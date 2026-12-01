@@ -17,7 +17,9 @@
 use crate::drawable::drawable::Drawable;
 use crate::drawable::style_bindings::VariableBinding;
 use crate::drawable::style_override::StyleOverride;
+use customizations::AnimationOverride;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Represents overrides applied to a component instance.
 ///
@@ -30,6 +32,11 @@ pub struct SquooshComponentOverrides {
     pub drawable: Option<Drawable>,
     /// Variable bindings associated with these overrides.
     pub variable_bindings: Vec<VariableBinding>,
+    /// Custom keyframe animation timelines extracted from this component override.
+    pub custom_timeline: Option<Arc<dc_squoosh_animation::PropertyLookup>>,
+    /// Base animation specification (duration, easing, etc.) or Matrix extracted from
+    // the Figma design override.
+    pub animation_override: Option<AnimationOverride>,
 }
 
 /// Metadata about the component that a view is an instance of.

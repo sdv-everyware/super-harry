@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+use crate::pre_render_cache::BaselineCache;
+use crate::pre_renderer::BumpExt;
 use customizations::render_customizations::RenderCustomizations;
 use customizations::Customized;
 use dc_bundle::geometry::Size as DcSize;
@@ -42,6 +44,7 @@ pub struct TextHelper {
     localized_content_provider: Arc<Mutex<dyn LocalizedContentProvider + Send>>,
     locale: Locale,
     layout_helper: Option<Arc<Mutex<dyn LayoutHelper + Send>>>,
+    pub(crate) baseline_cache: BaselineCache,
 }
 
 impl TextHelper {
@@ -75,6 +78,7 @@ impl TextHelper {
         customizations: RenderCustomizations,
         localized_content_provider: Arc<Mutex<dyn LocalizedContentProvider + Send>>,
         layout_helper: Option<Arc<Mutex<dyn LayoutHelper + Send>>>,
+        baseline_cache: BaselineCache,
     ) -> Self {
         let locale = localized_content_provider
             .lock()
@@ -86,6 +90,7 @@ impl TextHelper {
             locale,
             layout_helper,
             subtree_customization: None,
+            baseline_cache,
         }
     }
 
@@ -119,6 +124,7 @@ impl TextHelper {
     /// is not possible (e.g., no `LayoutHelper` or unsupported `Drawable` type).
     pub fn measure_view_size(
         &self,
+        unique_id: u32,
         view_name: &str,
         drawable: &Drawable,
         style: &Style,
@@ -130,7 +136,7 @@ impl TextHelper {
             return None;
         };
         match drawable {
-            Drawable::Text { ref res_name, ref content } => {
+            Drawable::Text { res_name, content } => {
                 let text_appearance = self.create_text_appearance(
                     view_name,
                     style,
@@ -139,30 +145,63 @@ impl TextHelper {
                     content,
                 );
                 match helper.lock().unwrap().measure_appearance(&text_appearance) {
-                    Ok(size) => size.map(|size| DcSize {
-                        width: f32::ceil(size.width),
-                        height: f32::ceil(size.height),
-                        ..Default::default()
-                    }),
+                    Ok(Some(measurement)) => {
+                        match self.baseline_cache.lock() {
+                            Ok(mut cache) => {
+                                cache.insert(unique_id, measurement.baseline);
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "Failed to lock baseline cache due to poisoned mutex: {:?}",
+                                    err
+                                );
+                            }
+                        }
+                        Some(DcSize {
+                            width: f32::ceil(measurement.size.width),
+                            height: f32::ceil(measurement.size.height),
+                            ..Default::default()
+                        })
+                    }
+                    Ok(None) => None,
                     Err(err) => {
                         log::error!("{:?}", err);
                         None
                     }
                 }
             }
-            Drawable::StyledText { ref res_name, content } => {
-                let text_appearance = self.create_styled_text_appearance(
-                    style,
-                    &Rect::new(0.0, 0.0, available_width, available_height),
-                    res_name,
-                    content,
-                );
+            Drawable::StyledText { res_name, content } => {
+                let mut scratch = [core::mem::MaybeUninit::new(0u8); 4096];
+                let mut bump = rustutils::bump::Bump::new_slice(&mut scratch);
+                let text_appearance = self
+                    .create_styled_text_appearance(
+                        style,
+                        &Rect::new(0.0, 0.0, available_width, available_height),
+                        res_name,
+                        content,
+                        &mut bump,
+                    )
+                    .ok()?;
                 match helper.lock().unwrap().measure_appearance(&text_appearance) {
-                    Ok(size) => size.map(|size| DcSize {
-                        width: f32::ceil(size.width),
-                        height: f32::ceil(size.height),
-                        ..Default::default()
-                    }),
+                    Ok(Some(measurement)) => {
+                        match self.baseline_cache.lock() {
+                            Ok(mut cache) => {
+                                cache.insert(unique_id, measurement.baseline);
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "Failed to lock baseline cache due to poisoned mutex: {:?}",
+                                    err
+                                );
+                            }
+                        }
+                        Some(DcSize {
+                            width: f32::ceil(measurement.size.width),
+                            height: f32::ceil(measurement.size.height),
+                            ..Default::default()
+                        })
+                    }
+                    Ok(None) => None,
                     Err(err) => {
                         log::error!("{:?}", err);
                         None
@@ -185,14 +224,14 @@ impl TextHelper {
     /// * `bounds`: The layout bounds for the text.
     /// * `resource`: An optional resource key for localization.
     /// * `default_text`: The default text to use if no resource or customization is found.
-    pub fn create_text_appearance(
+    pub fn create_text_appearance<'a>(
         &self,
         node_name: &str,
         style: &Style,
         bounds: &Rect,
         resource: &Option<String>,
-        default_text: &str,
-    ) -> DisplayListAppearance {
+        default_text: &'a str,
+    ) -> DisplayListAppearance<'a> {
         // Compute the area available for displaying text.
         let area = match style.layout.size.width {
             Dimension::Auto | Dimension::Undefined => {
@@ -208,22 +247,22 @@ impl TextHelper {
         DisplayListAppearance::Text { area, text, style: style.clone() }
     }
 
-    fn localize_text(
+    fn localize_text<'a>(
         &self,
         node_name: &str,
         resource: &Option<String>,
-        default_text: &str,
-    ) -> String {
+        default_text: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
         let customization = self
             .subtree_customization
             .as_ref()
             .and_then(|cust| cust.get(node_name))
             .or_else(|| self.customizations.get(node_name));
         if let Some(customized_text) = customization.as_ref().and_then(|cus| cus.get_text()) {
-            return customized_text.clone();
+            return std::borrow::Cow::Owned(customized_text.clone());
         }
         if let Locale::DesignDefault = self.locale {
-            return default_text.to_owned();
+            return std::borrow::Cow::Borrowed(default_text);
         }
 
         let localized_resource = resource.as_ref().and_then(|res| {
@@ -231,13 +270,13 @@ impl TextHelper {
         });
         if let Some(resource) = localized_resource {
             if let LocalizedResource::Text(ref localized_text) = resource {
-                return localized_text.text.clone();
+                return std::borrow::Cow::Owned(localized_text.text.clone());
             } else {
                 log::error!("Got non text resource when localizing text");
             }
         }
 
-        default_text.to_owned()
+        std::borrow::Cow::Borrowed(default_text)
     }
 
     /// Creates a `DisplayListAppearance` for styled text.
@@ -252,13 +291,14 @@ impl TextHelper {
     ///   be a `LocalizedResource::TextList`.
     /// * `default_text`: The default styled text runs to use if no resource is found
     ///   or if the resource is invalid.
-    pub fn create_styled_text_appearance(
+    pub fn create_styled_text_appearance<'bump>(
         &self,
         style: &Style,
         bounds: &Rect,
         resource: &Option<String>,
         default_text: &[StyledTextRun],
-    ) -> DisplayListAppearance {
+        allocator: &mut rustutils::bump::Bump<'bump>,
+    ) -> Result<DisplayListAppearance<'bump>, rustutils::bump::AllocError> {
         // Compute the available area for the text.
         let area = match style.layout.size.width {
             Dimension::Auto | Dimension::Undefined => {
@@ -267,57 +307,69 @@ impl TextHelper {
             _ => Rect::new(0.0, 0.0, style.node_size.width, style.node_size.height),
         };
 
-        // Localize the runs of text, falling back to the default content of each run when necessary.
-        let text = self.localize_styled_text(resource, default_text);
+        // Localize the runs of text directly into the bump arena.
+        let text = self.localize_styled_text(resource, default_text, allocator)?;
 
-        DisplayListAppearance::StyledText { area, text, style: style.clone() }
+        Ok(DisplayListAppearance::StyledText { area, text, style: style.clone() })
     }
 
-    fn localize_styled_text(
+    /// Localizes styled text runs directly into the bump arena.
+    pub(crate) fn localize_styled_text<'bump>(
         &self,
         resource: &Option<String>,
         default_text: &[StyledTextRun],
-    ) -> Vec<StyledTextRun> {
-        // Return the default text if the locale is set to do so.
-        if let Locale::DesignDefault = self.locale {
-            return default_text.to_owned();
-        }
+        allocator: &mut rustutils::bump::Bump<'bump>,
+    ) -> Result<
+        std::borrow::Cow<'bump, [display_list::StyledTextRunRef<'bump>]>,
+        rustutils::bump::AllocError,
+    > {
+        let len = default_text.len();
+        let mem = allocator.alloc_for_array::<display_list::StyledTextRunRef<'bump>>(len)?;
 
-        // Look up the specified resource.
-        let localized_resource = resource.as_ref().and_then(|res| {
-            self.localized_content_provider.lock().unwrap().localize(&self.locale, res)
-        });
-
-        // Return the default text if the resource lookup failed.
-        let Some(resource) = localized_resource else {
-            return default_text.to_owned();
+        let use_localized = match self.locale {
+            Locale::DesignDefault => None,
+            _ => resource.as_ref().and_then(|res| {
+                self.localized_content_provider.lock().unwrap().localize(&self.locale, res)
+            }),
         };
 
-        // Return the default text if the resource isn't a TextList.
-        let LocalizedResource::TextList(ref localized_text_list) = resource else {
-            return default_text.to_owned();
+        let localized_text_list = match use_localized {
+            Some(LocalizedResource::TextList(ref list)) if list.texts.len() == len => Some(list),
+            Some(_) => {
+                log::error!(
+                    "Localized content for styled text did not match length of default text or wrong type. \
+                    Resource: {:?}, Language: {:?}",
+                    resource,
+                    self.locale,
+                );
+                None
+            }
+            None => None,
         };
 
-        // Ensure that the TextList resource has the same number of text runs as
-        // the default styled text.
-        if localized_text_list.texts.len() != default_text.len() {
-            log::error!(
-                "Localized content for styled text did not match length of default text. \
-                Resource: {:?}, Language: {:?}",
-                resource,
-                self.locale,
-            );
-            return default_text.to_owned();
+        for i in 0..len {
+            let run = &default_text[i];
+            let text_str = if let Some(list) = localized_text_list {
+                list.texts[i].text.as_str()
+            } else {
+                run.text.as_str()
+            };
+            let text_allocated = allocator.alloc_str(text_str)?;
+            mem[i].write(display_list::StyledTextRunRef {
+                text: std::borrow::Cow::Borrowed(text_allocated),
+                style: run.style.clone(),
+            });
         }
 
-        // Replace the text in each styled text run with the text from the localized
-        // resource.
-        let mut content = default_text.to_owned();
-        for (i, styled_text) in content.iter_mut().enumerate() {
-            styled_text.text = localized_text_list.texts[i].text.clone();
-        }
+        // SAFETY: All `len` elements in `mem` were initialized above.
+        let runs_slice = unsafe {
+            core::slice::from_raw_parts(
+                mem.as_ptr() as *const display_list::StyledTextRunRef<'bump>,
+                len,
+            )
+        };
 
-        content
+        Ok(std::borrow::Cow::Borrowed(runs_slice))
     }
 }
 
@@ -376,14 +428,32 @@ mod tests {
     }
 
     fn create_test_text_helper(provider: MockProvider) -> TextHelper {
-        TextHelper::new(RenderCustomizations::new(), Arc::new(Mutex::new(provider)), None)
+        TextHelper::new(
+            RenderCustomizations::new(),
+            Arc::new(Mutex::new(provider)),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+        )
     }
 
     fn create_test_text_helper_with_customizations(
         provider: MockProvider,
         customizations: RenderCustomizations,
     ) -> TextHelper {
-        TextHelper::new(customizations, Arc::new(Mutex::new(provider)), None)
+        TextHelper::new(
+            customizations,
+            Arc::new(Mutex::new(provider)),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+    }
+
+    fn assert_runs_eq(runs: &[display_list::StyledTextRunRef<'_>], expected: &[StyledTextRun]) {
+        assert_eq!(runs.len(), expected.len());
+        for (r, e) in runs.iter().zip(expected.iter()) {
+            assert_eq!(r.text, e.text);
+            assert_eq!(r.style, e.style);
+        }
     }
 
     #[test]
@@ -464,8 +534,10 @@ mod tests {
         let helper = create_test_text_helper(provider);
         let default_runs =
             vec![StyledTextRun { text: "Default".to_string(), style: create_text_style() }];
-        let runs = helper.localize_styled_text(&None, &default_runs);
-        assert_eq!(runs, default_runs);
+        let mut scratch = [core::mem::MaybeUninit::new(0u8); 4096];
+        let mut bump = rustutils::bump::Bump::new_slice(&mut scratch);
+        let runs = helper.localize_styled_text(&None, &default_runs, &mut bump).unwrap();
+        assert_runs_eq(&runs, &default_runs);
     }
 
     #[test]
@@ -485,7 +557,11 @@ mod tests {
             StyledTextRun { text: "Default1".to_string(), style: create_text_style() },
             StyledTextRun { text: "Default2".to_string(), style: create_text_style() },
         ];
-        let runs = helper.localize_styled_text(&Some("styled_key".to_string()), &default_runs);
+        let mut scratch = [core::mem::MaybeUninit::new(0u8); 4096];
+        let mut bump = rustutils::bump::Bump::new_slice(&mut scratch);
+        let runs = helper
+            .localize_styled_text(&Some("styled_key".to_string()), &default_runs, &mut bump)
+            .unwrap();
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].text, "Hello");
         assert_eq!(runs[1].text, "World");
@@ -505,8 +581,12 @@ mod tests {
             StyledTextRun { text: "Default1".to_string(), style: create_text_style() },
             StyledTextRun { text: "Default2".to_string(), style: create_text_style() },
         ];
-        let runs = helper.localize_styled_text(&Some("styled_key".to_string()), &default_runs);
-        assert_eq!(runs, default_runs);
+        let mut scratch = [core::mem::MaybeUninit::new(0u8); 4096];
+        let mut bump = rustutils::bump::Bump::new_slice(&mut scratch);
+        let runs = helper
+            .localize_styled_text(&Some("styled_key".to_string()), &default_runs, &mut bump)
+            .unwrap();
+        assert_runs_eq(&runs, &default_runs);
     }
 
     #[test]
@@ -521,8 +601,12 @@ mod tests {
         let helper = create_test_text_helper(provider);
         let default_runs =
             vec![StyledTextRun { text: "Default".to_string(), style: create_text_style() }];
-        let runs = helper.localize_styled_text(&Some("styled_key".to_string()), &default_runs);
-        assert_eq!(runs, default_runs);
+        let mut scratch = [core::mem::MaybeUninit::new(0u8); 4096];
+        let mut bump = rustutils::bump::Bump::new_slice(&mut scratch);
+        let runs = helper
+            .localize_styled_text(&Some("styled_key".to_string()), &default_runs, &mut bump)
+            .unwrap();
+        assert_runs_eq(&runs, &default_runs);
     }
 
     #[test]
@@ -535,8 +619,12 @@ mod tests {
         let helper = create_test_text_helper(provider);
         let default_runs =
             vec![StyledTextRun { text: "Default".to_string(), style: create_text_style() }];
-        let runs = helper.localize_styled_text(&Some("styled_key".to_string()), &default_runs);
-        assert_eq!(runs, default_runs);
+        let mut scratch = [core::mem::MaybeUninit::new(0u8); 4096];
+        let mut bump = rustutils::bump::Bump::new_slice(&mut scratch);
+        let runs = helper
+            .localize_styled_text(&Some("styled_key".to_string()), &default_runs, &mut bump)
+            .unwrap();
+        assert_runs_eq(&runs, &default_runs);
     }
 
     fn create_text_style() -> TextStyle {
@@ -550,5 +638,66 @@ mod tests {
             line_height: LineHeight::Pixels(20.0),
             text_decoration: TextDecoration::None,
         }
+    }
+
+    struct MockLayoutHelper {
+        measurement: Option<har_platform_api::looper::TextMeasurement>,
+    }
+
+    impl LayoutHelper for MockLayoutHelper {
+        unsafe fn load_font(
+            &mut self,
+            _: Vec<har_platform_api::graphics::FontInfo>,
+            _: &'static [u8],
+        ) -> Result<(), har_platform_api::error::Error> {
+            Ok(())
+        }
+
+        fn loaded_fonts(
+            &self,
+        ) -> Result<
+            std::collections::HashSet<har_platform_api::graphics::FontInfo>,
+            har_platform_api::error::Error,
+        > {
+            Ok(std::collections::HashSet::new())
+        }
+
+        fn measure_appearance(
+            &self,
+            _appearance: &DisplayListAppearance,
+        ) -> Result<Option<har_platform_api::looper::TextMeasurement>, har_platform_api::error::Error>
+        {
+            Ok(self.measurement)
+        }
+    }
+
+    #[test]
+    fn test_measure_view_size_caches_baseline() {
+        use har_platform_api::looper::TextMeasurement;
+        use squoosh::drawable::bounds::Size;
+
+        let provider = MockProvider::new(Locale::LocaleString("en-US".to_string()));
+        let layout_helper = Arc::new(Mutex::new(MockLayoutHelper {
+            measurement: Some(TextMeasurement { size: Size::new(100.0, 50.0), baseline: 30.0 }),
+        }));
+
+        let helper = TextHelper::new(
+            RenderCustomizations::new(),
+            Arc::new(Mutex::new(provider)),
+            Some(layout_helper),
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+
+        let drawable = Drawable::Text { content: "Test".to_string(), res_name: None };
+        let style = Style::default();
+
+        let size =
+            helper.measure_view_size(42, "test_view", &drawable, &style, 200.0, 200.0).unwrap();
+
+        assert_eq!(size.width, 100.0);
+        assert_eq!(size.height, 50.0);
+
+        let cached_baseline = helper.baseline_cache.lock().unwrap().get(&42).copied();
+        assert_eq!(cached_baseline, Some(30.0));
     }
 }

@@ -84,6 +84,7 @@ impl UserInputEventHandler for KeyboardToVehicleData {
                     KeyCode::M => Some(CustomActions::ToggleVariableMode),
                     KeyCode::S => Some(CustomActions::ToggleVariableSource),
                     KeyCode::L => Some(CustomActions::ToggleLocale),
+                    KeyCode::V => Some(CustomActions::ToggleUiVariant),
                     KeyCode::Key1 => Some(DeveloperAction(ToggleTelltale(1))),
                     KeyCode::Key2 => Some(DeveloperAction(ToggleTelltale(2))),
                     KeyCode::Key3 => Some(DeveloperAction(ToggleTelltale(3))),

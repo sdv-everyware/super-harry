@@ -30,7 +30,6 @@ rust_library {
         "//apex_available:anyapex",
     ],
     product_available: true,
-    vendor_available: true,
     min_sdk_version: "29",
     native_coverage: true,
     arch: {
@@ -49,7 +48,10 @@ rust_test {
     host_supported: true,
     crate_name: "external_image_tests",
     srcs: ["src/lib.rs"],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     auto_gen_config: true,
     arch: {
         riscv64: {

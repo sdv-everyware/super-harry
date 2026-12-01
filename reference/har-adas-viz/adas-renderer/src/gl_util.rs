@@ -19,6 +19,7 @@ use std::io;
 /// Uploads a KTX2 texture from the given reader to the GPU, returning the created OpenGL texture.
 ///
 /// # Safety
+///
 /// The caller must ensure that the `gl` context is currently active.
 pub unsafe fn upload_ktx(
     gl: &glow::Context,
@@ -33,42 +34,51 @@ pub unsafe fn upload_ktx(
     reader.seek(io::SeekFrom::Start(0))?;
 
     let ktx = ktx2::Ktx2Image::from_reader(&mut reader)?;
-    let texture_id = gl.create_texture().unwrap(); // XXX: unwrap
+    // SAFETY: Caller guarantees valid GL context
+    let texture_id = unsafe { gl.create_texture() }.unwrap(); // XXX: unwrap
     let upload_target =
         if ktx.face_count < 6 { glow::TEXTURE_2D } else { glow::TEXTURE_CUBE_MAP_POSITIVE_X };
     let bind_target = if ktx.face_count < 6 { glow::TEXTURE_2D } else { glow::TEXTURE_CUBE_MAP };
-    gl.bind_texture(bind_target, Some(texture_id));
+    // SAFETY: Caller guarantees valid GL context
+    unsafe { gl.bind_texture(bind_target, Some(texture_id)) };
 
     let max_level = ktx.levels.len() as i32 - 1;
     if max_level >= 0 {
-        gl.tex_parameter_i32(bind_target, glow::TEXTURE_MAX_LEVEL, max_level);
+        // SAFETY: Caller guarantees valid GL context
+        unsafe { gl.tex_parameter_i32(bind_target, glow::TEXTURE_MAX_LEVEL, max_level) };
     }
 
     for level in ktx.levels.iter() {
         for (i, face) in level.faces.iter().enumerate() {
             if ktx.is_compressed() {
-                gl.compressed_tex_image_2d(
-                    upload_target + (i as u32),
-                    (level.mip_level - 1) as _,
-                    ktx.gl_internal_format(),
-                    level.width as _,
-                    level.height as _,
-                    0,
-                    face.len() as i32,
-                    face,
-                );
+                // SAFETY: Caller guarantees valid GL context
+                unsafe {
+                    gl.compressed_tex_image_2d(
+                        upload_target + (i as u32),
+                        (level.mip_level - 1) as _,
+                        ktx.gl_internal_format(),
+                        level.width as _,
+                        level.height as _,
+                        0,
+                        face.len() as i32,
+                        face,
+                    )
+                };
             } else {
-                gl.tex_image_2d(
-                    upload_target + (i as u32),
-                    (level.mip_level - 1) as _,
-                    ktx.gl_internal_format(),
-                    level.width as _,
-                    level.height as _,
-                    0,
-                    ktx.gl_format(),
-                    ktx.gl_type(),
-                    glow::PixelUnpackData::Slice(Some(face)),
-                );
+                // SAFETY: Caller guarantees valid GL context
+                unsafe {
+                    gl.tex_image_2d(
+                        upload_target + (i as u32),
+                        (level.mip_level - 1) as _,
+                        ktx.gl_internal_format(),
+                        level.width as _,
+                        level.height as _,
+                        0,
+                        ktx.gl_format(),
+                        ktx.gl_type(),
+                        glow::PixelUnpackData::Slice(Some(face)),
+                    )
+                };
             }
         }
     }
@@ -79,6 +89,7 @@ pub unsafe fn upload_ktx(
 /// Uploads raw RGB pixel data from a reader to the GPU as a 2D texture.
 ///
 /// # Safety
+///
 /// The caller must ensure that the `gl` context is currently active.
 pub unsafe fn upload_raw_rgb(
     gl: &glow::Context,
@@ -95,18 +106,22 @@ pub unsafe fn upload_raw_rgb(
     let mut rgb_data = Vec::new();
     reader.read_to_end(&mut rgb_data)?;
 
-    let texture_id = gl.create_texture().map_err(io::Error::other)?;
-    gl.bind_texture(glow::TEXTURE_2D, Some(texture_id));
-    gl.tex_image_2d(
-        glow::TEXTURE_2D,
-        0,
-        glow::RGB as i32,
-        width as i32,
-        height as i32,
-        0,
-        glow::RGB,
-        glow::UNSIGNED_BYTE,
-        glow::PixelUnpackData::Slice(Some(&rgb_data)),
-    );
+    // SAFETY: Caller guarantees valid GL context
+    let texture_id = unsafe { gl.create_texture() }.map_err(io::Error::other)?;
+    // SAFETY: Caller guarantees valid GL context
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture_id));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGB as i32,
+            width as i32,
+            height as i32,
+            0,
+            glow::RGB,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&rgb_data)),
+        )
+    };
     Ok(texture_id)
 }

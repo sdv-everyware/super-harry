@@ -159,9 +159,15 @@ impl DriverUiCallback for DriverUiClient {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let mut client = self.driver_ui_client.clone();
+                let color_tokens = request
+                    .color_tokens
+                    .into_iter()
+                    .map(|(k, v)| (k, grpc::Color { r: v.r, g: v.g, b: v.b, a: v.a }))
+                    .collect();
                 let grpc_req = grpc::DesignTokenUpdateRequest {
                     theme: request.theme,
                     variable_mode: request.variable_mode,
+                    color_tokens,
                 };
                 client.design_token_update(grpc_req).await.map_err(|e| e.to_string())?;
                 Ok(har::DesignTokenUpdateResponse {})
@@ -193,6 +199,7 @@ impl DriverUiCallback for DriverUiClient {
                 let grpc_req = grpc::ChangeVariantRequest {
                     node_id: request.node_id,
                     variant_spec: request.variant_spec,
+                    animation_name: request.animation_name.unwrap_or_default(),
                 };
                 let response =
                     client.change_variant(grpc_req).await.map_err(|e| e.to_string())?.into_inner();

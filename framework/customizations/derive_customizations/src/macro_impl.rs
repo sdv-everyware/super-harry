@@ -61,6 +61,8 @@ pub(crate) struct DocModelFieldReceiver {
     /// If the field is marked as a nested Document model. Nested document models will be parsed
     /// separately, but they will apply the customizations the same way.
     pub(crate) nested: Option<bool>,
+    /// The animation block name associated with this field, if any.
+    pub(crate) animation: Option<String>,
 }
 
 /// Represents an Enum and it's fields.
@@ -79,23 +81,42 @@ pub(crate) struct DocModelFieldReceiver {
 ///     D,
 /// }
 #[derive(Debug, FromDeriveInput)]
-#[darling(supports(enum_unit))]
-pub(crate) struct IntoVariantEnumReceiver {
-    /// The enum name.
+#[darling(supports(enum_unit, struct_named))]
+pub(crate) struct IntoVariantReceiver {
+    /// The struct or enum name.
     pub(crate) ident: Ident,
 
-    /// Receive only enum variants.
-    pub(crate) data: ast::Data<IntoVariantCustomizerFieldReceiver, ()>,
+    /// Receive enum variants or struct fields.
+    pub(crate) data: ast::Data<IntoVariantCustomizerFieldReceiver, IntoVariantStructFieldReceiver>,
 }
 
-/// Represents an enum variant marked with #[DesignVariant(variant = "...")].
+/// Represents a struct field.
+#[derive(Debug, Clone, FromField)]
+#[darling(attributes(Design))]
+pub(crate) struct IntoVariantStructFieldReceiver {
+    /// The name of the field.
+    pub(crate) ident: Option<Ident>,
+    /// The type of the field.
+    pub(crate) ty: Type,
+    /// Flag to indicate this field is the source of variants.
+    #[darling(default)]
+    pub(crate) variant_source: bool,
+    /// The animation block name associated with this field, if any.
+    pub(crate) animation: Option<String>,
+}
+
+/// Represents an enum variant marked with #[DesignVariant(variant = "...")]
+/// or #[Design(animation = "...")].
 #[derive(Debug, Clone, FromVariant)]
-#[darling(attributes(DesignVariant))]
+#[darling(attributes(DesignVariant, Design))]
 pub(crate) struct IntoVariantCustomizerFieldReceiver {
     /// The name of the enum variant.
     pub(crate) ident: Ident,
     /// The variant = "..." declaration on the enum variant.
-    pub(crate) variant: String,
+    #[darling(default)]
+    pub(crate) variant: Option<String>,
+    /// The animation block name associated with this variant, if any.
+    pub(crate) animation: Option<String>,
 }
 
 /// The parsed model for the Document model.
@@ -125,42 +146,116 @@ pub(crate) struct DesignField {
     pub(crate) field_type_ident: Ident,
     pub(crate) node_id: String,
     pub(crate) interactive: Option<bool>,
+    pub(crate) animation: Option<String>,
     pub(crate) customizer_type: Option<Type>,
     pub(crate) customizer_field_ident: Ident,
+    pub(crate) ty: Type,
+    pub(crate) explicit_customizer: bool,
 }
 
 /// A parsed #[Design(nested = true)] declaration.
 #[derive(Debug)]
 pub(crate) struct DesignNestedField {
     pub(crate) ident: Ident,
+    pub(crate) ty: Type,
 }
 
-pub(crate) fn generate_enum_into_customizer_impl(
-    receiver: IntoVariantEnumReceiver,
+pub(crate) fn generate_into_variant_customizer_impl(
+    receiver: IntoVariantReceiver,
 ) -> proc_macro2::TokenStream {
-    let enum_ident = &receiver.ident;
-    let variants = receiver.data.take_enum().expect("IntoVariantCustomizer only supports enums");
+    let ident = &receiver.ident;
+    match receiver.data {
+        ast::Data::Enum(variants) => {
+            let match_cases = variants.iter().map(|field| {
+                let variant_ident = &field.ident;
+                let customization_value =
+                    field.variant.as_deref().unwrap_or_else(|| variant_ident.to_string().leak());
+                quote::quote! {
+                    #ident::#variant_ident => #customization_value.to_string(),
+                }
+            });
 
-    let match_cases = variants.iter().map(|field| {
-        let variant_ident = &field.ident;
-        let customization_value = &field.variant;
-        quote::quote! {
-            #enum_ident::#variant_ident => #customization_value.to_string(),
-        }
-    });
-
-    let expanded_code = quote::quote! {
-        impl From<#enum_ident> for customizations::CustomizerOutput {
-            fn from(value: #enum_ident) -> Self {
-                customizations::CustomizerOutput::new_finished(customizations::render_customizations::RenderCustomization::Variant(
-                    match value {
-                        #(#match_cases)*
+            let variant_strings: Vec<_> =
+                variants.iter().filter_map(|field| field.variant.as_deref()).collect();
+            let get_expected_variants_impl = quote::quote! {
+                #[automatically_derived]
+                impl customizations::GetExpectedVariants for #ident {
+                    fn get_expected_variants() -> customizations::ExpectedVariantSets {
+                        vec![vec![#(#variant_strings.to_string()),*]]
                     }
-                ))
+                }
+            };
+
+            let expanded_code = quote::quote! {
+                #[automatically_derived]
+                impl From<#ident> for customizations::CustomizerOutput {
+                    fn from(value: #ident) -> Self {
+                        customizations::CustomizerOutput::new_finished(customizations::render_customizations::RenderCustomization::Variant(
+                            match value {
+                                #(#match_cases)*
+                            }
+                        ))
+                    }
+                }
+
+                #get_expected_variants_impl
+            };
+            expanded_code
+        }
+        ast::Data::Struct(fields) => {
+            let source_fields: Vec<_> = fields.iter().filter(|f| f.variant_source).collect();
+
+            if source_fields.is_empty() {
+                panic!("Struct must have at least one field marked with #[Design(variant_source)]");
+            }
+
+            if source_fields.len() == 1 {
+                let source_field = source_fields[0];
+                let field_ident = source_field.ident.as_ref().unwrap();
+                let field_ty = &source_field.ty;
+
+                let get_expected_variants_impl = quote::quote! {
+                    #[automatically_derived]
+                    impl customizations::GetExpectedVariants for #ident {
+                        fn get_expected_variants() -> Vec<Vec<String>> {
+                            <#field_ty as customizations::GetExpectedVariants>::get_expected_variants()
+                        }
+                    }
+                };
+
+                let from_impl = quote::quote! {
+                    #[automatically_derived]
+                    impl From<#ident> for customizations::CustomizerOutput {
+                        fn from(val: #ident) -> Self {
+                            val.#field_ident.into()
+                        }
+                    }
+                };
+
+                quote::quote! {
+                    #get_expected_variants_impl
+                    #from_impl
+                }
+            } else {
+                let field_tys: Vec<_> = source_fields.iter().map(|f| &f.ty).collect();
+
+                let get_expected_variants_impl = quote::quote! {
+                    #[automatically_derived]
+                    impl customizations::GetExpectedVariants for #ident {
+                        fn get_expected_variants() -> Vec<Vec<String>> {
+                            let mut inputs = Vec::new();
+                            #(inputs.push(<#field_tys as customizations::GetExpectedVariants>::get_expected_variants());)*
+                            customizations::cross_product(inputs)
+                        }
+                    }
+                };
+
+                quote::quote! {
+                    #get_expected_variants_impl
+                }
             }
         }
-    };
-    expanded_code
+    }
 }
 
 pub(crate) fn parse_doc_model_structure(
@@ -207,7 +302,10 @@ fn process_field(field_receiver: &DocModelFieldReceiver) -> Option<ParsedField> 
     let field_ident = field_receiver.ident.as_ref().cloned()?;
 
     if field_receiver.nested.unwrap_or(false) {
-        Some(ParsedField::DesignNested(DesignNestedField { ident: field_ident }))
+        Some(ParsedField::DesignNested(DesignNestedField {
+            ident: field_ident,
+            ty: field_receiver.ty.clone(),
+        }))
     } else if let Some(node_id) = field_receiver.node.as_ref() {
         let field_type_ident = get_field_type_ident(&field_receiver.ty);
         let field_type_argument_ident = get_type_argument(&field_receiver.ty);
@@ -227,6 +325,9 @@ fn process_field(field_receiver: &DocModelFieldReceiver) -> Option<ParsedField> 
             customizer_type,
             customizer_field_ident,
             interactive: field_receiver.interactive,
+            animation: field_receiver.animation.clone(),
+            ty: field_receiver.ty.clone(),
+            explicit_customizer: field_receiver.customizer.is_some(),
         }))
     } else {
         None // Skip fields not relevant to DesignDocument
@@ -283,12 +384,52 @@ pub(crate) fn generate_design_document_impl(model: ParsedDocModel) -> proc_macro
     let mut apply_impls = Vec::new();
     let mut customizer_declarations = Vec::new();
     let mut customizer_initializations = Vec::new();
+    let mut metadata_entries = Vec::new();
+    let mut field_consts = Vec::new();
+    let mut nested_metadata_extensions = Vec::new();
+    let mut full_metadata_entries = Vec::new();
+    let mut expected_variants_calls = Vec::new();
 
-    for field in model.fields {
+    for field in &model.fields {
         match field {
             ParsedField::DesignValue(design_field) => {
                 let field_ident = &design_field.ident;
                 let node_id = &design_field.node_id;
+                let field_str = field_ident.to_string();
+                let interactive = design_field.interactive.unwrap_or(false);
+
+                let screaming_field = field_str.to_uppercase();
+                let const_ident =
+                    Ident::new(&format!("NODE_ID_{}", screaming_field), field_ident.span());
+
+                field_consts.push(quote! {
+                    pub const #const_ident: &'static str = #node_id;
+                });
+                metadata_entries.push(quote! {
+                    customizations::DocumentNodeMetadata {
+                        field_name: #field_str,
+                        node_id: #node_id,
+                        interactive: #interactive,
+                        component_name: None,
+                        variants: None,
+                    }
+                });
+
+                full_metadata_entries.push(quote! {
+                    customizations::DocumentNodeMetadata {
+                        field_name: #field_str,
+                        node_id: #node_id,
+                        interactive: #interactive,
+                        component_name: None,
+                        variants: None,
+                    }
+                });
+
+                let field_ty = &design_field.ty;
+                expected_variants_calls.push(quote::quote! {
+                    variants.extend((&None::<#field_ty>).__get_expected_variants());
+                });
+
                 if let Some(customizer_type) = &design_field.customizer_type {
                     let customizer_field_ident = &design_field.customizer_field_ident;
 
@@ -308,18 +449,38 @@ pub(crate) fn generate_design_document_impl(model: ParsedDocModel) -> proc_macro
                 }
                 // Only customize the interactive property when explicitly asked. This allows the
                 // future Figma actions feature to work for the no-override cases.
-                if let Some(interactive) = design_field.interactive {
-                    apply_impls
-                        .push(quote! { customizations.set_interactive(#node_id, #interactive); });
+                if let Some(interactive_val) = design_field.interactive {
+                    apply_impls.push(
+                        quote! { customizations.set_interactive(#node_id, #interactive_val); },
+                    );
+                }
+                if let Some(anim_val) = &design_field.animation {
+                    apply_impls.push(quote! {
+                        use customizations::AnimationOverride;
+                        use har_types::animation::AnimationName;
+                        customizations.set_animation_override(
+                            #node_id,
+                            AnimationOverride::PlayNamed(
+                                AnimationName::from(#anim_val.as_str())
+                            )
+                        );
+                    });
                 }
             }
             ParsedField::DesignNested(nested_field) => {
                 let field_ident = &nested_field.ident;
+                let field_ty = &nested_field.ty;
                 apply_impls.push(quote! {
                     let result = self.#field_ident.apply(customizations);
                     for policy in result {
                         update_policies.push(policy.clone());
                     }
+                });
+                nested_metadata_extensions.push(quote! {
+                    nodes.extend(<#field_ty as customizations::DesignDocumentMetadata>::metadata());
+                });
+                expected_variants_calls.push(quote::quote! {
+                    variants.extend((&None::<#field_ty>).__get_expected_variants());
                 });
             }
         }
@@ -336,6 +497,36 @@ pub(crate) fn generate_design_document_impl(model: ParsedDocModel) -> proc_macro
                 let mut update_policies = Vec::new();
                 #(#apply_impls)*
                 update_policies
+            }
+        }
+
+        #[automatically_derived]
+        impl #model_ident {
+            pub const METADATA: &'static [customizations::DocumentNodeMetadata] = &[
+                #(#metadata_entries),*
+            ];
+            #(#field_consts)*
+        }
+
+        #[automatically_derived]
+        impl customizations::DesignDocumentMetadata for #model_ident {
+            fn metadata() -> Vec<customizations::DocumentNodeMetadata> {
+                let mut nodes = vec![
+                    #(#full_metadata_entries),*
+                ];
+                #(#nested_metadata_extensions)*
+                nodes
+            }
+        }
+
+        #[automatically_derived]
+        impl customizations::GetExpectedVariants for #model_ident {
+            fn get_expected_variants() -> customizations::ExpectedVariantSets {
+                let mut variants = Vec::new();
+                #(#expected_variants_calls)*
+                let mut seen = std::collections::HashSet::new();
+                variants.retain(|v| seen.insert(v.clone()));
+                variants
             }
         }
 
@@ -414,6 +605,7 @@ mod tests {
             interactive: None,
             customizer: Some(customizer_ident.clone()),
             nested: None,
+            animation: None,
         };
         let customizer =
             determine_customizer_type(&field_receiver, &field_type_ident, &field_ident, None);
@@ -456,6 +648,7 @@ mod tests {
             interactive: None,
             customizer: None,
             nested: None,
+            animation: None,
         };
         let customizer =
             determine_customizer_type(&field_receiver, &field_type_ident, &field_ident, None)
@@ -476,6 +669,7 @@ mod tests {
             interactive: None,
             customizer: None,
             nested: None,
+            animation: None,
         };
         let customizer =
             determine_customizer_type(&field_receiver, &field_type_ident, &field_ident, None)
@@ -496,6 +690,7 @@ mod tests {
             interactive: None,
             customizer: None,
             nested: None,
+            animation: None,
         };
         let customizer =
             determine_customizer_type(&field_receiver, &field_type_ident, &field_ident, None)
@@ -517,6 +712,7 @@ mod tests {
             interactive: None,
             customizer: Some(customizer_ident.clone()),
             nested: None,
+            animation: None,
         };
         let customizer =
             determine_customizer_type(&field_receiver, &field_type_ident, &field_ident, None)
@@ -538,6 +734,7 @@ mod tests {
             interactive: None,
             customizer: None,
             nested: None,
+            animation: None,
         };
         let customizer = determine_customizer_type(
             &field_receiver,
@@ -564,6 +761,7 @@ mod tests {
             interactive: None,
             customizer: None,
             nested: None,
+            animation: None,
         };
         let customizer = determine_customizer_type(
             &field_receiver,
@@ -609,6 +807,28 @@ mod tests {
             assert_eq!(field.ident.to_string(), "nested_doc");
         } else {
             panic!("Expected DesignNested field");
+        }
+    }
+
+    #[test]
+    fn test_parse_doc_model_with_animation() {
+        let input: DeriveInput = parse_str(
+            r#"
+            #[derive(DesignDocument)]
+            struct MyDoc {
+                #[Design(node = "node1", animation = "FadeIn")]
+                field1: bool,
+            }
+        "#,
+        )
+        .unwrap();
+        let receiver = DocModelStructureReceiver::from_derive_input(&input).unwrap();
+        let model = parse_doc_model_structure(receiver, &input.ident);
+
+        if let ParsedField::DesignValue(field) = &model.fields[0] {
+            assert_eq!(field.animation, Some("FadeIn".to_string()));
+        } else {
+            panic!("Expected DesignValue field");
         }
     }
 }

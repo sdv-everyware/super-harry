@@ -36,6 +36,7 @@ dc_bundle = { workspace = true }
 display_list = { workspace = true }
 har-layout = { workspace = true}
 har-platform-api = { workspace = true }
+har-graphics-types = { workspace = true }
 har-types = { workspace = true}
 harry-animation = { workspace = true }
 impeller-renderer = { workspace = true }
@@ -44,6 +45,7 @@ har_monitoring = { workspace = true }
 squoosh = { workspace = true }
 task_scheduler = { workspace = true }
 timer = { workspace = true }
+rustutils = { workspace = true }
 
 # Tracing dependencies
 tracing = { workspace = true }
@@ -52,10 +54,10 @@ tracing = { workspace = true }
 serde_bytes = { workspace = true, optional = true }
 scoped_threadpool = { workspace = true, optional = true }
 num_cpus = { workspace = true, optional = true }
+dc_squoosh_parser = { workspace = true }
 
 [dev-dependencies]
 tempfile = {workspace = true}
 assert_matches = { workspace = true }
 har-ui-model-derive = { workspace = true }
-har-platform-android = { workspace = true }
 har-platform-linux = { workspace = true }

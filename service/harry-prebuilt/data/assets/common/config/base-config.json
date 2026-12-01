@@ -1,0 +1,12 @@
+{
+  "splash_document_id": "splash.dcf",
+  "document_id": "cluster_main.dcf",
+  "document_name": "main",
+  "splash_document_name": "splash",
+  "rpc_server_addresses": [
+    "0.0.0.0:50051",
+    "0.0.0.0:7001"
+  ],
+  "render_ahead_budget": 2,
+  "render_budget_memory_kb": 65536
+}

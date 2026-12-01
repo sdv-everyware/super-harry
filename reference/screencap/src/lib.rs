@@ -59,18 +59,15 @@ pub enum DrmFourcc {
 }
 
 #[cfg(target_os = "android")]
-use drm::control::framebuffer;
-#[cfg(target_os = "android")]
 use drm::control::Device as ControlDevice;
+#[cfg(target_os = "android")]
+use drm::control::{framebuffer, PlaneType};
 #[cfg(target_os = "android")]
 use drm::Device as DrmDevice;
 #[cfg(target_os = "android")]
 use std::cell::RefCell;
 #[cfg(target_os = "android")]
-use std::collections::HashMap;
-#[cfg(target_os = "android")]
 use std::ffi::c_void;
-use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "android")]
 use std::os::fd::{AsFd, BorrowedFd};
@@ -337,7 +334,7 @@ impl Drop for DmaBufSync {
     }
 }
 
-// Switch pixel data from RGBA to BGRA byte order.
+// Switch pixel data from RGBA to BGRA byte order (forced rebuild).
 #[allow(dead_code)]
 fn bgra_from_rgba(pixels: &[u8]) -> Vec<u8> {
     pixels.chunks(4).flat_map(|pix| [pix[2], pix[1], pix[0], pix[3]]).collect()
@@ -387,14 +384,49 @@ const TOTAL_BITMAP_HEADER_SIZE: usize = BITMAP_FILE_HEADER_SIZE + BITMAP_INFO_HE
 
 #[allow(dead_code)]
 fn transpose_slice<T, E, const N: usize>(slice: [Result<T, E>; N]) -> Result<[T; N], E> {
-    let mut result = [const { MaybeUninit::<T>::uninit() }; N];
+    let mut result: [Option<T>; N] = std::array::from_fn(|_| None);
     for (idx, elem) in slice.into_iter().enumerate() {
-        result[idx].write(elem?);
+        result[idx] = Some(elem?);
     }
-    Ok(result.map(|e: MaybeUninit<T>| {
-        // SAFETY: initialized by loop above.
-        unsafe { e.assume_init() }
-    }))
+    Ok(result.map(|e| e.unwrap()))
+}
+
+/// Checks whether any ROI intersects the framebuffer dimensions (or if rois is empty).
+pub fn rois_intersect_framebuffer(rois: &[Rect], width: u32, height: u32) -> bool {
+    rois.is_empty() || rois.iter().any(|roi| roi.x < width && roi.y < height)
+}
+
+/// Clamps ROI dimensions to framebuffer bounds. Returns None if the ROI is completely
+/// out of bounds or if either clamped dimension is zero.
+pub fn clamp_roi_dimensions(roi: &Rect, width: u32, height: u32) -> Option<(u32, u32)> {
+    if roi.x >= width || roi.y >= height {
+        return None;
+    }
+    let clamped_w = roi.width.min(width.saturating_sub(roi.x));
+    let clamped_h = roi.height.min(height.saturating_sub(roi.y));
+    if clamped_w == 0 || clamped_h == 0 {
+        None
+    } else {
+        Some((clamped_w, clamped_h))
+    }
+}
+
+#[allow(dead_code)]
+fn check_rois_fit(width: u32, height: u32, rois: &[Rect]) -> bool {
+    for roi in rois {
+        let max_x = match roi.x.checked_add(roi.width) {
+            Some(x) => x,
+            None => return false,
+        };
+        let max_y = match roi.y.checked_add(roi.height) {
+            Some(y) => y,
+            None => return false,
+        };
+        if max_x > width || max_y > height {
+            return false;
+        }
+    }
+    true
 }
 
 /// Represents a captured display buffer with its metadata.
@@ -458,23 +490,15 @@ impl DisplayBuffer {
     }
 }
 
-#[cfg(target_os = "android")]
-struct CachedMapping {
-    bo: gbm::BufferObject<()>,
-    dmabuf_fd: OwnedFd,
-    width: u32,
-    height: u32,
-    format: DrmFourcc,
-    stride: usize,
-    bytes_per_pixel: usize,
-}
-
 /// A persistent session for capturing screen buffers.
 pub struct Screencapper {
     #[cfg(target_os = "android")]
     device: gbm::Device<Card>,
     #[cfg(target_os = "android")]
-    cache: RefCell<HashMap<u32, CachedMapping>>,
+    type_prop: Option<drm::control::property::Handle>,
+    #[cfg(target_os = "android")]
+    #[allow(dead_code)]
+    logged_out_of_bounds_planes: RefCell<std::collections::HashSet<u32>>,
 }
 
 impl Screencapper {
@@ -497,8 +521,32 @@ impl Screencapper {
                     )
                 })?;
 
-            Ok(Self { device, cache: RefCell::new(HashMap::new()) })
+            let type_prop = {
+                let planes = device.plane_handles().context("failed to get planes")?;
+                let mut found_prop = None;
+                if let Some(&plane_handle) = planes.first() {
+                    let props =
+                        device.get_properties(plane_handle).context("failed to get properties")?;
+                    let (handles, _values) = props.as_props_and_values();
+                    for &h in handles {
+                        if let Ok(info) = device.get_property(h) {
+                            if info.name().to_str().unwrap_or("") == "type" {
+                                found_prop = Some(h);
+                                break;
+                            }
+                        }
+                    }
+                }
+                found_prop
+            };
+
+            Ok(Self {
+                device,
+                type_prop,
+                logged_out_of_bounds_planes: RefCell::new(std::collections::HashSet::new()),
+            })
         }
+
         #[cfg(not(target_os = "android"))]
         {
             let _ = device_path;
@@ -515,7 +563,6 @@ impl Screencapper {
     fn capture_framebuffer_internal(
         &self,
         plane_id: u32,
-        fb_id: u32,
         fb_format: DrmFourcc,
         width: u32,
         height: u32,
@@ -524,168 +571,56 @@ impl Screencapper {
         dmabuf_fds: [Option<OwnedFd>; 4],
         bytes_per_pixel: usize,
         rois: &[Rect],
+        _is_primary: bool,
     ) -> Result<Vec<DisplayBuffer>> {
+        if !rois_intersect_framebuffer(rois, width, height) {
+            return Ok(Vec::new());
+        }
+
         let mut results = Vec::new();
 
-        let mut cache = self.cache.borrow_mut();
+        let num_planes: u32 = dmabuf_fds.iter().filter(|opt| opt.is_some()).count().try_into()?;
+        let borrowed_dmabuf_fds = [
+            dmabuf_fds[0].as_ref().map(|fd| fd.as_fd()),
+            dmabuf_fds[1].as_ref().map(|fd| fd.as_fd()),
+            dmabuf_fds[2].as_ref().map(|fd| fd.as_fd()),
+            dmabuf_fds[3].as_ref().map(|fd| fd.as_fd()),
+        ];
+        let offsets = [0i32; 4];
 
-        let cached = if let Some(c) = cache.get_mut(&fb_id) {
-            if c.width == width && c.height == height && c.format == fb_format {
-                Some(c)
-            } else {
-                cache.remove(&fb_id);
-                None
-            }
-        } else {
-            None
-        };
+        // Import the buffer object from DMA-BUFs (does not require Master)
+        let gbm_bo = self
+            .device
+            .import_buffer_object_from_dma_buf_with_modifiers::<()>(
+                num_planes,
+                borrowed_dmabuf_fds,
+                width,
+                height,
+                fb_format,
+                gbm::BufferObjectFlags::RENDERING,
+                pitches,
+                offsets,
+                modifier,
+            )
+            .with_context(|| format!("failed to import BO for plane {}", plane_id))?;
 
-        if let Some(c) = cached {
-            // Use cached BO and mapping
-            let _ = c.bo.map(&self.device, 0, 0, width, height, |mapped_bo| {
-                let sync_fd = c.dmabuf_fd.try_clone().context("failed to clone dmabuf fd")?;
-                let _sync = DmaBufSync::new(sync_fd);
+        let stride = gbm_bo.stride().context("failed to get BO stride")? as usize;
+        let dmabuf_fd = gbm_bo.fd().context("failed to get dmabuf fd from BO for sync")?;
 
-                if rois.is_empty() {
-                    let data = self.read_rect_from_mapped(
-                        mapped_bo,
-                        0,
-                        0,
-                        width as usize,
-                        height as usize,
-                        c.stride,
-                        c.bytes_per_pixel,
-                        fb_format,
-                    );
-                    results.push(DisplayBuffer {
-                        data,
-                        width: width as usize,
-                        height: height as usize,
-                        pixel_format: fb_format,
-                        roi: None,
-                        plane_id,
-                    });
-                } else {
-                    for roi in rois {
-                        let data = self.read_rect_from_mapped(
-                            mapped_bo,
-                            roi.x as usize,
-                            roi.y as usize,
-                            roi.width as usize,
-                            roi.height as usize,
-                            c.stride,
-                            c.bytes_per_pixel,
-                            fb_format,
-                        );
-                        results.push(DisplayBuffer {
-                            data,
-                            width: roi.width as usize,
-                            height: roi.height as usize,
-                            pixel_format: fb_format,
-                            roi: Some(*roi),
-                            plane_id,
-                        });
-                    }
-                }
-                Ok::<(), anyhow::Error>(())
-            })??;
-        } else {
-            // Not in cache, import and map
-            let num_planes: u32 =
-                dmabuf_fds.iter().filter(|opt| opt.is_some()).count().try_into()?;
-            let borrowed_dmabuf_fds = [
-                dmabuf_fds[0].as_ref().map(|fd| fd.as_fd()),
-                dmabuf_fds[1].as_ref().map(|fd| fd.as_fd()),
-                dmabuf_fds[2].as_ref().map(|fd| fd.as_fd()),
-                dmabuf_fds[3].as_ref().map(|fd| fd.as_fd()),
-            ];
-            let offsets = [0i32; 4];
+        let sync_fd = dmabuf_fd.try_clone().context("failed to clone dmabuf fd")?;
+        let _sync = DmaBufSync::new(sync_fd).context("DMA_BUF_IOCTL_SYNC failed")?;
 
-            // Import the buffer object from DMA-BUFs (does not require Master)
-            let gbm_bo = self
-                .device
-                .import_buffer_object_from_dma_buf_with_modifiers::<()>(
-                    num_planes,
-                    borrowed_dmabuf_fds,
-                    width,
-                    height,
-                    fb_format,
-                    gbm::BufferObjectFlags::RENDERING,
-                    pitches,
-                    offsets,
-                    modifier,
-                )
-                .with_context(|| format!("failed to import BO for plane {}", plane_id))?;
-
-            let stride = gbm_bo.stride().context("failed to get BO stride")? as usize;
-            let dmabuf_fd = gbm_bo.fd().context("failed to get dmabuf fd from BO for sync")?;
-
-            // Map and copy pixels
-            let _ = gbm_bo.map(&self.device, 0, 0, width, height, |mapped_bo| {
-                let sync_fd = dmabuf_fd.try_clone().context("failed to clone dmabuf fd")?;
-                let _sync = DmaBufSync::new(sync_fd);
-
-                if rois.is_empty() {
-                    let data = self.read_rect_from_mapped(
-                        mapped_bo,
-                        0,
-                        0,
-                        width as usize,
-                        height as usize,
-                        stride,
-                        bytes_per_pixel,
-                        fb_format,
-                    );
-                    results.push(DisplayBuffer {
-                        data,
-                        width: width as usize,
-                        height: height as usize,
-                        pixel_format: fb_format,
-                        roi: None,
-                        plane_id,
-                    });
-                } else {
-                    for roi in rois {
-                        let data = self.read_rect_from_mapped(
-                            mapped_bo,
-                            roi.x as usize,
-                            roi.y as usize,
-                            roi.width as usize,
-                            roi.height as usize,
-                            stride,
-                            bytes_per_pixel,
-                            fb_format,
-                        );
-                        results.push(DisplayBuffer {
-                            data,
-                            width: roi.width as usize,
-                            height: roi.height as usize,
-                            pixel_format: fb_format,
-                            roi: Some(*roi),
-                            plane_id,
-                        });
-                    }
-                }
-                Ok::<(), anyhow::Error>(())
-            })??;
-
-            // Store in cache
-            if cache.len() > 10 {
-                cache.clear();
-            }
-            cache.insert(
-                fb_id,
-                CachedMapping {
-                    bo: gbm_bo,
-                    dmabuf_fd,
-                    width,
-                    height,
-                    format: fb_format,
-                    stride,
-                    bytes_per_pixel,
-                },
-            );
-        }
+        self.map_and_extract_rois(
+            &gbm_bo,
+            plane_id,
+            fb_format,
+            width,
+            height,
+            stride,
+            bytes_per_pixel,
+            rois,
+            &mut results,
+        )?;
 
         Ok(results)
     }
@@ -698,31 +633,34 @@ impl Screencapper {
         plane_id: u32,
         fb_handle: framebuffer::Handle,
         rois: &[Rect],
+        is_primary: bool,
     ) -> Result<Vec<DisplayBuffer>> {
         // Reuse capture_buffers_roi logic but for a single framebuffer
-        let fb_id = u32::from(fb_handle);
         let fb_info = self.device.get_planar_framebuffer(fb_handle)?;
         let fb_bpp = self.device.get_framebuffer(fb_handle)?.bpp();
         let bytes_per_pixel = usize::try_from(fb_bpp / 8)?;
-
-        let dmabuf_fds = fb_info.buffers().map(|handle_opt| {
-            handle_opt
-                .map(|handle| {
-                    self.device
-                        .buffer_to_prime_fd(handle, 0)
-                        .with_context(|| format!("failed to get prime fd for {handle:?}"))
-                })
-                .transpose()
-        });
-        let dmabuf_fds: [Option<OwnedFd>; 4] = transpose_slice(dmabuf_fds)?;
         let (width, height) = fb_info.size();
+        let fb_format = fb_info.pixel_format();
+
+        let dmabuf_fds = {
+            let dmabuf_fds = fb_info.buffers().map(|handle_opt| {
+                handle_opt
+                    .map(|handle| {
+                        self.device
+                            .buffer_to_prime_fd(handle, 0)
+                            .with_context(|| format!("failed to get prime fd for {handle:?}"))
+                    })
+                    .transpose()
+            });
+            transpose_slice(dmabuf_fds)?
+        };
+
         let pitches = fb_info.pitches().map(i32::try_from);
         let pitches: [i32; 4] = transpose_slice(pitches)?;
 
         self.capture_framebuffer_internal(
             plane_id,
-            fb_id,
-            fb_info.pixel_format(),
+            fb_format,
             width,
             height,
             pitches,
@@ -730,12 +668,27 @@ impl Screencapper {
             dmabuf_fds,
             bytes_per_pixel,
             rois,
+            is_primary,
         )
     }
 
     /// Capture the current contents of all DRM displays associated with this session.
     pub fn capture_buffers(&self) -> Result<Vec<DisplayBuffer>> {
         self.capture_buffers_roi(&[])
+    }
+
+    #[cfg(target_os = "android")]
+    fn get_plane_type(&self, handle: drm::control::plane::Handle) -> Result<u64> {
+        if let Some(type_prop_handle) = self.type_prop {
+            let props = self.device.get_properties(handle)?;
+            let (handles, values) = props.as_props_and_values();
+            for (i, &prop_handle) in handles.iter().enumerate() {
+                if prop_handle == type_prop_handle {
+                    return Ok(values[i]);
+                }
+            }
+        }
+        bail!("Failed to find 'type' property for plane {:?}", handle);
     }
 
     /// Capture the current contents of all DRM displays associated with this session,
@@ -756,8 +709,15 @@ impl Screencapper {
                         Err(_) => continue,
                     };
 
+                    // Only capture from Primary planes to avoid redundant captures and DRM contention.
+                    // Most telltales are in the main UI plane.
+                    let is_primary = matches!(self.get_plane_type(handle), Ok(val) if val == PlaneType::Primary as u64);
+                    if !is_primary {
+                        continue;
+                    }
+
                     if let Some(fb_handle) = plane.framebuffer() {
-                        let fb_id = u32::from(fb_handle);
+                        log::info!("Plane {:?}: fb_handle={:?}", handle, fb_handle);
                         let fb_info = match self.device.get_planar_framebuffer(fb_handle) {
                             Ok(info) => info,
                             Err(_) => continue,
@@ -768,54 +728,58 @@ impl Screencapper {
                             Err(_) => 32, // Default to 32
                         };
                         let bytes_per_pixel = usize::try_from(fb_bpp / 8).unwrap_or(4);
+                        let (width, height) = fb_info.size();
+                        let fb_format = fb_info.pixel_format();
 
-                        let dmabuf_fds = fb_info.buffers().map(|handle_opt| {
-                            handle_opt
-                                .map(|handle| {
-                                    self.device.buffer_to_prime_fd(handle, 0).with_context(|| {
-                                        format!("failed to get prime fd for {handle:?}")
+                        let dmabuf_fds = {
+                            let dmabuf_fds = fb_info.buffers().map(|handle_opt| {
+                                handle_opt
+                                    .map(|handle| {
+                                        self.device.buffer_to_prime_fd(handle, 0).with_context(
+                                            || format!("failed to get prime fd for {handle:?}"),
+                                        )
                                     })
-                                })
-                                .transpose()
-                        });
+                                    .transpose()
+                            });
 
-                        let dmabuf_fds: [Option<OwnedFd>; 4] = match transpose_slice(dmabuf_fds) {
-                            Ok(fds) => fds,
-                            Err(e) => {
-                                log::warn!(
-                                    "Failed to export DMA-BUFs for plane {:?}: {}",
-                                    handle,
-                                    e
-                                );
-                                continue;
+                            match transpose_slice(dmabuf_fds) {
+                                Ok(fds) => fds,
+                                Err(e) => {
+                                    log::warn!(
+                                        "Failed to export DMA-BUFs for plane {:?}: {}",
+                                        handle,
+                                        e
+                                    );
+                                    continue;
+                                }
                             }
                         };
 
-                        let (width, height) = fb_info.size();
                         let pitches = fb_info.pitches().map(i32::try_from);
                         let pitches: [i32; 4] = transpose_slice(pitches).unwrap_or([0i32; 4]);
 
                         data.push((
                             u32::from(handle),
-                            fb_id,
-                            fb_info.pixel_format(),
+                            fb_format,
                             width,
                             height,
                             pitches,
                             fb_info.modifier().unwrap_or(gbm::Modifier::Linear),
                             dmabuf_fds,
                             bytes_per_pixel,
+                            is_primary,
                         ));
                     }
                 }
+                log::info!("Screencap: Found {} planes with framebuffers", data.len());
                 data
             };
 
             // 2. Perform actual pixel capture and imports
-            for (id, fb_id, format, w, h, p, m, fds, bpp) in plane_capture_data {
-                match self
-                    .capture_framebuffer_internal(id, fb_id, format, w, h, p, m, fds, bpp, rois)
-                {
+            for (id, format, w, h, p, m, fds, bpp, is_primary) in plane_capture_data {
+                match self.capture_framebuffer_internal(
+                    id, format, w, h, p, m, fds, bpp, rois, is_primary,
+                ) {
                     Ok(b) => buffers.extend(b),
                     Err(e) => log::error!("Capture failed for plane {}: {}", id, e),
                 }
@@ -832,6 +796,75 @@ impl Screencapper {
 
     #[cfg(target_os = "android")]
     #[allow(clippy::too_many_arguments)]
+    fn map_and_extract_rois(
+        &self,
+        bo: &gbm::BufferObject<()>,
+        plane_id: u32,
+        fb_format: DrmFourcc,
+        width: u32,
+        height: u32,
+        _stride: usize,
+        bytes_per_pixel: usize,
+        rois: &[Rect],
+        results: &mut Vec<DisplayBuffer>,
+    ) -> Result<()> {
+        if rois.is_empty() {
+            let _ = bo.map(&self.device, 0, 0, width, height, |mapped_bo| {
+                self.extract_rois_from_mapped(
+                    mapped_bo,
+                    width,
+                    height,
+                    bytes_per_pixel,
+                    fb_format,
+                    plane_id,
+                    results,
+                );
+                Ok::<(), anyhow::Error>(())
+            })??;
+        } else {
+            for roi in rois {
+                let Some((clamped_w, clamped_h)) = clamp_roi_dimensions(roi, width, height) else {
+                    log::warn!(
+                        "ROI {:?} completely out of bounds for {}x{} framebuffer; skipping map",
+                        roi,
+                        width,
+                        height
+                    );
+                    continue;
+                };
+                let mapped_y = roi.y;
+
+                let _ =
+                    bo.map(&self.device, roi.x, mapped_y, clamped_w, clamped_h, |mapped_bo| {
+                        let data = self.read_rect_from_mapped(
+                            mapped_bo,
+                            0,
+                            0,
+                            clamped_w as usize,
+                            clamped_h as usize,
+                            bytes_per_pixel,
+                            fb_format,
+                            clamped_h as usize,
+                            roi.x as usize,
+                            roi.y as usize,
+                        );
+                        results.push(DisplayBuffer {
+                            data,
+                            width: clamped_w as usize,
+                            height: clamped_h as usize,
+                            pixel_format: fb_format,
+                            roi: Some(*roi),
+                            plane_id,
+                        });
+                        Ok::<(), anyhow::Error>(())
+                    })??;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    #[allow(clippy::too_many_arguments)]
     fn read_rect_from_mapped(
         &self,
         mapped_bo: &gbm::MappedBufferObject<'_, ()>,
@@ -839,49 +872,151 @@ impl Screencapper {
         y: usize,
         width: usize,
         height: usize,
-        stride: usize,
         bytes_per_pixel: usize,
         format: DrmFourcc,
+        fb_height: usize,
+        log_x: usize,
+        log_y: usize,
     ) -> Vec<u8> {
-        let mut data = Vec::with_capacity(width * height * bytes_per_pixel);
-        let mut sum: u64 = 0;
         let buffer = mapped_bo.buffer();
+        let stride = mapped_bo.stride() as usize;
+        let mapped_y = y;
+        if mapped_y.checked_add(height).is_none_or(|end| end > fb_height) {
+            log::error!("Invalid y coordinate {} for fb_height {}", y, fb_height);
+            return Vec::new();
+        }
+        log::info!("READ_RECT: x={}, y={}, w={}, h={}, stride={}, bpp={}, format={:?}, fb_height={}, mapped_y={}", x, y, width, height, stride, bytes_per_pixel, format, fb_height, mapped_y);
+        let (data, sum) =
+            read_rect_from_buffer(buffer, x, mapped_y, width, height, stride, bytes_per_pixel);
+        log::info!("READ_RECT RESULT: sum={}, data_len={}", sum, data.len());
 
-        for row in 0..height {
-            let offset = (y + row) * stride + (x * bytes_per_pixel);
-            let end = offset + width * bytes_per_pixel;
-            if end <= buffer.len() {
-                let row_data = &buffer[offset..end];
+        if !data.is_empty() {
+            let mean = sum / data.len() as u64;
+            log::trace!(
+                "Captured {:?} ROI {}x{} at {},{}: mean pixel value {}, buffer size {}",
+                format,
+                width,
+                height,
+                log_x,
+                log_y,
+                mean,
+                data.len()
+            );
+            if mean > 0 {
+                // Log first non-zero pixel for debugging
+                for i in 0..(data.len() / 4) {
+                    let r = data[i * 4];
+                    let g = data[i * 4 + 1];
+                    let b = data[i * 4 + 2];
+                    if r > 0 || g > 0 || b > 0 {
+                        log::trace!(
+                            "First non-zero pixel in ROI at index {}: [{}, {}, {}, {}]",
+                            i,
+                            r,
+                            g,
+                            b,
+                            data[i * 4 + 3]
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        data
+    }
+
+    #[cfg(target_os = "android")]
+    #[allow(clippy::too_many_arguments)]
+    fn extract_rois_from_mapped(
+        &self,
+        mapped_bo: &gbm::MappedBufferObject<'_, ()>,
+        width: u32,
+        height: u32,
+        bytes_per_pixel: usize,
+        fb_format: DrmFourcc,
+        plane_id: u32,
+        results: &mut Vec<DisplayBuffer>,
+    ) {
+        let data = self.read_rect_from_mapped(
+            mapped_bo,
+            0,
+            0,
+            width as usize,
+            height as usize,
+            bytes_per_pixel,
+            fb_format,
+            height as usize,
+            0,
+            0,
+        );
+        results.push(DisplayBuffer {
+            data,
+            width: width as usize,
+            height: height as usize,
+            pixel_format: fb_format,
+            roi: None,
+            plane_id,
+        });
+    }
+}
+
+#[allow(dead_code)]
+fn read_rect_from_buffer(
+    buffer: &[u8],
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+    bytes_per_pixel: usize,
+) -> (Vec<u8>, u64) {
+    let width_bytes = match width.checked_mul(bytes_per_pixel) {
+        Some(wb) => wb,
+        None => {
+            log::error!("Requested ROI width overflows usize");
+            return (Vec::new(), 0);
+        }
+    };
+    let capacity = height.checked_mul(width_bytes);
+
+    let mut data = match capacity {
+        Some(cap) => Vec::with_capacity(cap),
+        None => {
+            log::error!("Requested ROI size overflows usize");
+            return (Vec::new(), 0);
+        }
+    };
+    let mut sum: u64 = 0;
+
+    for row in 0..height {
+        let offset = (|| {
+            let y_row = y.checked_add(row)?;
+            let y_row_stride = y_row.checked_mul(stride)?;
+            let x_bpp = x.checked_mul(bytes_per_pixel)?;
+            y_row_stride.checked_add(x_bpp)
+        })();
+
+        let end = offset.and_then(|off| off.checked_add(width_bytes));
+
+        match (offset, end) {
+            (Some(off), Some(e)) if e <= buffer.len() => {
+                let row_data = &buffer[off..e];
                 data.extend_from_slice(row_data);
                 for &b in row_data {
                     sum += b as u64;
                 }
-            } else {
-                log::error!("Row {} out of bounds: {} > {}", row, end, buffer.len());
-                data.resize(data.len() + width * bytes_per_pixel, 0);
+            }
+            (Some(_), Some(e)) => {
+                log::error!("Row {} out of bounds: {} > {}", row, e, buffer.len());
+                data.resize(data.len() + width_bytes, 0);
+            }
+            _ => {
+                log::error!("Integer overflow calculating offset for row {}", row);
+                data.resize(data.len() + width_bytes, 0);
             }
         }
-
-        if !data.is_empty() {
-            let mean = sum / data.len() as u64;
-            if mean == 0 {
-                log::info!(
-                    "Captured buffer for format {:?} is entirely black (all zeros).",
-                    format
-                );
-            }
-            log::info!(
-                "Captured {:?} ROI {}x{} at {},{}: mean pixel value {}",
-                format,
-                width,
-                height,
-                x,
-                y,
-                mean
-            );
-        }
-        data
     }
+    (data, sum)
 }
 
 /// Capture the current contents of all DRM displays associated with a DRM device `device_path`,
@@ -896,10 +1031,11 @@ pub fn screencap_device_to_buffers(
 
 // Serialize pixel data as a BMP file.
 //
+/// Serializes raw pixel data into BMP format.
 // The pixel data has to be a multiple of [width] pixels long.
 #[cfg(target_os = "android")]
-fn make_bmp(pixels: &[u8], width: usize, pixel_format: DrmFourcc) -> Result<Vec<u8>> {
-    eprintln!("pixel format: {pixel_format:?}");
+pub fn make_bmp(pixels: &[u8], width: usize, pixel_format: DrmFourcc) -> Result<Vec<u8>> {
+    log::debug!("pixel format: {pixel_format:?}");
     // BMP reverses rows, uses (A)BGR (big-endian, AKA RGB(A) little-endian), and assumes rows are
     // padded to multiple of 4B
     let (pixels, bytes_per_pixel) = match pixel_format {
@@ -964,7 +1100,9 @@ pub fn screencap_device(device_path: &Path, output_directory: &Path) -> Result<(
                     SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros(),
                 ));
 
-                match sc.capture_framebuffer_roi(idx as u32, fb_handle, &[]) {
+                let is_primary = matches!(sc.get_plane_type(handle), Ok(val) if val == PlaneType::Primary as u64);
+
+                match sc.capture_framebuffer_roi(idx as u32, fb_handle, &[], is_primary) {
                     Ok(buffers) => {
                         for buffer in buffers {
                             let bmp = make_bmp(&buffer.data, buffer.width, buffer.pixel_format)
@@ -972,13 +1110,13 @@ pub fn screencap_device(device_path: &Path, output_directory: &Path) -> Result<(
                             if let Err(e) = std::fs::write(&path, bmp)
                                 .with_context(|| format!("failed to write to {}", path.display()))
                             {
-                                eprintln!("failed to save {}: {}", path.display(), e);
+                                log::error!("failed to save {}: {}", path.display(), e);
                             } else {
-                                println!("{}", path.display());
+                                log::info!("{}", path.display());
                             }
                         }
                     }
-                    Err(e) => eprintln!("failed to capture {}: {}", path.display(), e),
+                    Err(e) => log::error!("failed to capture {}: {}", path.display(), e),
                 }
             }
         }
@@ -1045,6 +1183,31 @@ mod tests {
     }
 
     #[test]
+    fn test_transpose_slice_drops_on_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        let input: [Result<DropCounter, &str>; 3] =
+            [Ok(DropCounter(counter.clone())), Err("error"), Ok(DropCounter(counter.clone()))];
+
+        let res = transpose_slice(input);
+        assert!(res.is_err());
+        // The first element was Ok(DropCounter) and must be dropped.
+        // The third element (Ok) is also consumed/dropped since input is passed by value.
+        // So both DropCounters should be dropped.
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     #[cfg(target_os = "android")]
     fn test_make_bmp() {
         // 2x2 image, ARGB8888
@@ -1091,5 +1254,280 @@ mod tests {
         ];
 
         assert_eq!(&bmp[pixel_start..], &expected_data[..]);
+    }
+
+    #[test]
+    fn test_read_rect_from_buffer() {
+        // Create a mock 4x4 image, 4 bytes per pixel (e.g. ARGB8888)
+        // Stride is 4 * 4 = 16 bytes.
+        // Populate each pixel with its coordinate (row * 10 + col) in all 4 channels.
+        let mut buffer = vec![0u8; 4 * 4 * 4];
+        for row in 0..4 {
+            for col in 0..4 {
+                let val = (row * 10 + col) as u8;
+                let offset = row * 16 + col * 4;
+                buffer[offset] = val;
+                buffer[offset + 1] = val;
+                buffer[offset + 2] = val;
+                buffer[offset + 3] = val;
+            }
+        }
+
+        // Extract a 2x2 ROI from (x=1, y=1)
+        // Expected pixels:
+        // (1,1): 11, (1,2): 12
+        // (2,1): 21, (2,2): 22
+        let (data, sum) = read_rect_from_buffer(
+            &buffer, 1,  // x
+            1,  // y
+            2,  // width
+            2,  // height
+            16, // stride
+            4,  // bytes_per_pixel
+        );
+
+        assert_eq!(data.len(), 2 * 2 * 4);
+        let expected_data = vec![
+            11, 11, 11, 11, 12, 12, 12, 12, // row y=1
+            21, 21, 21, 21, 22, 22, 22, 22, // row y=2
+        ];
+        assert_eq!(data, expected_data);
+        assert_eq!(sum, expected_data.iter().map(|&x| x as u64).sum());
+    }
+
+    #[test]
+    fn test_read_rect_from_buffer_out_of_bounds() {
+        let buffer = vec![1u8; 16]; // 4x4 image, 1 byte per pixel, stride 4
+                                    // Extract 2x2 ROI at (3,3) which is out of bounds
+        let (data, sum) = read_rect_from_buffer(
+            &buffer, 3, // x
+            3, // y
+            2, // width
+            2, // height
+            4, // stride
+            1, // bytes_per_pixel
+        );
+        // Rows exceeding buffer.len() should be zero-padded.
+        assert_eq!(data, vec![0, 0, 0, 0]);
+        assert_eq!(sum, 0);
+    }
+
+    #[test]
+    fn test_read_rect_from_buffer_with_padding() {
+        // 4x4 image, 1 byte per pixel, but stride is 8 (4 bytes of padding at the end of each row)
+        let mut buffer = vec![0u8; 32];
+        for row in 0..4 {
+            for col in 0..4 {
+                buffer[row * 8 + col] = (row * 10 + col) as u8;
+            }
+        }
+        let (data, sum) = read_rect_from_buffer(
+            &buffer, 1, // x
+            1, // y
+            2, // width
+            2, // height
+            8, // stride
+            1, // bytes_per_pixel
+        );
+        assert_eq!(data, vec![11, 12, 21, 22]);
+        assert_eq!(sum, 11 + 12 + 21 + 22);
+    }
+
+    #[test]
+    fn test_read_rect_from_buffer_overflow() {
+        let buffer = vec![1u8; 16];
+        let (data, sum) = read_rect_from_buffer(
+            &buffer,
+            usize::MAX, // x
+            0,          // y
+            2,          // width
+            2,          // height
+            8,          // stride
+            4,          // bytes_per_pixel
+        );
+        assert_eq!(data.len(), 2 * 2 * 4);
+        assert_eq!(data, vec![0u8; 16]); // Should be zero-padded on overflow
+        assert_eq!(sum, 0);
+    }
+
+    #[test]
+    fn test_check_rois_fit() {
+        let rois = vec![
+            Rect { x: 0, y: 0, width: 10, height: 10 },
+            Rect { x: 5, y: 5, width: 5, height: 5 },
+        ];
+        // Fits perfectly
+        assert!(check_rois_fit(10, 10, &rois));
+        assert!(check_rois_fit(20, 20, &rois));
+
+        // Bounding box exceeds width
+        assert!(!check_rois_fit(9, 10, &rois));
+
+        // Bounding box exceeds height
+        assert!(!check_rois_fit(10, 9, &rois));
+
+        // Empty ROIs always fit
+        assert!(check_rois_fit(0, 0, &[]));
+        assert!(check_rois_fit(100, 100, &[]));
+
+        // Overflow checks
+        let overflow_rois = vec![Rect { x: u32::MAX, y: 0, width: 10, height: 10 }];
+        assert!(!check_rois_fit(100, 100, &overflow_rois));
+    }
+
+    #[test]
+    fn test_rois_intersect_framebuffer() {
+        let width = 100;
+        let height = 100;
+
+        // Empty ROIs list -> always intersects (full capture)
+        assert!(rois_intersect_framebuffer(&[], width, height));
+
+        // Single ROI fully inside
+        assert!(rois_intersect_framebuffer(
+            &[Rect { x: 10, y: 10, width: 20, height: 20 }],
+            width,
+            height
+        ));
+
+        // Single ROI at top-left edge
+        assert!(rois_intersect_framebuffer(
+            &[Rect { x: 0, y: 0, width: 10, height: 10 }],
+            width,
+            height
+        ));
+
+        // Single ROI partially outside (origin inside)
+        assert!(rois_intersect_framebuffer(
+            &[Rect { x: 90, y: 90, width: 50, height: 50 }],
+            width,
+            height
+        ));
+
+        // Single ROI with x == width (completely outside)
+        assert!(!rois_intersect_framebuffer(
+            &[Rect { x: 100, y: 10, width: 10, height: 10 }],
+            width,
+            height
+        ));
+
+        // Single ROI with y == height (completely outside)
+        assert!(!rois_intersect_framebuffer(
+            &[Rect { x: 10, y: 100, width: 10, height: 10 }],
+            width,
+            height
+        ));
+
+        // Single ROI with x > width
+        assert!(!rois_intersect_framebuffer(
+            &[Rect { x: 200, y: 10, width: 10, height: 10 }],
+            width,
+            height
+        ));
+
+        // Single ROI with y > height
+        assert!(!rois_intersect_framebuffer(
+            &[Rect { x: 10, y: 200, width: 10, height: 10 }],
+            width,
+            height
+        ));
+
+        // Multiple ROIs: at least one valid
+        let mixed_rois = [
+            Rect { x: 200, y: 200, width: 10, height: 10 },
+            Rect { x: 50, y: 50, width: 10, height: 10 },
+        ];
+        assert!(rois_intersect_framebuffer(&mixed_rois, width, height));
+
+        // Multiple ROIs: none valid
+        let all_invalid = [
+            Rect { x: 200, y: 200, width: 10, height: 10 },
+            Rect { x: 100, y: 50, width: 10, height: 10 },
+            Rect { x: 50, y: 100, width: 10, height: 10 },
+        ];
+        assert!(!rois_intersect_framebuffer(&all_invalid, width, height));
+
+        // Extreme u32::MAX coordinate
+        assert!(!rois_intersect_framebuffer(
+            &[Rect { x: u32::MAX, y: u32::MAX, width: 10, height: 10 }],
+            width,
+            height
+        ));
+    }
+
+    #[test]
+    fn test_clamp_roi_dimensions() {
+        let width = 100;
+        let height = 100;
+
+        // Fully contained ROI
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 10, y: 10, width: 20, height: 30 }, width, height),
+            Some((20, 30))
+        );
+
+        // Clamped at right edge
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 80, y: 10, width: 50, height: 30 }, width, height),
+            Some((20, 30))
+        );
+
+        // Clamped at bottom edge
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 10, y: 80, width: 20, height: 50 }, width, height),
+            Some((20, 20))
+        );
+
+        // Clamped at bottom-right corner
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 90, y: 95, width: 30, height: 20 }, width, height),
+            Some((10, 5))
+        );
+
+        // Exact match
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 0, y: 0, width: 100, height: 100 }, width, height),
+            Some((100, 100))
+        );
+
+        // Completely out of bounds (x >= width)
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 100, y: 10, width: 20, height: 20 }, width, height),
+            None
+        );
+
+        // Completely out of bounds (y >= height)
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 10, y: 100, width: 20, height: 20 }, width, height),
+            None
+        );
+
+        // Zero width
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 10, y: 10, width: 0, height: 20 }, width, height),
+            None
+        );
+
+        // Zero height
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 10, y: 10, width: 20, height: 0 }, width, height),
+            None
+        );
+
+        // Zero width and height
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 10, y: 10, width: 0, height: 0 }, width, height),
+            None
+        );
+
+        // Large overflow coordinates
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: u32::MAX, y: 0, width: 10, height: 10 }, width, height),
+            None
+        );
+        assert_eq!(
+            clamp_roi_dimensions(&Rect { x: 0, y: u32::MAX, width: 10, height: 10 }, width, height),
+            None
+        );
     }
 }

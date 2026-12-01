@@ -1,11 +1,13 @@
 {
-  "splash_document_id": "gPaCyNTQX2UmZnRA1gahDk",
-  "document_id": "JNyza4TK8ng7y1OZo1ao39",
+  "base_config_path": "sdv/config/base-config.json",
+  "document_id": "single_display.dcf",
   "displays": [
     {
       "id": 1,
+      "name": "main",
       "display_params": {
         "path": "/dev/dri/card0",
+        "connector_interface": "Virtual",
         "interface_id": "2",
         "use_exact_size": "false",
         "use_preferred_mode": "false",
@@ -14,14 +16,10 @@
       "width": 1920,
       "height": 1080,
       "dpi": 160,
-      "root_node_id": "#HAR-stage"
+      "root_node_id": "#HAR-stage",
+      "qnx_window_name": "sdv_media_main_display"
     }
   ],
   "camera_server_address": "0.0.0.0:8001",
-  "rpc_server_addresses": ["0.0.0.0:50051", "0.0.0.0:7001"],
-  "camera_config_file_path": "/data/vendor/com.google.display_safety.har/assets/sdv/config/harry-camera-config-android.json",
-  "chimes_config_file_path": "/data/vendor/com.google.display_safety.har/assets/sdv/config/harry-chimes-config.json",
-  "locales_path": "/data/vendor/com.google.display_safety.har/assets/common/localization/locales",
-  "resources_path": "/data/vendor/com.google.display_safety.har/assets",
-  "fonts_path": "/data/vendor/com.google.display_safety.har/assets/common/localization/fonts"
+  "host_console": "/dev/hvc3"
 }

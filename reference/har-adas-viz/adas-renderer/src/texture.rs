@@ -21,7 +21,8 @@ use std::collections::HashMap;
 /// This function allocates standard OpenGL textures for uncompressed pixel data
 /// and uploads KTX2 textures using appropriate compressed formats or fallback unpacking.
 ///
-/// # Safety:
+/// # Safety
+///
 /// The provided `gl` context must be valid and the calling thread must have an
 /// active, bound OpenGL context that matches `gl`.
 pub unsafe fn load_textures(
@@ -31,8 +32,10 @@ pub unsafe fn load_textures(
     let mut loaded_textures: HashMap<usize, glow::Texture> = HashMap::new();
 
     for tex in textures {
-        let texture_id = gl.create_texture().unwrap();
-        gl.bind_texture(glow::TEXTURE_2D, Some(texture_id));
+        // SAFETY: Caller guarantees valid GL context
+        let texture_id = unsafe { gl.create_texture() }.unwrap();
+        // SAFETY: Caller guarantees valid GL context
+        unsafe { gl.bind_texture(glow::TEXTURE_2D, Some(texture_id)) };
 
         if tex.format == model::TextureFormat::Ktx2 {
             let mut cursor = std::io::Cursor::new(&tex.data);
@@ -41,28 +44,34 @@ pub unsafe fn load_textures(
                     if !level.faces.is_empty() {
                         let face_data = &level.faces[0];
                         if ktx.is_compressed() {
-                            gl.compressed_tex_image_2d(
-                                glow::TEXTURE_2D,
-                                level_idx as i32,
-                                ktx.gl_internal_format(),
-                                level.width as i32,
-                                level.height as i32,
-                                0,
-                                face_data.len() as i32,
-                                face_data,
-                            );
+                            // SAFETY: Caller guarantees valid GL context
+                            unsafe {
+                                gl.compressed_tex_image_2d(
+                                    glow::TEXTURE_2D,
+                                    level_idx as i32,
+                                    ktx.gl_internal_format(),
+                                    level.width as i32,
+                                    level.height as i32,
+                                    0,
+                                    face_data.len() as i32,
+                                    face_data,
+                                )
+                            };
                         } else {
-                            gl.tex_image_2d(
-                                glow::TEXTURE_2D,
-                                level_idx as i32,
-                                ktx.gl_internal_format(),
-                                level.width as i32,
-                                level.height as i32,
-                                0,
-                                ktx.gl_format(),
-                                ktx.gl_type(),
-                                glow::PixelUnpackData::Slice(Some(face_data)),
-                            );
+                            // SAFETY: Caller guarantees valid GL context
+                            unsafe {
+                                gl.tex_image_2d(
+                                    glow::TEXTURE_2D,
+                                    level_idx as i32,
+                                    ktx.gl_internal_format(),
+                                    level.width as i32,
+                                    level.height as i32,
+                                    0,
+                                    ktx.gl_format(),
+                                    ktx.gl_type(),
+                                    glow::PixelUnpackData::Slice(Some(face_data)),
+                                )
+                            };
                         }
                     }
                 }
@@ -78,36 +87,43 @@ pub unsafe fn load_textures(
                 model::TextureFormat::Ktx2 => unreachable!(),
             };
 
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                internal_format as i32,
-                tex.width as i32,
-                tex.height as i32,
-                0,
-                format,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&tex.data)),
-            );
+            // SAFETY: Caller guarantees valid GL context
+            unsafe {
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    internal_format as i32,
+                    tex.width as i32,
+                    tex.height as i32,
+                    0,
+                    format,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&tex.data)),
+                )
+            };
 
             if tex.gen_mipmaps {
-                gl.generate_mipmap(glow::TEXTURE_2D);
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.generate_mipmap(glow::TEXTURE_2D) };
             }
         }
 
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MIN_FILTER,
-            tex.sampler.min_filter as _,
-        );
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MAG_FILTER,
-            tex.sampler.mag_filter as _,
-        );
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, tex.sampler.wrap_s as _);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, tex.sampler.wrap_t as _);
+        // SAFETY: Caller guarantees valid GL context
+        unsafe {
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                tex.sampler.min_filter as _,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                tex.sampler.mag_filter as _,
+            );
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, tex.sampler.wrap_s as _);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, tex.sampler.wrap_t as _)
+        };
 
         loaded_textures.insert(tex.id, texture_id);
     }

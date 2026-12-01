@@ -161,6 +161,10 @@ pub struct HarExternalRenderContext {
 
 impl Drop for HarExternalRenderContext {
     fn drop(&mut self) {
+        // Drop all scenes (and their SurfacePools) before destroying the context,
+        // so SurfacePool::drop can still use the context to clean up textures.
+        self.scenes.clear();
+
         let egl_display = self.display.as_egl_display();
 
         match EGL.make_current(egl_display, None, None, None) {
@@ -238,7 +242,7 @@ impl HarExternalRenderContext {
     ) -> Result<(), HarGlError> {
         let mut surface_pool = SurfacePool::new(
             self.display.clone(),
-            &self.context,
+            self.context,
             width as usize,
             height as usize,
             SURFACE_COUNT,
@@ -341,9 +345,7 @@ impl HarExternalRenderContext {
             match receiver.try_recv() {
                 Ok(surface) => {
                     // A SharedSurface was returned, try to unshare it now.
-                    // SAFETY: The context is made current before calling this function, so the
-                    // following operation is safe.
-                    match unsafe { scene.surface_pool.unshare_surface(surface) } {
+                    match scene.surface_pool.unshare_surface(surface) {
                         Ok(()) => {
                             // Remember that a surface was returned.
                             returned = true;
@@ -400,11 +402,7 @@ impl HarExternalRenderContext {
         // If a surface is currently ready, but not claimed by another thread,
         // return it to the surface pool.
         if let Some(ready_surface) = scene.ready_surface.take() {
-            // SAFETY: The context is made current before calling this function, so the following
-            // operation is safe.
-            unsafe {
-                scene.surface_pool.unshare_surface(ready_surface)?;
-            }
+            scene.surface_pool.unshare_surface(ready_surface)?;
         }
 
         // Try to grab a new render surface from the pool.

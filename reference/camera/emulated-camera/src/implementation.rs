@@ -571,7 +571,7 @@ mod tests {
     use har_platform_api::looper::create_resource_manager_client;
     use har_platform_api::vehicle_data::vehicle_data_new;
     use har_types::resources::ResourceToken;
-    use rand::Rng;
+    use rand::prelude::*;
 
     use log::{debug, error};
     use std::collections::VecDeque;
@@ -767,9 +767,9 @@ mod tests {
         let mut output = vec![0u8; length * bpp];
 
         // Fill a buffer with a test pattern.u
-        let mut rng = rand::thread_rng();
-        let brightness = rng.gen_range(std::u8::MIN..std::u8::MAX) as u32;
-        let gamma = rng.gen_range(1..500) as u32;
+        let mut rng = rand::rng();
+        let brightness = rng.random_range(std::u8::MIN..std::u8::MAX) as u32;
+        let gamma = rng.random_range(1..500) as u32;
         assert!(
             CameraDevice::fill_buffer(
                 &mut buffer,
@@ -894,16 +894,16 @@ mod tests {
         let config = CameraStreamConfiguration {
             width: 32,
             height: 16,
-            frame_rate: FrameRate::new(1, 1),
+            frame_rate: FrameRate::new(10, 1),
             format: CameraColorFormat::RGBA32,
         };
 
         for _ in 0..3 {
             // Randomly pick parameters for this iteration.
-            let mut rng = rand::thread_rng();
-            let brightness = rng.gen_range(std::u8::MIN..std::u8::MAX) as u32;
-            let gamma = rng.gen_range(1..500) as u32;
-            let speed = rng.gen_range(1..10) as u32;
+            let mut rng = rand::rng();
+            let brightness = rng.random_range(std::u8::MIN..std::u8::MAX) as u32;
+            let gamma = rng.random_range(1..500) as u32;
+            let speed = rng.random_range(1..10) as u32;
 
             for desc in cameras.iter() {
                 let dummy_token = ResourceToken::new(0, 0);

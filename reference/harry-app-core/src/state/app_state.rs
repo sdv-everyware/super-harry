@@ -15,7 +15,9 @@
  */
 
 use crate::ui::model::{HarUIStyle, HarUIWrapperVariant};
+
 use har_platform_api::camera::FrameBufferEventDesc;
+use har_types::animation::AnimationName;
 use harry::design_tokens_and_variables::{VariableMode, VariableSource};
 use harry::state::Remember;
 use std::collections::{BTreeSet, HashMap};
@@ -23,21 +25,53 @@ use std::time::Instant;
 
 use crate::state::actions::ContainerSize;
 use crate::state::app_state::VehicleDoor::Locked;
-#[cfg(feature = "ego-car")]
 use crate::state::ego_car::EgoCarState;
 use crate::state::timer::DelayedActions;
+use crate::test_log::TestLog;
 use har_platform_api::i18n::locale::Locale;
 use har_platform_api::looper::DisplayId;
+
+/// Represents a static UI element from data.json.
+#[derive(serde::Deserialize, Debug, Clone)]
+pub struct StaticUiElement {
+    /// The X coordinate.
+    pub x: u32,
+    /// The Y coordinate.
+    pub y: u32,
+    /// The width.
+    pub width: u32,
+    /// The height.
+    pub height: u32,
+    /// The element name.
+    pub name: String,
+}
+
+/// Represents the data.json structure.
+#[derive(serde::Deserialize, Debug, Clone)]
+pub struct DataJson {
+    /// The static UI elements.
+    pub static_ui_elements: Vec<StaticUiElement>,
+}
 
 /// The top-level state for the application.
 #[derive(Debug)]
 pub struct State {
+    /// The step of the welcome animation.
+    pub welcome_animation_step: u8,
+    /// The timer guard for the welcome animation cycle.
+    pub welcome_animation_timer: Option<crate::state::timer::DelayedActionRequest>,
+    /// The timer guard for the heartbeat icon long press debug menu toggle.
+    pub heartbeat_long_press_timer: Option<crate::state::timer::DelayedActionRequest>,
+    /// The timer guard for the telltale icon long press move buggy action.
+    pub telltale_long_press_timer: Option<crate::state::timer::DelayedActionRequest>,
     /// The timer for delayed actions.
     pub timer: DelayedActions,
     /// The state of the vehicle.
     pub vehicle: VehicleState,
     /// The state of the guest.
     pub guest: GuestInfo,
+    /// Map of display_id to GuestState for multi-display support.
+    pub guest_states: HashMap<u32, GuestState>,
     /// The settings state.
     pub settings: SettingsState,
     /// The camera preview state.
@@ -45,10 +79,13 @@ pub struct State {
     /// The instrument cluster state.
     pub instrument_cluster: GuestInfo,
     /// The ego car state.
-    #[cfg(feature = "ego-car")]
     pub ego_car: EgoCarState,
     /// The container size.
     pub container_size: HashMap<DisplayId, ContainerSize>,
+    /// The display initialization error.
+    pub display_error: Option<String>,
+    /// The instantiated test event logger.
+    pub test_log: TestLog,
 }
 
 /// Represents an active alert.
@@ -68,12 +105,18 @@ impl ActiveAlert {
 }
 
 impl State {
-    /// Creates an empty state.
-    pub fn empty_state(delayed_actions: DelayedActions) -> State {
+    /// Creates an empty state and accepts an explicit TestLog instance.
+    pub fn empty_state(delayed_actions: DelayedActions, test_log: TestLog) -> State {
         State {
+            welcome_animation_step: 0,
+            welcome_animation_timer: None,
+            heartbeat_long_press_timer: None,
+            telltale_long_press_timer: None,
             container_size: HashMap::new(),
             timer: delayed_actions,
             guest: GuestInfo { state: GuestState::Disconnected, uptime: 0 },
+            guest_states: HashMap::new(),
+            test_log,
             vehicle: VehicleState {
                 gear: "P".into(),
                 charging: false,
@@ -85,6 +128,7 @@ impl State {
                 ev_battery_level: EvBatteryLevel::default(),
                 active_alerts: BTreeSet::new(),
                 current_alert: Remember::new(None),
+                hvac: HvacState::default(),
             },
             settings: SettingsState {
                 theme: HarryAppTheme::MaterialTheme,
@@ -101,6 +145,16 @@ impl State {
                 // Switch between Local or Remote VariableCollection
                 variable_source: VariableSourceSetting::Remote,
                 debug_state: Default::default(),
+                debug_menu_visible: false,
+                ignore_vehicle_data: false,
+                show_sm_outlines: true,
+                debug_panel_tab: Default::default(),
+                always_heartbeat_enabled: false,
+                actual_guest_states: HashMap::new(),
+                enable_debug_mode: false,
+                color_tokens: HashMap::new(),
+                animation_name: None,
+                animation_overrides: HashMap::new(),
             },
             camera_preview: CameraPreviewState {
                 framebuffer: None,
@@ -108,8 +162,8 @@ impl State {
                 last_update: Instant::now(),
             },
             instrument_cluster: GuestInfo { state: GuestState::Disconnected, uptime: 0 },
-            #[cfg(feature = "ego-car")]
             ego_car: Default::default(),
+            display_error: None,
         }
     }
 }
@@ -144,6 +198,60 @@ pub struct SettingsState {
     pub variable_source: VariableSourceSetting,
     /// The debug mode.
     pub debug_state: DebugState,
+    /// Whether the on-screen debug menu overlay is visible.
+    pub debug_menu_visible: bool,
+    /// Whether to ignore incoming vehicle data (for debugging/testing).
+    pub ignore_vehicle_data: bool,
+    /// Whether to show safety monitor outlines in the UI.
+    pub show_sm_outlines: bool,
+    /// The currently selected tab in the debug panel.
+    pub debug_panel_tab: DebugPanelTabSetting,
+    /// Whether heartbeat override is enabled.
+    pub always_heartbeat_enabled: bool,
+    /// Real guest states saved during override.
+    pub actual_guest_states: HashMap<u32, GuestState>,
+    /// Whether debug mode is explicitly enabled.
+    pub enable_debug_mode: bool,
+    /// Color tokens map overrides.
+    pub color_tokens: HashMap<String, dc_bundle::color::Color>,
+    /// Global animation override currently active.
+    pub animation_name: Option<AnimationName>,
+    /// Node-specific animation overrides keyed by node identifier.
+    pub animation_overrides: HashMap<String, AnimationName>,
+}
+
+/// Represents the selected tab in the debug panel.
+#[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub enum DebugPanelTabSetting {
+    /// The theme selection and general controls tab.
+    #[default]
+    Theme,
+    /// The safety monitor telltales controls tab.
+    SafetyMonitor,
+}
+
+impl SettingsState {
+    /// Toggle through UI style variants
+    pub fn toggle_ui_style(&mut self) {
+        match self.ui_style {
+            HarUIStyle::Modern => self.ui_style = HarUIStyle::ModernADAS,
+            HarUIStyle::ModernADAS => self.ui_style = HarUIStyle::Retro,
+            HarUIStyle::Retro => self.ui_style = HarUIStyle::RetroADAS,
+            HarUIStyle::RetroADAS => self.ui_style = HarUIStyle::Compact,
+            HarUIStyle::Compact => self.ui_style = HarUIStyle::Thin,
+            // Medium currently crashes due to no #HAR-UI node found.
+            //HarUIStyle::Thin => self.ui_style = HarUIStyle::Medium,
+            HarUIStyle::Thin => self.ui_style = HarUIStyle::Maps,
+            HarUIStyle::Medium => self.ui_style = HarUIStyle::Maps,
+            HarUIStyle::Maps => self.ui_style = HarUIStyle::Modern,
+            HarUIStyle::ModernCamera => self.ui_style = HarUIStyle::RetroCamera,
+            HarUIStyle::RetroCamera => self.ui_style = HarUIStyle::CompactCamera,
+            HarUIStyle::CompactCamera => self.ui_style = HarUIStyle::ThinCamera,
+            HarUIStyle::ThinCamera => self.ui_style = HarUIStyle::MediumCamera,
+            HarUIStyle::MediumCamera => self.ui_style = HarUIStyle::MapsCamera,
+            HarUIStyle::MapsCamera => self.ui_style = HarUIStyle::ModernCamera,
+        }
+    }
 }
 
 /// Represents the variable source setting.
@@ -219,11 +327,14 @@ pub enum HarryAppTheme {
     LocalMaterialTheme,
     /// A local custom theme.
     LocalCustomTheme,
+    /// Material You dynamic theme.
+    MaterialYou,
 }
 const HARRY_APP_MATERIAL_THEME_NAME: &str = "material-theme";
 const HARRY_APP_CUSTOM_THEME_NAME: &str = "custom-theme";
 const HARRY_APP_LOCAL_MATERIAL_THEME_NAME: &str = "local-material-theme";
 const HARRY_APP_LOCAL_CUSTOM_THEME_NAME: &str = "local-custom-theme";
+const HARRY_APP_MATERIAL_YOU_THEME_NAME: &str = "material-you";
 impl HarryAppTheme {
     /// Returns the name of the theme.
     pub fn name(&self) -> String {
@@ -232,6 +343,7 @@ impl HarryAppTheme {
             HarryAppTheme::CustomTheme => HARRY_APP_CUSTOM_THEME_NAME.to_string(),
             HarryAppTheme::LocalMaterialTheme => HARRY_APP_LOCAL_MATERIAL_THEME_NAME.to_string(),
             HarryAppTheme::LocalCustomTheme => HARRY_APP_LOCAL_CUSTOM_THEME_NAME.to_string(),
+            HarryAppTheme::MaterialYou => HARRY_APP_MATERIAL_YOU_THEME_NAME.to_string(),
         }
     }
 
@@ -242,6 +354,7 @@ impl HarryAppTheme {
             HARRY_APP_CUSTOM_THEME_NAME => Some(HarryAppTheme::CustomTheme),
             HARRY_APP_LOCAL_MATERIAL_THEME_NAME => Some(HarryAppTheme::LocalMaterialTheme),
             HARRY_APP_LOCAL_CUSTOM_THEME_NAME => Some(HarryAppTheme::LocalCustomTheme),
+            HARRY_APP_MATERIAL_YOU_THEME_NAME => Some(HarryAppTheme::MaterialYou),
             _ => None,
         }
     }
@@ -405,6 +518,10 @@ pub struct Telltales {
     pub speed_limit: i32,
     /// The emergency light telltale.
     pub emergency_light: bool,
+    /// The open doors telltale.
+    pub open_doors: bool,
+    /// The open trunk telltale.
+    pub open_trunk: bool,
 }
 
 impl Telltales {
@@ -448,6 +565,80 @@ impl Default for Telltales {
             speed_limit_displayed: true,
             speed_limit: 65i32,
             emergency_light: false,
+            open_doors: false,
+            open_trunk: false,
+        }
+    }
+}
+
+/// Represents the state of HVAC control.
+#[derive(Debug)]
+pub struct HvacState {
+    /// AC state.
+    pub ac_on: bool,
+    /// Fan state.
+    pub fan_on: bool,
+    /// Vent defrost state.
+    pub vent_defrost_on: bool,
+    /// Vent face state.
+    pub vent_face_on: bool,
+    /// Vent feet state.
+    pub vent_feet_on: bool,
+    /// Left seat heat level.
+    pub left_seat_heat_level: u8,
+    /// Right seat heat level.
+    pub right_seat_heat_level: u8,
+    /// AC pressed state.
+    pub ac_pressed: bool,
+    /// Fan pressed state.
+    pub fan_pressed: bool,
+    /// Vent defrost pressed state.
+    pub vent_defrost_pressed: bool,
+    /// Vent face pressed state.
+    pub vent_face_pressed: bool,
+    /// Vent feet pressed state.
+    pub vent_feet_pressed: bool,
+    /// Left seat heat pressed state.
+    pub left_seat_heat_pressed: bool,
+    /// Right seat heat pressed state.
+    pub right_seat_heat_pressed: bool,
+    /// Left temperature.
+    pub left_temp: u32,
+    /// Right temperature.
+    pub right_temp: u32,
+    /// Left temp minus pressed state.
+    pub left_temp_minus_pressed: bool,
+    /// Left temp plus pressed state.
+    pub left_temp_plus_pressed: bool,
+    /// Right temp minus pressed state.
+    pub right_temp_minus_pressed: bool,
+    /// Right temp plus pressed state.
+    pub right_temp_plus_pressed: bool,
+}
+
+impl Default for HvacState {
+    fn default() -> Self {
+        Self {
+            ac_on: false,
+            fan_on: false,
+            vent_defrost_on: false,
+            vent_face_on: false,
+            vent_feet_on: false,
+            left_seat_heat_level: 0,
+            right_seat_heat_level: 0,
+            ac_pressed: false,
+            fan_pressed: false,
+            vent_defrost_pressed: false,
+            vent_face_pressed: false,
+            vent_feet_pressed: false,
+            left_seat_heat_pressed: false,
+            right_seat_heat_pressed: false,
+            left_temp: 72,
+            right_temp: 72,
+            left_temp_minus_pressed: false,
+            left_temp_plus_pressed: false,
+            right_temp_minus_pressed: false,
+            right_temp_plus_pressed: false,
         }
     }
 }
@@ -476,6 +667,8 @@ pub struct VehicleState {
     pub active_alerts: BTreeSet<ActiveAlert>,
     /// The current alert.
     pub current_alert: Remember<Option<ActiveAlert>>,
+    /// The HVAC state.
+    pub hvac: HvacState,
 }
 
 impl VehicleState {
@@ -566,10 +759,8 @@ pub enum GuestState {
 }
 
 /// Represents the starting state of the guest.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GuestStartingState {
-    // ..
-}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GuestStartingState {}
 
 /// Represents the running state of the guest.
 #[derive(Clone, Debug, PartialEq)]
@@ -636,6 +827,8 @@ pub struct DebugState {
     /// Outlines for specific nodes.
     pub node_outlines: HashMap<String, harry_control_api::debug::DebugStatus>,
     enabled: bool,
+    /// Loaded static UI elements from data.json.
+    pub static_ui_elements: Vec<StaticUiElement>,
 }
 
 impl DebugState {

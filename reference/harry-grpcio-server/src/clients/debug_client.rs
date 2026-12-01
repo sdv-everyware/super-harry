@@ -35,6 +35,9 @@ impl DebugClient {
         let mut grpc_req = grpc::MoveBuggyRequest::new();
         grpc_req.x = request.x;
         grpc_req.y = request.y;
+        if let Some(name) = request.telltale_name {
+            grpc_req.telltale_name = name;
+        }
 
         let response = self.grpc_client.move_buggy(&grpc_req).map_err(|e| e.to_string())?;
 

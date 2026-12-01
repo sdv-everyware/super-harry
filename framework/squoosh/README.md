@@ -117,15 +117,50 @@ node ID), Squoosh will recursively create an animation for that child as well.
 This allows for complex, multi-part animations where entire view trees can
 transition smoothly from one state to another.
 
-### Limitations
+### Limitations and Conditions
 
 The recursive animation will only continue as long as there is a matching child
 between the old and new view hierarchies. Matching is primarily based on the
-node's. If a matching child can't be found in the previous state, or if its
+node's static ID. If a matching child can't be found in the previous state, or if its
 properties are not interpolatable, the recursion stops for that entire branch of
 the view hierarchy. Grandchildren of a non-matching node will not be considered
 for animation. This means that for recursive animations to be effective, the
 view hierarchies of the two variants must be structurally similar.
+
+#### Structural Property Interpolation Constraints
+To prevent visual tearing during layout transitions, Squoosh strictly enforces
+structural compatibility checks before running linear or accelerated
+interpolations. When states conflict structurally, continuous animations
+revert to discrete snaps:
+
+- **Background Layers (Arrays)**: Interpolation matches layer against layer
+  positionally by index. If the start state has fewer background layers than
+  the target, excess layers from the target instantly pop into existence
+  without opacity/gradient interpolation. If the type of a layer changes
+  (e.g., `Solid` to `Image`, `LinearGradient` to `RadialGradient`), no visual
+  tweening takes place—the background layer defaults strictly to the complete
+  target parameters mid-swap.
+- **Gradient Color Stops**: The array lengths of stops between animated
+  components must align element-for-element. Unequal counts of gradient color
+  stops prevent continuous mapping.
+- **Shapes (`ShapeInterpolator`)**:
+  - `Rect` and `RoundRect` smoothly cross-interpolate (a sharp `Rect` operates
+    internally like a `RoundRect` initialized at
+    `corner_radii: [0.0, 0.0, 0.0, 0.0]`).
+  - `Shape::Path` draws and outlines do **not** feature continuous point
+    tweening; instead they toggle precisely down the center of transition
+    timelines (`progress >= 0.5`).
+  - Structured variants (`VectorRect`, `Arc`) cannot interpolate
+    non-isomorphic structs. Transitioning from a regular `Rect` to an `Arc`
+    swaps cleanly without animation overhead.
+- **Strokes (`StrokeInterpolator`)**:
+  - `StrokeAlign` (Inside, Center, Outside) does not transition smoothly over
+    time—it inherits the static target setting instantaneously.
+  - `StrokeWeight` limits interpolation to identical layouts (e.g. `Uniform`
+    only interpolates to `Uniform`, `Individual` only interpolates to
+    `Individual`). A mismatch (like `Uniform(2.0)` swapped to `Individual {
+    top: 4.0... }`) defaults instantly to the target size array without
+    animation processing.
 
 ## Usage
 

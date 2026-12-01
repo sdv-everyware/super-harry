@@ -22,11 +22,20 @@ use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
 use glutin::surface::SurfaceAttributesBuilder;
 use glutin_winit::{DisplayBuilder, GlWindow};
-use raw_window_handle::HasRawWindowHandle;
 use winit::event_loop::EventLoop;
-use winit::window::WindowBuilder;
+use winit::raw_window_handle::HasWindowHandle;
+use winit::window::Window;
 
 use oem_signals_reference::models::adas::CarVizObjectType;
+
+/// Resolves the base asset path for ADAS rendering assets across different test runners (Soong vs Cargo).
+pub fn get_adas_asset_base() -> &'static Path {
+    if Path::new("service/harry-prebuilt/data/assets/common/adas").exists() {
+        Path::new("service/harry-prebuilt/data/assets/common/adas")
+    } else {
+        Path::new("../../../service/harry-prebuilt/data/assets/common/adas")
+    }
+}
 
 pub fn create_headless_renderer(
     width: u32,
@@ -39,12 +48,12 @@ pub fn create_headless_renderer(
     EventLoop<()>,
 ) {
     let event_loop = EventLoop::new().unwrap();
-    let window_builder = WindowBuilder::new()
+    let window_attributes = Window::default_attributes()
         .with_visible(false)
         .with_inner_size(winit::dpi::LogicalSize::new(width as f32, height as f32));
 
     let template = glutin::config::ConfigTemplateBuilder::new();
-    let display_builder = DisplayBuilder::new().with_window_builder(Some(window_builder));
+    let display_builder = DisplayBuilder::new().with_window_attributes(Some(window_attributes));
 
     let (window, gl_config) = display_builder
         .build(&event_loop, template, |configs| {
@@ -63,14 +72,14 @@ pub fn create_headless_renderer(
         .unwrap();
 
     let window = window.unwrap();
-    let raw_window_handle = window.raw_window_handle();
+    let raw_window_handle = window.window_handle().ok().map(|h| h.as_raw());
 
     let context_attributes = ContextAttributesBuilder::new()
         .with_context_api(glutin::context::ContextApi::OpenGl(Some(glutin::context::Version::new(
             3, 3,
         ))))
         .with_profile(GlProfile::Core)
-        .build(Some(raw_window_handle));
+        .build(raw_window_handle);
 
     // SAFETY: Creating a context from a valid display and raw window handle is safe.
     let not_current_gl_context = unsafe {
@@ -80,7 +89,9 @@ pub fn create_headless_renderer(
             .expect("failed to create context")
     };
 
-    let attrs = window.build_surface_attributes(SurfaceAttributesBuilder::default());
+    let attrs = window
+        .build_surface_attributes(SurfaceAttributesBuilder::default())
+        .expect("Failed to build surface attributes");
 
     // SAFETY: The window from which the raw window handle is obtained outlives the created
     // surface, as they are both owned by this function's scope.
@@ -89,7 +100,7 @@ pub fn create_headless_renderer(
 
     let gl_context = not_current_gl_context.make_current(&gl_surface).unwrap();
 
-    let base = Path::new("../../../service/harry-prebuilt/data/assets/common/adas");
+    let base = get_adas_asset_base();
 
     let renderer = Renderer::new(
         |symbol| {

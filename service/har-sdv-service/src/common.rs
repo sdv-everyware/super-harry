@@ -32,7 +32,19 @@ pub const HAR_DRIVERUI_RPC_CLIENT_ADDRESS: &str = "127.0.0.1:7001";
 pub const HAR_VEHICLE_DATA_GRPC: &str = "127.0.0.1:50051";
 
 pub const QNX_VEHICLE_DATA_PORT: &str = "50052";
-pub const PRODUCT_HAR_SAFETY_MONITOR_IP: &str = "persist.product.harplatform.safetymonitor";
+pub const PRODUCT_HAR_SAFETY_MONITOR_IP: &str = "persist.harplatform.safetymonitor";
+
+/// Initial reconnect backoff duration for gRPC channels in milliseconds.
+pub const INITIAL_RECONNECT_BACKOFF_MS: u64 = 10;
+
+/// Maximum reconnect backoff duration for gRPC channels in milliseconds.
+pub const MAX_RECONNECT_BACKOFF_MS: u64 = 50;
+
+/// Delay before retrying vehicle data transfer reconnection in milliseconds.
+pub const RECONNECT_RETRY_INTERVAL_MS: u64 = 100;
+
+/// Retry delay for SDV middleware subscriber monitoring in milliseconds.
+pub const SUBSCRIBER_RETRY_DELAY_MS: u64 = 200;
 
 /// A token for a running server. Dropping this will stop the server.
 pub struct GrpcProxyServerToken(pub Server);

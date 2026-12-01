@@ -20,7 +20,7 @@ fn main() {
     protobuf_codegen::Codegen::new()
         .pure()
         .out_dir(std::env::var("OUT_DIR").unwrap())
-        .inputs(&["proto/locale_resources.proto"])
+        .inputs(["proto/locale_resources.proto"])
         .include("proto/")
         .run_from_script();
 }

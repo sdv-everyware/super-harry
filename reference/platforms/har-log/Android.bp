@@ -66,7 +66,7 @@ rust_library {
             ],
         },
         // Properties for the Linux host
-        linux_glibc: {
+        host_linux: {
             enabled: true,
             rustlibs: [
                 "libenv_logger",
@@ -76,7 +76,6 @@ rust_library {
         },
     },
     prefer_rlib: true,
-    vendor_available: true,
     product_available: true,
     min_sdk_version: "29",
     arch: {
@@ -101,8 +100,6 @@ rust_binary {
         "liblog_rust",
         "libhar_log",
     ],
-    vendor_available: true,
-    product_available: true,
     min_sdk_version: "29",
     prefer_rlib: true,
     visibility: [
@@ -122,7 +119,6 @@ rust_binary_host {
         "liblog_rust",
         "libhar_log",
     ],
-    vendor_available: true,
     prefer_rlib: true,
     visibility: [
         "//packages/services/display_safety/reference:__subpackages__",

@@ -19,19 +19,13 @@ package com.android.car.displaysafety.camera;
 import android.os.RemoteException;
 import android.util.Log;
 
-import androidx.annotation.GuardedBy;
-import androidx.annotation.NonNull;
-
 import google.sdv.gateway.client.SdvGatewayClient;
 import google.sdv.gateway.client.SdvGatewayRuntimeException;
 
-import io.grpc.Grpc;
 import io.grpc.ManagedChannel;
-import io.grpc.Status;
 import io.grpc.StatusException;
 
 import java.io.IOException;
-import java.util.Optional;
 
 public final class SdvConnectionManagerImpl implements SdvConnectionManager {
     private static final String TAG = SdvConnectionManagerImpl.class.getSimpleName();

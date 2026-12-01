@@ -9,12 +9,24 @@ commands and data to the running application for testing and debugging purposes.
 The client can be run from the command line with various subcommands to control
 different aspects of the `harry-app`.
 
-### Example
+### Examples
 
 To set the gear to "Reverse":
 
 ```bash
 cargo run --package harry-tonic-server --example harry_rpc_client -- --address http://127.0.0.1:50051 gear R
+```
+
+To move the buggy icon by coordinates:
+
+```bash
+harry_rpc_client move-buggy --x 100.0 --y 200.0
+```
+
+To move the buggy icon to a specific telltale location by name:
+
+```bash
+harry_rpc_client move-buggy --name telltale/lowbeam
 ```
 
 License

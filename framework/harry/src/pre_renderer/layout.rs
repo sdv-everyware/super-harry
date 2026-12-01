@@ -32,16 +32,19 @@ pub struct DynamicLayout {
     layout_manager: LayoutManager,
     /// A mapping from design compose View `unique_id` members to layout IDs in the manager.
     view_to_layout: HashMap<u32, i32>,
+    pub(crate) layout_to_view: Arc<Mutex<HashMap<i32, MeasurableView>>>,
 }
 
 /// A struct to hold data needed to measure a view.
 pub struct MeasurableView {
     /// The name of the view.
-    name: String,
+    pub name: String,
     /// The drawable content of the view.
-    drawable: Drawable,
+    pub drawable: Drawable,
     /// The style applied to the view.
-    style: Style,
+    pub style: Style,
+    /// The unique id of the view from Design Compose.
+    pub unique_id: u32,
 }
 
 const ROOT_LAYOUT_ID: i32 = 0;
@@ -88,6 +91,7 @@ impl DynamicLayout {
             view_to_layout: &mut HashMap<u32, i32>,
             layout_to_view: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
             text_helper: &TextHelper,
+            is_inside_baseline_row: bool,
         ) {
             let my_id: i32 = *id;
             *id += 1;
@@ -98,16 +102,22 @@ impl DynamicLayout {
                 my_id: i32,
                 view: &SquooshView,
                 map: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
+                is_inside_baseline_row: bool,
             ) {
                 let map = &mut map.lock().expect("Failed to get access to layout map");
                 let name = view.node_name().to_string();
                 let drawable = view.drawable().clone();
-                let style = view.style().clone();
-                log::trace!(
-                    "Assign my_id: {my_id} - unique_id: {} to name: {name}",
-                    view.unique_id()
-                );
-                map.insert(my_id, MeasurableView { name, drawable, style });
+                let mut style = view.style().clone();
+                let unique_id = view.unique_id();
+
+                // Automatically promote vertical alignment style inside baseline rows
+                if is_inside_baseline_row {
+                    style.text_align_vertical =
+                        squoosh::drawable::text::TextAlignVertical::Baseline;
+                }
+
+                log::trace!("Assign my_id: {my_id} - unique_id: {unique_id} to name: {name}");
+                map.insert(my_id, MeasurableView { name, drawable, style, unique_id });
             }
 
             // Store a mapping from View unique_id to layout id so we can look it up later
@@ -124,7 +134,7 @@ impl DynamicLayout {
                 Drawable::Text { .. } | Drawable::StyledText { .. } => {
                     // Store a representation of the Text view in the layout
                     // map so it can be referenced in a measurement callback.
-                    add_to_map(my_id, view, layout_to_view);
+                    add_to_map(my_id, view, layout_to_view, is_inside_baseline_row);
 
                     let native_layout = view.style().layout.clone();
 
@@ -160,6 +170,12 @@ impl DynamicLayout {
                     let base_customizations = text_helper.base_customizations();
                     let view_customization = base_customizations.get(view.node_name());
 
+                    let current_is_baseline = matches!(
+                        view.style().layout.align_items,
+                        squoosh::drawable::layout::AlignItems::Baseline
+                    );
+                    let next_baseline_context = is_inside_baseline_row || current_is_baseline;
+
                     // Visit the layouts of each of this container's children.
                     for (new_child_index, (child, child_customization)) in
                         get_customized_children(view, view_customization).enumerate()
@@ -184,6 +200,7 @@ impl DynamicLayout {
                             view_to_layout,
                             layout_to_view,
                             &child_text_helper,
+                            next_baseline_context,
                         );
                     }
                 }
@@ -201,6 +218,7 @@ impl DynamicLayout {
             &mut view_to_layout,
             &mut layout_to_view,
             &text_helper,
+            false,
         );
 
         // Extract root dimensions to pass to layout manager.
@@ -216,7 +234,7 @@ impl DynamicLayout {
         // Now that everything has been added to the layout, we can compute it from the root down.
         layout_manager.compute_node_layout(ROOT_LAYOUT_ID, root_width, root_height);
 
-        DynamicLayout { layout_manager, view_to_layout }
+        DynamicLayout { layout_manager, view_to_layout, layout_to_view }
     }
 
     fn create_measure_func(
@@ -246,6 +264,7 @@ impl DynamicLayout {
             );
 
             if let Some(size) = text_helper.measure_view_size(
+                view.unique_id,
                 &view.name,
                 &view.drawable,
                 &view.style,
@@ -286,9 +305,23 @@ impl DynamicLayout {
 
     /// Apply the computed layout to the SquooshView tree.
     pub fn apply_to_view(&self, view: &mut SquooshView) {
-        if let Some(layout) = self.get_layout(view.unique_id()) {
-            let bounds = Rect::new(layout.left, layout.top, layout.width, layout.height);
-            view.set_layout_bounds(bounds);
+        if let Some(layout_id) = self.view_to_layout.get(&view.unique_id()) {
+            if let Some(layout) = self.layout_manager.get_node_layout(*layout_id) {
+                let bounds = Rect::new(layout.left, layout.top, layout.width, layout.height);
+                view.set_layout_bounds(bounds);
+            }
+
+            if let Ok(map) = self.layout_to_view.lock() {
+                if let Some(measurable) = map.get(layout_id) {
+                    if matches!(
+                        measurable.style.text_align_vertical,
+                        squoosh::drawable::text::TextAlignVertical::Baseline
+                    ) {
+                        view.style_mut().text_align_vertical =
+                            squoosh::drawable::text::TextAlignVertical::Baseline;
+                    }
+                }
+            }
         }
         for child in view.children_mut() {
             self.apply_to_view(child);

@@ -53,8 +53,9 @@ static AUDIO_HAS_PLAYED: Once = Once::new();
 
 /// Configuration options for the `AudioManager`.
 pub struct AudioManagerConfig {
-    /// After a buffer is sent to an audio device, the playback thread will poll, waiting for data to be digested.
-    /// This controls the interval for the poll. Which defines the frequency mixer controls can be executed.
+    /// After a buffer is sent to an audio device, the playback thread will poll, waiting for data
+    /// to be digested. This controls the interval for the poll, which defines the frequency
+    /// mixer controls can be executed.
     pub poll_interval: Option<Duration>,
 
     /// The maximum size of each playback queue. If more streams are scheduled than this
@@ -73,8 +74,10 @@ pub struct AudioManagerConfig {
     pub default_fade_out_config: FadeOutConfig,
 }
 
+/// Health report containing playback runner health metrics for all active audio devices.
 #[derive(Debug)]
 pub struct AudioManagerHealthReport {
+    /// List of audio device IDs mapped to their corresponding playback runner health metrics.
     pub thread_health: Vec<(AudioDeviceId, Arc<PlaybackRunnerHealth>)>,
 }
 
@@ -93,7 +96,8 @@ pub struct AudioManager<
     FlushCompletionToken: Debug + 'static,
     PlatformPlaybackMetadata: PlaybackMetadata + Debug + 'static,
     PerformanceMonitor: HarPerformanceMonitor + 'static,
-    MetadataProvider: PlaybackMetadataProvider<PlatformPlaybackMetadata> + 'static = AudioMetadataProvider,
+    MetadataProvider: PlaybackMetadataProvider<PlatformPlaybackMetadata> + 'static =
+        AudioMetadataProvider,
 > {
     api: Arc<dyn AudioApi<PlatformAudioDevice, FlushCompletionToken, PlatformPlaybackMetadata>>,
     config: AudioManagerConfig,
@@ -168,7 +172,8 @@ impl<
     }
 
     /// Adds an asset to the manager.
-    /// Note: Replaced assets will not affect currently playing stream, but any new stream will use the new asset
+    /// Note: Replaced assets will not affect currently playing stream, but any new stream will
+    /// use the new asset
     pub fn add_or_replace_asset(&self, asset: Arc<dyn AudioAsset>) -> Result<AudioAssetId, Error> {
         let mut assets_lock = self.assets.write()?;
         let asset_id = asset.id();
@@ -185,6 +190,14 @@ impl<
     pub fn drop_asset(&self, asset_id: &AudioAssetId) -> Result<bool, Error> {
         let mut assets_lock = self.assets.write()?;
         Ok(assets_lock.remove(asset_id).is_some())
+    }
+
+    /// Returns a reference to the underlying AudioApi.
+    pub fn api(
+        &self,
+    ) -> &Arc<dyn AudioApi<PlatformAudioDevice, FlushCompletionToken, PlatformPlaybackMetadata>>
+    {
+        &self.api
     }
 
     /// Starts playback thread for a given device.
@@ -718,7 +731,8 @@ mod tests {
             setup_audio_manager_with_device("dev_fadeout", buffer_size, playback_rate);
         audio_manager.config.default_fade_out_config.fade_out_duration = fade_out_duration;
 
-        let asset_duration = Duration::from_millis(300); // Asset longer than fadeout + await timeout
+        // Asset longer than fadeout + await timeout
+        let asset_duration = Duration::from_millis(300);
         let (asset, asset_id) =
             create_asset_with_duration("asset_fadeout", asset_duration, playback_rate);
         audio_manager.add_or_replace_asset(asset)?;

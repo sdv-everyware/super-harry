@@ -24,7 +24,7 @@ mod tests {
     #[test]
     fn test_harry_app_grpc_server_started() {
         // Property to set after the GRPC service was started.
-        let property = "vendor.harplatform.grpc.started";
+        let property = "harplatform.grpc.started";
         let expected_value = "true";
         let timeout = default_sdv_test_timeout();
         let start = std::time::Instant::now();

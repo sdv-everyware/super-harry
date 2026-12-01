@@ -80,8 +80,8 @@ pub struct FadeOutData {
 ///
 /// If the stream is not in FadeOut state `None` is returned.
 pub fn generate_fade_out_data<
-    PlatformAudioDevice: BaseAudioDevice + Debug + Send + Sync,
-    FlushCompletionToken: Debug,
+    PlatformAudioDevice: BaseAudioDevice + Debug + Send + Sync + 'static,
+    FlushCompletionToken: Debug + 'static,
     PlatformPlaybackMetadata: PlaybackMetadata + Debug,
 >(
     api: &Arc<dyn AudioApi<PlatformAudioDevice, FlushCompletionToken, PlatformPlaybackMetadata>>,
@@ -94,8 +94,8 @@ pub fn generate_fade_out_data<
 }
 
 fn generate_fade_out_data_internal<
-    PlatformAudioDevice: BaseAudioDevice + Debug + Send + Sync,
-    FlushCompletionToken: Debug,
+    PlatformAudioDevice: BaseAudioDevice + Debug + Send + Sync + 'static,
+    FlushCompletionToken: Debug + 'static,
     PlatformPlaybackMetadata: PlaybackMetadata + Debug,
 >(
     api: &Arc<dyn AudioApi<PlatformAudioDevice, FlushCompletionToken, PlatformPlaybackMetadata>>,
@@ -234,7 +234,8 @@ mod fade_out_tests {
         )
         .expect("Error returned generating fade_out");
 
-        // Playback 100 bytes per second, PcmFormat U8, fade out 100ms. passing in 10 bytes all with value 10.
+        // Playback 100 bytes per second, PcmFormat U8, fade out 100ms.
+        // Passing in 10 bytes all with value 10.
         assert_eq!(
             fade_out_sequence,
             FadeOutResult::FadeOut {
@@ -267,7 +268,8 @@ mod fade_out_tests {
                 start_of_chunk: Duration::from_secs(1),
                 is_final_chunk: false,
             },
-            &FakeTimeHelper { time_to_return: Duration::from_millis(50) }, // NOTE: Time helper will return 50 ms since start of fade out.
+            // NOTE: Time helper will return 50 ms since start of fade out.
+            &FakeTimeHelper { time_to_return: Duration::from_millis(50) },
         )
         .expect("Error returned generating fade_out");
 
@@ -300,7 +302,8 @@ mod fade_out_tests {
                 start_of_chunk: Duration::from_secs(1),
                 is_final_chunk: false,
             },
-            &FakeTimeHelper { time_to_return: Duration::from_millis(50) }, // NOTE: Time helper will return 50 ms since start of fade out.
+            // NOTE: Time helper will return 50 ms since start of fade out.
+            &FakeTimeHelper { time_to_return: Duration::from_millis(50) },
         )
         .expect("Error returned generating fade_out");
 
@@ -336,7 +339,8 @@ mod fade_out_tests {
                 start_of_chunk: Duration::from_secs(1),
                 is_final_chunk: false,
             },
-            &FakeTimeHelper { time_to_return: Duration::from_millis(105) }, // NOTE: Fade out has already finished.
+            // NOTE: Fade out has already finished.
+            &FakeTimeHelper { time_to_return: Duration::from_millis(105) },
         )
         .expect("Error returned generating fade_out");
 

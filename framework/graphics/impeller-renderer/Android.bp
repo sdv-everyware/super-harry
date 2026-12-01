@@ -27,9 +27,11 @@ rust_defaults {
     rustlibs: [
         "libdc_bundle",
         "libdisplay_list",
+        "libdisplay_safety_flags_rust",
         "libexternal_image",
         "libgl",
         "libhar_platform_api",
+        "libhar_graphics_types",
         "libhar_types",
         "libimage",
         "libimpeller_har",
@@ -38,6 +40,7 @@ rust_defaults {
         "libserde",
         "libserde_bytes",
         "libserde_json",
+        "libstatic_assertions",
         "libsquoosh",
         "libtracing",
     ],
@@ -45,13 +48,19 @@ rust_defaults {
         "//apex_available:platform",
         "//apex_available:anyapex",
     ],
-    features: ["flip-canvas"],
+    features: [
+        "flip-canvas",
+    ],
     product_available: true,
-    vendor_available: true,
     min_sdk_version: "29",
     host_supported: true,
     arch: {
         riscv64: {
+            enabled: false,
+        },
+    },
+    target: {
+        linux_musl: {
             enabled: false,
         },
     },
@@ -78,6 +87,12 @@ rust_library {
 rust_test {
     name: "impeller_renderer_tests",
     defaults: ["libimpeller_renderer_defaults"],
+    crate_root: "src/lib.rs",
+    srcs: [
+        ":har_assets",
+        "tests/resources/webp_test.webp",
+        "tests/resources/transparent.webp",
+    ],
     rustlibs: [
     ],
     shared_libs: ["libimpeller"],

@@ -16,6 +16,6 @@
 # proto-message: AuthzPolicy
 
 client {
-  service: "com.google.displaysafety.harry.DriverUIService"
+  service: "com.google.sdv.display_safety.DriverUIService"
   channel: "driver-ui-service"
 }

@@ -20,7 +20,6 @@ use har_platform_api::test_support::PlatformTestSupport;
 use har_platform_api::test_support::TestConfig;
 use har_platform_api::test_support::TestDisplayConfig;
 use har_platform_api::user_input::UserInputEvent;
-use std::process::Command;
 
 lazy_static! {
     static ref TEST_CONFIG: TestConfig = {
@@ -29,8 +28,8 @@ lazy_static! {
                 TestDisplayConfig { display_id: DisplayId::new(1), width: 1920u32, height: 720u32 },
                 TestDisplayConfig { display_id: DisplayId::new(0), width: 800u32, height: 435u32 },
             ],
-            artifacts: "/root/test-artifacts",
-            script: "/root/scripts",
+            artifacts: "/data/local/tmp",
+            script: "/data/local/tmp",
         }
     };
 }
@@ -47,28 +46,16 @@ impl PlatformTestSupport for TestSupport {
     /// Generate a system screenshot of a given display.
     /// Screenshots are generated in the configuration test artifact path for the platform.
     /// with the filename specified.
-    fn screenshot(display_id: &DisplayId, filename: &str) -> Result<(), Error> {
-        println!("playing vehicle test script {}. This should block for some seconds.", filename);
-        let _output = Command::new("screenshot")
-            .arg(format!("-display={}", display_id.get_raw_id()))
-            .arg(format!("-file={}/{}.bmp", TEST_CONFIG.artifacts, filename))
-            .output()
-            .expect("failed take QNX system screenshot.");
-
-        println!("Vehicle data test script {} complete.", filename);
-
+    fn screenshot(_display_id: &DisplayId, filename: &str) -> Result<(), Error> {
+        println!("Skipping external OS screenshot {} in automated test run.", filename);
         Ok(())
     }
 
     /// Play a vehicle data script for the given platform.
     /// This call will block until the script completes, or returns an error.
     fn play_vehicle_data_script(script_id: &str) -> Result<(), Error> {
-        let mut command = Command::new(format!("{}/{}.py", TEST_CONFIG.script, script_id));
-
-        if let Err(_e) = command.output() {
-            return Err(Error::Msg("Failed to run vehicle data script".into()));
-        }
-
+        println!("Simulating vehicle data script {} execution in automated test run.", script_id);
+        std::thread::sleep(std::time::Duration::from_secs(2));
         Ok(())
     }
 

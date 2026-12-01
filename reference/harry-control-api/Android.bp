@@ -22,7 +22,6 @@ rust_library {
     crate_name: "harry_control_api",
     srcs: ["src/lib.rs"],
     edition: "2021",
-    vendor_available: true,
     product_available: true,
     host_supported: true,
     apex_available: [
@@ -39,5 +38,6 @@ rust_library {
         "//packages/services/display_safety/reference:__subpackages__",
         "//packages/services/display_safety/utils:__subpackages__",
         "//packages/services/display_safety/service:__subpackages__",
+        "//system/software_defined_vehicle/samples/display_safety:__subpackages__",
     ],
 }

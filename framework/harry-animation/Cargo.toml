@@ -19,6 +19,8 @@ edition = "2021"
 
 [dependencies]
 log = { workspace = true }
+har-graphics-types = { workspace = true }
+har-types = { workspace = true }
 
 [dev-dependencies]
 

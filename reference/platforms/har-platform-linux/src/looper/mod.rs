@@ -15,6 +15,16 @@
  */
 
 #[cfg(not(feature = "headless"))]
+mod x11_backend;
+#[cfg(not(feature = "headless"))]
+pub use x11_backend::*;
+
+#[cfg(not(feature = "headless"))]
+mod wayland_backend;
+#[cfg(not(feature = "headless"))]
+pub use wayland_backend::*;
+
+#[cfg(not(feature = "headless"))]
 mod linux;
 #[cfg(not(feature = "headless"))]
 pub use linux::*;

@@ -17,6 +17,7 @@ import sys
 import os
 import json
 import io
+import subprocess
 
 # Add the toolkit src directory to the Python path
 sys.path.insert(
@@ -44,6 +45,9 @@ class TestDsToolkit(unittest.TestCase):
                     {"name": "vm1", "disk": {"default_build": ""}},
                 ],
             }
+        )
+        self.config_template_with_overlays = self.read_expected_output(
+            "ds-multi-cvd-config-template.json"
         )
 
     def read_expected_output(self, filename):
@@ -121,6 +125,42 @@ class TestDsToolkit(unittest.TestCase):
         main.main()
         mock_flash.assert_called_once()
 
+    @patch("main.launch")
+    @patch("main.create_parser")
+    @patch("main.get_build_type")
+    def test_main_host_tools_success(
+        self, mock_get_type, mock_create_parser, mock_launch
+    ):
+        """Verifies --host_tools is allowed when at least one build is not AB."""
+        mock_get_type.side_effect = [BuildType.LOCAL_BUILD_DIR, BuildType.AB_BUILD_ID]
+        mock_parser = mock_create_parser.return_value
+        mock_args = MagicMock()
+        mock_args.command = "launch"
+        mock_args.host_tools = "/my/host/tools"
+        mock_parser.parse_args.return_value = mock_args
+        main.main()
+        mock_launch.assert_called_once()
+
+    @patch("main.create_parser")
+    @patch("main.get_build_type")
+    def test_main_host_tools_error_both_ab(self, mock_get_type, mock_create_parser):
+        """Verifies --host_tools raises error when both builds are AB builds."""
+        mock_get_type.side_effect = [BuildType.AB_BUILD_ID, BuildType.AB_BUILD_ID]
+        mock_parser = mock_create_parser.return_value
+        mock_args = MagicMock()
+        mock_args.command = "launch"
+        mock_args.host_tools = "/my/host/tools"
+        mock_parser.parse_args.return_value = mock_args
+        captured_output = io.StringIO()
+        sys.stdout = captured_output
+        try:
+            with self.assertRaises(SystemExit):
+                main.main()
+        finally:
+            sys.stdout = sys.__stdout__
+        expected = self.read_expected_output("test_main_host_tools_error_both_ab.txt")
+        self.assertEqual(captured_output.getvalue(), expected)
+
     # Config Utils Tests
     @patch("config_utils.load_config_template")
     @patch("os.environ.get")
@@ -144,6 +184,7 @@ class TestDsToolkit(unittest.TestCase):
         args.sdv_media_build = None
         args.sdv_ivi_target = ""
         args.sdv_media_target = ""
+        args.host_tools = None
         args.output_file = "/tmp/out.json"
         ivi_type = config_utils.get_build_type(args.sdv_ivi_build)
         media_type = config_utils.get_build_type(args.sdv_media_build)
@@ -156,7 +197,7 @@ class TestDsToolkit(unittest.TestCase):
         config = json.loads(written_data)
         self.assertEqual(
             config["instances"][0]["disk"]["default_build"],
-            "/top/out/target/product/sdv_har_cf",
+            "/top/out/target/product/aosp_cf_x86_64_sdv_media",
         )
 
     @patch("config_utils.load_config_template")
@@ -182,6 +223,7 @@ class TestDsToolkit(unittest.TestCase):
         args.sdv_media_build = None
         args.sdv_ivi_target = ""
         args.sdv_media_target = ""
+        args.host_tools = None
         args.output_file = "/tmp/out.json"
         ivi_type = config_utils.get_build_type(args.sdv_ivi_build)
         media_type = config_utils.get_build_type(args.sdv_media_build)
@@ -194,10 +236,244 @@ class TestDsToolkit(unittest.TestCase):
         config = json.loads(written_data)
         self.assertEqual(
             config["instances"][0]["disk"]["default_build"],
-            "/top/out/target/product/sdv_har_arm64",
+            "/top/out/target/product/aosp_cf_arm64_sdv_media",
         )
 
+    @patch("config_utils.load_config_template")
+    @patch("os.environ.get")
+    @patch("os.makedirs")
+    @patch("builtins.open", new_callable=unittest.mock.mock_open)
+    def test_gen_config_single_media(
+        self, mock_open, mock_makedirs, mock_env_get, mock_load_config
+    ):
+        mock_env_get.return_value = "/top"
+        mock_load_config.return_value = self.config_template
+        args = MagicMock()
+        args.sdv_ivi_build = None
+        args.sdv_media_build = "1234"
+        args.sdv_ivi_target = ""
+        args.sdv_media_target = ""
+        args.host_tools = None
+        args.output_file = "/tmp/out.json"
+        ivi_type = config_utils.get_build_type(args.sdv_ivi_build)
+        media_type = config_utils.get_build_type(args.sdv_media_build)
+        config_utils.gen_config(
+            args, ivi_type, media_type, args.output_file, mode="launch"
+        )
+        written_data = "".join(
+            [call.args[0] for call in mock_open().write.call_args_list]
+        )
+        config = json.loads(written_data)
+        self.assertEqual(len(config["instances"]), 1)
+        self.assertEqual(config["instances"][0]["name"], "vm0")
+
+    @patch("config_utils.load_config_template")
+    @patch("os.environ.get")
+    @patch("os.makedirs")
+    @patch("builtins.open", new_callable=unittest.mock.mock_open)
+    def test_gen_config_single_ivi(
+        self, mock_open, mock_makedirs, mock_env_get, mock_load_config
+    ):
+        mock_env_get.return_value = "/top"
+        mock_load_config.return_value = self.config_template_with_overlays
+        args = MagicMock()
+        args.sdv_ivi_build = "1234"
+        args.sdv_media_build = None
+        args.sdv_ivi_target = ""
+        args.sdv_media_target = ""
+        args.host_tools = None
+        args.output_file = "/tmp/out.json"
+        ivi_type = config_utils.get_build_type(args.sdv_ivi_build)
+        media_type = config_utils.get_build_type(args.sdv_media_build)
+        config_utils.gen_config(
+            args, ivi_type, media_type, args.output_file, mode="launch"
+        )
+        written_data = "".join(
+            [call.args[0] for call in mock_open().write.call_args_list]
+        )
+        config = json.loads(written_data)
+        self.assertEqual(len(config["instances"]), 1)
+        self.assertEqual(config["instances"][0]["name"], "vm1")
+        self.assertNotIn("overlays", config["instances"][0]["graphics"]["displays"][0])
+
+    @patch("config_utils.load_config_template")
+    @patch("os.environ.get")
+    @patch("os.makedirs")
+    @patch("builtins.open", new_callable=unittest.mock.mock_open)
+    def test_gen_config_host_tools(
+        self, mock_open, mock_makedirs, mock_env_get, mock_load_config
+    ):
+        """Verifies gen_config populates host_package when --host_tools is provided."""
+        mock_env_get.return_value = "/top"
+        mock_load_config.return_value = self.config_template_with_overlays
+        args = MagicMock()
+        args.sdv_ivi_build = "/local/ivi"
+        args.sdv_media_build = "/local/media"
+        args.sdv_ivi_target = ""
+        args.sdv_media_target = ""
+        args.host_tools = "/custom/host/tools"
+        args.output_file = "/tmp/out.json"
+        config_utils.gen_config(
+            args,
+            BuildType.LOCAL_BUILD_DIR,
+            BuildType.LOCAL_BUILD_DIR,
+            args.output_file,
+            mode="launch",
+        )
+        written_data = "".join(
+            [call.args[0] for call in mock_open().write.call_args_list]
+        )
+        config = json.loads(written_data)
+        self.assertEqual(config["common"]["host_package"], "/custom/host/tools")
+
+    @patch("config_utils.load_config_template")
+    @patch("os.environ.get")
+    @patch("os.makedirs")
+    @patch("builtins.open", new_callable=unittest.mock.mock_open)
+    def test_gen_config_enable_mode_test_harness(
+        self, mock_open, mock_makedirs, mock_env_get, mock_load_config
+    ):
+        mock_env_get.return_value = "/top"
+        mock_load_config.return_value = self.config_template
+        args = MagicMock()
+        args.sdv_ivi_build = None
+        args.sdv_media_build = None
+        args.sdv_ivi_target = ""
+        args.sdv_media_target = ""
+        args.host_tools = None
+        args.output_file = "/tmp/out.json"
+        args.enable_mode_test_harness = True
+        args.enable_mode_dev = False
+        config_utils.gen_config(
+            args,
+            BuildType.DEFAULT_LOCAL_BUILD_DIR,
+            BuildType.DEFAULT_LOCAL_BUILD_DIR,
+            args.output_file,
+            mode="launch",
+        )
+        written_data = "".join(
+            [call.args[0] for call in mock_open().write.call_args_list]
+        )
+        config = json.loads(written_data)
+        self.assertIn(
+            "androidboot.sdv.harplatform.test_harness=1",
+            config["instances"][0]["boot"]["extra_bootconfig_args"],
+        )
+        self.assertNotIn(
+            "androidboot.sdv.harplatform.test_harness=1",
+            config["instances"][1]["boot"]["extra_bootconfig_args"],
+        )
+
+    @patch("config_utils.load_config_template")
+    @patch("os.environ.get")
+    @patch("os.makedirs")
+    @patch("builtins.open", new_callable=unittest.mock.mock_open)
+    def test_gen_config_enable_mode_dev(
+        self, mock_open, mock_makedirs, mock_env_get, mock_load_config
+    ):
+        mock_env_get.return_value = "/top"
+        mock_load_config.return_value = self.config_template
+        args = MagicMock()
+        args.sdv_ivi_build = None
+        args.sdv_media_build = None
+        args.sdv_ivi_target = ""
+        args.sdv_media_target = ""
+        args.host_tools = None
+        args.output_file = "/tmp/out.json"
+        args.enable_mode_test_harness = False
+        args.enable_mode_dev = True
+        config_utils.gen_config(
+            args,
+            BuildType.DEFAULT_LOCAL_BUILD_DIR,
+            BuildType.DEFAULT_LOCAL_BUILD_DIR,
+            args.output_file,
+            mode="launch",
+        )
+        written_data = "".join(
+            [call.args[0] for call in mock_open().write.call_args_list]
+        )
+        config = json.loads(written_data)
+        self.assertIn(
+            "androidboot.sdv.har.enable_harry_rw_data=true",
+            config["instances"][0]["boot"]["extra_bootconfig_args"],
+        )
+        self.assertNotIn(
+            "androidboot.sdv.har.enable_harry_rw_data=true",
+            config["instances"][1]["boot"]["extra_bootconfig_args"],
+        )
+
+    @patch("config_utils.load_config_template")
+    @patch("os.environ.get")
+    @patch("os.makedirs")
+    @patch("builtins.open", new_callable=unittest.mock.mock_open)
+    def test_gen_config_enable_mode_both(
+        self, mock_open, mock_makedirs, mock_env_get, mock_load_config
+    ):
+        mock_env_get.return_value = "/top"
+        mock_load_config.return_value = self.config_template
+        args = MagicMock()
+        args.sdv_ivi_build = None
+        args.sdv_media_build = None
+        args.sdv_ivi_target = ""
+        args.sdv_media_target = ""
+        args.host_tools = None
+        args.output_file = "/tmp/out.json"
+        args.enable_mode_test_harness = True
+        args.enable_mode_dev = True
+        config_utils.gen_config(
+            args,
+            BuildType.DEFAULT_LOCAL_BUILD_DIR,
+            BuildType.DEFAULT_LOCAL_BUILD_DIR,
+            args.output_file,
+            mode="launch",
+        )
+        written_data = "".join(
+            [call.args[0] for call in mock_open().write.call_args_list]
+        )
+        config = json.loads(written_data)
+        extra_bootconfig = config["instances"][0]["boot"]["extra_bootconfig_args"]
+        self.assertIn("androidboot.sdv.harplatform.test_harness=1", extra_bootconfig)
+        self.assertIn("androidboot.sdv.har.enable_harry_rw_data=true", extra_bootconfig)
+
     # Flash Tests
+    @patch("flash.run_local_flash")
+    @patch("os.environ.get")
+    def test_flash_enable_mode_test_harness(self, mock_env_get, mock_run_local):
+        mock_env_get.return_value = "/top"
+        args = MagicMock()
+        args.sdv_ivi_build = None
+        args.sdv_media_build = None
+        args.sdv_media_target = ""
+        args.ip = "1.2.3.4"
+        args.dry_run = False
+        args.enable_mode_test_harness = True
+        args.enable_mode_dev = False
+        flash.flash(args, BuildType.NONE, BuildType.NONE)
+        mock_run_local.assert_called_once()
+        self.assertEqual(
+            mock_run_local.call_args[0][3],
+            "sdv_8255/sdv-media-har-dual_test-harness.json",
+        )
+
+    @patch("flash.run_local_flash")
+    @patch("os.environ.get")
+    def test_flash_enable_mode_dev(self, mock_env_get, mock_run_local):
+        mock_env_get.return_value = "/top"
+        args = MagicMock()
+        args.sdv_ivi_build = None
+        args.sdv_media_build = None
+        args.sdv_media_target = ""
+        args.ip = "1.2.3.4"
+        args.dry_run = False
+        args.enable_mode_test_harness = False
+        args.enable_mode_dev = True
+        flash.flash(args, BuildType.NONE, BuildType.NONE)
+        mock_run_local.assert_called_once()
+        self.assertEqual(
+            mock_run_local.call_args[0][3],
+            "sdv_8255/sdv-media-har-dual_dev.json",
+        )
+
     @patch("flash.run_local_flash")
     @patch("os.environ.get")
     def test_flash_default_media(self, mock_env_get, mock_run_local):
@@ -215,11 +491,10 @@ class TestDsToolkit(unittest.TestCase):
         args.sdv_media_build = None
         args.sdv_media_target = ""
         args.ip = "1.2.3.4"
-        flash.flash(
-            args, BuildType.DEFAULT_LOCAL_BUILD_DIR, BuildType.DEFAULT_LOCAL_BUILD_DIR
-        )
+        args.dry_run = False
+        flash.flash(args, BuildType.NONE, BuildType.NONE)
         mock_run_local.assert_called_once()
-        self.assertIn("sdv_har_arm64", mock_run_local.call_args[0][1])
+        self.assertIn("aosp_cf_arm64_sdv_media", mock_run_local.call_args[0][1])
 
     @patch("subprocess.run")
     @patch("os.environ.get")
@@ -240,19 +515,54 @@ class TestDsToolkit(unittest.TestCase):
         args.sdv_media_build = None
         args.sdv_media_target = ""
         args.ip = "1.2.3.4"
+        args.dry_run = False
+        args.host_trace = False
 
         captured_output = io.StringIO()
         sys.stdout = captured_output
         try:
             flash.flash(
                 args,
-                BuildType.DEFAULT_LOCAL_BUILD_DIR,
-                BuildType.DEFAULT_LOCAL_BUILD_DIR,
+                BuildType.NONE,
+                BuildType.NONE,
             )
         finally:
             sys.stdout = sys.__stdout__
 
         expected = self.read_expected_output("test_flash_local_media.txt")
+        self.assertEqual(captured_output.getvalue(), expected)
+
+    @patch("subprocess.run")
+    @patch("os.environ.get")
+    @patch("os.path.exists")
+    def test_flash_local_media_host_trace_output(
+        self, mock_exists, mock_env_get, mock_run
+    ):
+        """
+        Verifies the stdout output when flashing local Media build with --host-trace.
+        """
+        mock_env_get.return_value = "/top"
+        mock_exists.return_value = True
+        args = MagicMock()
+        args.sdv_ivi_build = None
+        args.sdv_media_build = None
+        args.sdv_media_target = ""
+        args.ip = "1.2.3.4"
+        args.dry_run = False
+        args.host_trace = True
+
+        captured_output = io.StringIO()
+        sys.stdout = captured_output
+        try:
+            flash.flash(
+                args,
+                BuildType.NONE,
+                BuildType.NONE,
+            )
+        finally:
+            sys.stdout = sys.__stdout__
+
+        expected = self.read_expected_output("test_flash_local_media_host_trace.txt")
         self.assertEqual(captured_output.getvalue(), expected)
 
     @patch("fetch_utils.zipfile.ZipFile")
@@ -307,12 +617,13 @@ class TestDsToolkit(unittest.TestCase):
         args.sdv_ivi_target = ""
         args.sdv_media_target = ""
         args.ip = "1.2.3.4"
+        args.dry_run = False
         args.signed = False
 
         captured_output = io.StringIO()
         sys.stdout = captured_output
         try:
-            flash.flash(args, BuildType.AB_BUILD_ID, BuildType.DEFAULT_LOCAL_BUILD_DIR)
+            flash.flash(args, BuildType.AB_BUILD_ID, BuildType.NONE)
         finally:
             sys.stdout = sys.__stdout__
 
@@ -368,12 +679,13 @@ class TestDsToolkit(unittest.TestCase):
         args.sdv_ivi_target = ""
         args.sdv_media_target = ""
         args.ip = "1.2.3.4"
+        args.dry_run = False
         args.signed = False
 
         captured_output = io.StringIO()
         sys.stdout = captured_output
         try:
-            flash.flash(args, BuildType.DEFAULT_LOCAL_BUILD_DIR, BuildType.AB_BUILD_ID)
+            flash.flash(args, BuildType.NONE, BuildType.AB_BUILD_ID)
         finally:
             sys.stdout = sys.__stdout__
 
@@ -410,6 +722,7 @@ class TestDsToolkit(unittest.TestCase):
         args.sdv_ivi_build = "12345"
         args.sdv_media_build = "67890"
         args.ip = "1.2.3.4"
+        args.dry_run = False
 
         captured_output = io.StringIO()
         sys.stdout = captured_output
@@ -435,7 +748,7 @@ class TestDsToolkit(unittest.TestCase):
         sys.stdout = captured_output
         try:
             with self.assertRaises(SystemExit):
-                flash.flash(args, BuildType.DEFAULT_LOCAL_BUILD_DIR, BuildType.DEFAULT_LOCAL_BUILD_DIR)
+                flash.flash(args, BuildType.NONE, BuildType.NONE)
         finally:
             sys.stdout = sys.__stdout__
 
@@ -465,9 +778,7 @@ class TestDsToolkit(unittest.TestCase):
         args.download_dir = "/tmp/fetch"
         args.driverui_build = None
         args.signed = False
-        fetch.fetch_command(
-            args, BuildType.AB_BUILD_ID, BuildType.DEFAULT_LOCAL_BUILD_DIR
-        )
+        fetch.fetch_command(args, BuildType.AB_BUILD_ID, BuildType.NONE)
         mock_fetch.assert_called_once()
         # Argument index 2 is download_dir
         self.assertTrue(mock_fetch.call_args[0][2].endswith("sdv_ivi"))
@@ -511,9 +822,7 @@ class TestDsToolkit(unittest.TestCase):
         captured_output = io.StringIO()
         sys.stdout = captured_output
         try:
-            fetch.fetch_command(
-                args, BuildType.AB_BUILD_ID, BuildType.DEFAULT_LOCAL_BUILD_DIR
-            )
+            fetch.fetch_command(args, BuildType.AB_BUILD_ID, BuildType.NONE)
         finally:
             sys.stdout = sys.__stdout__
 
@@ -559,9 +868,7 @@ class TestDsToolkit(unittest.TestCase):
         captured_output = io.StringIO()
         sys.stdout = captured_output
         try:
-            fetch.fetch_command(
-                args, BuildType.DEFAULT_LOCAL_BUILD_DIR, BuildType.AB_BUILD_ID
-            )
+            fetch.fetch_command(args, BuildType.NONE, BuildType.AB_BUILD_ID)
         finally:
             sys.stdout = sys.__stdout__
 
@@ -633,8 +940,8 @@ class TestDsToolkit(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 fetch.fetch_command(
                     args,
-                    BuildType.DEFAULT_LOCAL_BUILD_DIR,
-                    BuildType.DEFAULT_LOCAL_BUILD_DIR,
+                    BuildType.NONE,
+                    BuildType.NONE,
                 )
         finally:
             sys.stdout = sys.__stdout__
@@ -660,7 +967,7 @@ class TestDsToolkit(unittest.TestCase):
                 fetch.fetch_command(
                     args,
                     BuildType.AB_BUILD_ID,
-                    BuildType.DEFAULT_LOCAL_BUILD_DIR,
+                    BuildType.NONE,
                 )
         finally:
             sys.stdout = sys.__stdout__
@@ -697,9 +1004,7 @@ class TestDsToolkit(unittest.TestCase):
         captured_output = io.StringIO()
         sys.stdout = captured_output
         try:
-            fetch.fetch_command(
-                args, BuildType.DEFAULT_LOCAL_BUILD_DIR, BuildType.DEFAULT_LOCAL_BUILD_DIR
-            )
+            fetch.fetch_command(args, BuildType.NONE, BuildType.NONE)
         finally:
             sys.stdout = sys.__stdout__
 
@@ -725,7 +1030,7 @@ class TestDsToolkit(unittest.TestCase):
         args = MagicMock()
         args.sdv_ivi_build = None
         args.sdv_media_build = None
-        args.driverui_build = "" # Flag present but no value
+        args.driverui_build = ""  # Flag present but no value
         args.sdv_ivi_target = ""
         args.sdv_media_target = ""
         args.driverui_target = "car_apps_gradle-all"
@@ -735,9 +1040,7 @@ class TestDsToolkit(unittest.TestCase):
         captured_output = io.StringIO()
         sys.stdout = captured_output
         try:
-            fetch.fetch_command(
-                args, BuildType.DEFAULT_LOCAL_BUILD_DIR, BuildType.DEFAULT_LOCAL_BUILD_DIR
-            )
+            fetch.fetch_command(args, BuildType.NONE, BuildType.NONE)
         finally:
             sys.stdout = sys.__stdout__
 
@@ -764,7 +1067,9 @@ class TestDsToolkit(unittest.TestCase):
         """
         Verifies the stdout output when fetching signed DriverUI artifacts.
         """
-        mock_env_get.side_effect = lambda key, default=None: "/top" if key == "ANDROID_BUILD_TOP" else default
+        mock_env_get.side_effect = lambda key, default=None: (
+            "/top" if key == "ANDROID_BUILD_TOP" else default
+        )
         mock_which.return_value = "/google/data/ro/projects/android/fetch_artifact"
         mock_fetch_exists.return_value = True
         mock_path_exists.return_value = True
@@ -784,17 +1089,14 @@ class TestDsToolkit(unittest.TestCase):
         try:
             # We need to ensure ANDROID_BUILD_TOP is in os.environ for the test
             with patch.dict(os.environ, {"ANDROID_BUILD_TOP": "/top"}):
-                fetch.fetch_command(
-                    args, BuildType.DEFAULT_LOCAL_BUILD_DIR, BuildType.DEFAULT_LOCAL_BUILD_DIR
-                )
+                fetch.fetch_command(args, BuildType.NONE, BuildType.NONE)
         finally:
             sys.stdout = sys.__stdout__
 
         expected = self.read_expected_output("test_fetch_driverui_signed.txt")
         self.assertEqual(captured_output.getvalue(), expected)
         mock_replace.assert_called_once_with(
-            "/tmp/fetch/driver-ui-platform-release.apk",
-            "/tmp/fetch/DriverUI.apk"
+            "/tmp/fetch/driver-ui-platform-release.apk", "/tmp/fetch/DriverUI.apk"
         )
 
 
@@ -857,5 +1159,118 @@ class TestFetchUtils(unittest.TestCase):
         mock_zip.assert_not_called()
 
 
+class TestIntegration(unittest.TestCase):
+    @patch("flash.subprocess.run")
+    @patch("os.path.exists")
+    @patch("os.environ.get")
+    def test_flash_command_generation_dry_run(
+        self, mock_env_get, mock_exists, mock_run
+    ):
+        """
+        Verifies that --dry-run flag skips subprocess execution and generates correct command.
+        """
+        mock_env_get.return_value = "/top"
+        mock_exists.return_value = True
+        args = MagicMock()
+        args.sdv_ivi_build = None
+        args.sdv_media_build = None
+        args.sdv_media_target = ""
+        args.ip = "1.2.3.4"
+        args.dry_run = False
+        args.dry_run = True
+
+        captured_output = io.StringIO()
+        sys.stdout = captured_output
+        try:
+            flash.flash(
+                args,
+                BuildType.NONE,
+                BuildType.NONE,
+            )
+        finally:
+            sys.stdout = sys.__stdout__
+
+        # Validate that subprocess.run was not called
+        mock_run.assert_not_called()
+        output = captured_output.getvalue()
+        self.assertIn("Executing:", output)
+        self.assertIn("Dry run enabled, skipping execution.", output)
+
+    def test_flasher_tool_availability(self):
+        """
+        Validates that flash.py is executable from the current environment.
+        This serves as an integration check to ensure the tool path is correct.
+        """
+        repo_root = os.environ.get("ANDROID_BUILD_TOP")
+        if not repo_root:
+            self.skipTest(
+                "ANDROID_BUILD_TOP not set, skipping flasher availability test."
+            )
+
+        flash_script = os.path.join(
+            repo_root, "vendor/google/auto/qnx-tooling/flash/flash.py"
+        )
+        if not os.path.exists(flash_script):
+            self.skipTest(f"Flash script not found at {flash_script}, skipping test.")
+
+        # Run the flasher with --help to verify it's executable
+        result = subprocess.run(
+            [flash_script, "--help"], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, "flash.py should exit with 0 on --help")
+        self.assertIn("usage: flash.py", result.stdout)
+
+    def test_flash_execution_invalid_ip(self):
+        """
+        Verifies that actual execution with an invalid IP fails as expected.
+        """
+        repo_root = os.environ.get("ANDROID_BUILD_TOP")
+        if not repo_root:
+            self.skipTest("ANDROID_BUILD_TOP not set, skipping integration test.")
+
+        # Ensure the script exists so we don't fail early
+        flash_script = os.path.join(
+            repo_root, "vendor/google/auto/qnx-tooling/flash/flash.py"
+        )
+        if not os.path.exists(flash_script):
+            self.skipTest(f"Flash script not found at {flash_script}, skipping test.")
+
+        args = MagicMock()
+        args.sdv_ivi_build = None
+        args.sdv_media_build = None
+        args.sdv_media_target = ""
+        args.ip = "500.500.500.500"
+        args.dry_run = False
+
+        captured_output = io.StringIO()
+        sys.stdout = captured_output
+
+        # Redirect FD 2 (stderr) to /dev/null to prevent test runner from flagging expected ssh error
+        stderr_fd = 2
+        saved_stderr_fd = os.dup(stderr_fd)
+        t_fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(t_fd, stderr_fd)
+
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                flash.flash(
+                    args,
+                    BuildType.NONE,
+                    BuildType.NONE,
+                )
+            self.assertEqual(cm.exception.code, 1)
+        finally:
+            sys.stdout = sys.__stdout__
+            # Restore stderr
+            os.dup2(saved_stderr_fd, stderr_fd)
+            os.close(saved_stderr_fd)
+            os.close(t_fd)
+
+        output = captured_output.getvalue()
+        self.assertIn("Executing:", output)
+        self.assertNotIn("Dry run enabled", output)
+        self.assertIn("Error: Local flash failed with status", output)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

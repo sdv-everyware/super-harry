@@ -36,7 +36,8 @@ pub unsafe fn load_egl_libraries(
     // being found or being invalid, in which case it will safely return an error.
     let lib = unsafe {
         libloading::Library::new("libEGL.so")
-            .map_err(HarGlError::prefixed_with("Unable to find libEGL.so"))?
+            .or_else(|_| libloading::Library::new("libEGL.so.1"))
+            .map_err(HarGlError::prefixed_with("Unable to find libEGL.so or libEGL.so.1"))?
     };
 
     // SAFETY: This is `unsafe` because it loads function pointers from the dynamically

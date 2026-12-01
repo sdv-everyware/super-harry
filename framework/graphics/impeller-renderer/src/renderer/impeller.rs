@@ -22,6 +22,7 @@ use crate::renderer::image::create_texture_from_ktx;
 use crate::renderer::image::draw_image_texture;
 use crate::renderer::image::load_image;
 use crate::renderer::image::update_texture;
+use crate::renderer::path;
 use crate::renderer::path::build_impeller_path;
 use crate::renderer::path::render_path;
 use crate::renderer::rect::render_rect;
@@ -57,14 +58,12 @@ use std::ffi::CStr;
 use std::sync::Arc;
 
 use dc_bundle::design_compose_definition::DesignComposeDefinition;
+use har_graphics_types::{Resource, ResourceManagerMessage};
 use har_platform_api::resource_manager::ResourceManager;
-use har_types::resources::{ResourceManagerMessage, ResourceToken};
+use har_types::resources::ResourceToken;
 pub use impeller::Context;
 use impeller::Paint;
 use std::time::Instant;
-
-#[cfg(feature = "flip-canvas")]
-use impeller::ImpellerMatrix;
 
 const DEFAULT_DPI: f32 = 160.0;
 
@@ -78,17 +77,21 @@ const DEFAULT_DPI: f32 = 160.0;
 pub struct ImpellerRenderer {
     resources: Resources,
     raw_image_storage: ResourceManager,
-    context: RendererGLContext,
-    impeller_context: Context,
+    gl_context: Box<dyn GLContext>,
+    impeller_context: Option<Context>,
     impeller_surface: Option<impeller::Surface>,
     width: u32,
     height: u32,
+    fbo: Option<gl::types::GLint>,
     typography_context: impeller::TypographyContext,
     dpi: f32,
     display_rotation: DisplayRotation,
     screenshot: Option<Vec<u8>>,
     debug_actions: DebugActions,
 }
+
+static_assertions::assert_not_impl_any!(ImpellerRenderer: Send);
+static_assertions::assert_not_impl_any!(ImpellerRenderer: Sync);
 
 /// Callback function for Impeller to resolve OpenGL procedure addresses.
 ///
@@ -106,31 +109,27 @@ pub struct ImpellerRenderer {
 ///     it needs to resolve an OpenGL function by its name. We trust that Impeller
 ///     provides valid strings.
 ///
-/// 2.  `user_data` must be a valid, non-null pointer to a `RendererGLContext`
-///     struct. This pointer is originally created in `Renderer::new` and passed
-///     to Impeller. The `RendererGLContext` is owned by the `Renderer` instance
-///     and has the same lifetime as the `impeller::Context` that uses this
+/// 2.  `user_data` must be a valid, non-null pointer to the concrete `GLContext`
+///     type `T`. This pointer is originally created in `Renderer::new` by boxing
+///     the context and passed to Impeller. The context is owned by the `Renderer`
+///     instance and has the same lifetime as the `impeller::Context` that uses this
 ///     callback. This ensures the pointer remains valid for as long as Impeller
 ///     might use it.
 ///
 /// The `unsafe` blocks within this function rely on these guarantees.
-unsafe extern "C" fn get_gl_proc_address(
+unsafe extern "C" fn get_gl_proc_address<T: GLContext + 'static>(
     name: *const std::ffi::c_char,
     user_data: *mut std::ffi::c_void,
 ) -> *mut std::ffi::c_void {
-    // # Safety: `user_data` is a raw pointer whose validity is guaranteed by
-    // Impeller, as per the contract of this callback. It points to a
-    // `RendererGLContext` that lives as long as the `impeller::Context`.
-    let context = unsafe { &*(user_data as *const RendererGLContext) };
-    // # Safety: `name` is a raw pointer to a C string, also guaranteed to be
+    // SAFETY: `user_data` is a raw pointer whose validity is guaranteed by
+    // Impeller, as per the contract of this callback. It points to a concrete
+    // `T` that lives as long as the `impeller::Context` on the heap inside `ImpellerRenderer`.
+    let context = unsafe { &*(user_data as *const T) };
+    // SAFETY: `name` is a raw pointer to a C string, also guaranteed to be
     // valid by Impeller for the duration of this call.
     let name_str =
         unsafe { CStr::from_ptr(name).to_str().expect("Failed to translate C function name") };
-    context.gl_context.resolve_symbol(name_str) as *mut std::ffi::c_void
-}
-
-struct RendererGLContext {
-    gl_context: Box<dyn GLContext>,
+    context.resolve_symbol(name_str) as *mut std::ffi::c_void
 }
 
 struct DefaultGLContext;
@@ -152,22 +151,17 @@ unsafe impl GLContext for DefaultGLContext {
     }
 }
 
-impl Default for RendererGLContext {
-    fn default() -> Self {
-        Self { gl_context: Box::new(DefaultGLContext) }
-    }
-}
-
 impl Default for ImpellerRenderer {
     fn default() -> Self {
         Self {
             resources: Resources::default(),
             raw_image_storage: ResourceManager::default(),
-            context: RendererGLContext::default(),
-            impeller_context: Context::default(),
+            gl_context: Box::new(DefaultGLContext),
+            impeller_context: Some(Context::default()),
             impeller_surface: None,
             width: 0,
             height: 0,
+            fbo: None,
             typography_context: impeller::TypographyContext::default(),
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::default(),
@@ -177,7 +171,39 @@ impl Default for ImpellerRenderer {
     }
 }
 
+impl Drop for ImpellerRenderer {
+    fn drop(&mut self) {
+        // SAFETY: We know no other thread is using this context because ImpellerRenderer
+        // is not Send. Therefore, the only thread that could have ever called
+        // make_current is the thread it was created on, which also must be the one
+        // currently running.
+        unsafe {
+            if let Err(e) = self.gl_context.make_current() {
+                log::error!("Failed to make GL context current during Renderer drop: {:?}", e);
+            }
+        }
+        self.resources = Resources::default();
+        self.raw_image_storage = ResourceManager::default();
+        self.typography_context = impeller::TypographyContext::default();
+        self.impeller_surface.take();
+        self.impeller_context.take();
+    }
+}
+
 impl ImpellerRenderer {
+    fn impeller_context(&self) -> &Context {
+        self.impeller_context
+            .as_ref()
+            .expect("Impeller context missing during active renderer lifetime")
+    }
+
+    #[allow(dead_code)]
+    fn impeller_context_mut(&mut self) -> &mut Context {
+        self.impeller_context
+            .as_mut()
+            .expect("Impeller context missing during active renderer lifetime")
+    }
+
     /// Invalidates the image with the given key.
     ///
     /// This marks the image as dirty in the renderer's resource cache, ensuring that
@@ -188,32 +214,44 @@ impl ImpellerRenderer {
 
     /// Build a new Impeller renderer instance.
     /// Requires a `GLContext` implementation which conforms to Impeller usage.
-    pub fn new(gl_context: impl GLContext + 'static) -> Result<Self, Error> {
+    pub fn new<T: GLContext + 'static>(gl_context: T) -> Result<Self, Error> {
         let gl_context_ref = &gl_context;
-        gl::load_with(|name: &str| gl_context_ref.resolve_symbol(name));
+        // The `gl` crate stores function pointers globally for the entire process.
+        // We use `Once` to ensure these are only loaded once per process. This is
+        // critical for the `AddDisplay` logic: creating a new renderer for a new
+        // display would otherwise trigger redundant driver calls to reload all
+        // pointers, and overwrite the global state relied upon by existing displays.
+        static GL_LOAD_ONCE: std::sync::Once = std::sync::Once::new();
+        GL_LOAD_ONCE.call_once(|| {
+            gl::load_with(|name: &str| gl_context_ref.resolve_symbol(name));
+        });
 
-        let renderer_context = RendererGLContext { gl_context: Box::new(gl_context) };
-        let user_data = &renderer_context as *const RendererGLContext as *mut std::ffi::c_void;
+        // Box the concrete type T first
+        let boxed_t = Box::new(gl_context);
+        // Get a stable thin pointer to T on the heap *before* it becomes a trait object
+        let user_data = &*boxed_t as *const T as *mut std::ffi::c_void;
+
         let version = impeller::impeller::get_version();
 
-        // # Safety: `get_gl_proc_address` is valid (implemented above) and
-        // `user_data` is a C pointer to the Renderer's GLContext
-        // implementation, which is used in the callback to actually look up GL
-        // function pointers. We assume that Impeller will correctly pass the
-        // required GL symbol names and user data to the callback.
+        // SAFETY: `get_gl_proc_address::<T>` is valid (implemented above) and
+        // `user_data` is a C pointer to the concrete GLContext `T` on the heap,
+        // which is used in the callback to look up GL function pointers. We assume
+        // that Impeller will correctly pass the required GL symbol names and user
+        // data to the callback.
         let context = unsafe {
-            Context::create_open_gles(version, Some(get_gl_proc_address), user_data)
+            Context::create_open_gles(version, Some(get_gl_proc_address::<T>), user_data)
                 .expect("Unable to create OpenGL ES context!")
         };
 
         let impeller = Self {
             resources: Resources::new(),
             raw_image_storage: ResourceManager::new(),
-            context: renderer_context,
-            impeller_context: context,
+            gl_context: boxed_t,
+            impeller_context: Some(context),
             impeller_surface: None,
             width: 0,
             height: 0,
+            fbo: None,
             typography_context: impeller::TypographyContext::new(),
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::CW0,
@@ -237,26 +275,30 @@ impl ImpellerRenderer {
         Self::flip_canvas(dlb, &height);
 
         let scalar = dpi / DEFAULT_DPI;
+        if (scalar - 1.0).abs() > f32::EPSILON {
+            dlb.scale(scalar, scalar);
+        }
+
         match display_rotation {
             DisplayRotation::CW0 => {}
             DisplayRotation::CW90 => {
-                dlb.translate(width as f32, 0.0);
+                dlb.translate(width as f32 / scalar, 0.0);
                 dlb.rotate(90.0);
             }
             DisplayRotation::CW180 => {
-                dlb.translate(width as f32, height as f32);
+                dlb.translate(width as f32 / scalar, height as f32 / scalar);
                 dlb.rotate(180.0);
             }
             DisplayRotation::CW270 => {
-                dlb.translate(0.0, height as f32);
+                dlb.translate(0.0, height as f32 / scalar);
                 dlb.rotate(-90.0);
             }
         }
-        dlb.scale(scalar, scalar);
     }
 
     #[cfg(feature = "flip-canvas")]
     pub(crate) fn flip_canvas(dlb: &mut DisplayListBuilder, height: &u32) {
+        use impeller::ImpellerMatrix;
         const FLIP_MATRIX: [f32; 16] = [
             1f32, 0f32, 0f32, 0f32, 0f32, -1f32, 0f32, 0f32, 0f32, 0f32, 1f32, 0f32, 0f32, 0f32,
             0f32, 1f32,
@@ -281,6 +323,10 @@ impl ImpellerRenderer {
         width: &u32,
         height: &u32,
     ) -> Option<Image> {
+        if *width == 0 || *height == 0 {
+            return None;
+        }
+
         let img_key = resource_token.to_image_key();
         let img_key_str = img_key.as_str();
         let image = self.resources.get_image(img_key_str);
@@ -289,19 +335,27 @@ impl ImpellerRenderer {
             if img_key.starts_with("res-") {
                 log::info!("This is a res: {img_key:?}");
             }
-            if let Some(raw_image) = self.raw_image_storage.get_resource(*resource_token) {
-                // Otherwise, create a new texture for the image.
-                log::debug!("Creating texture for key during render {:?}", resource_token);
-                if let Some(texture) =
-                    create_texture(&self.impeller_context, *width, *height, &raw_image.data)
-                {
-                    Some(self.resources.add_image(img_key, texture, *width, *height).clone())
-                } else {
-                    log::error!("Failed to create texture for image {:?}", resource_token);
+            match self.raw_image_storage.get_resource(*resource_token) {
+                Some(Resource::Raster(raw_image)) => {
+                    // Otherwise, create a new texture for the image.
+                    if let Some(texture) =
+                        create_texture(self.impeller_context(), *width, *height, &raw_image.data)
+                    {
+                        Some(self.resources.add_image(img_key, texture, *width, *height).clone())
+                    } else {
+                        log::error!("Failed to create texture for image {:?}", resource_token);
+                        None
+                    }
+                }
+                Some(Resource::Vector(_)) => {
+                    log::warn!(
+                        "Encountered Resource::Vector for image token {:?} in \
+                         get_or_create_image_texture",
+                        resource_token
+                    );
                     None
                 }
-            } else {
-                None
+                None => None,
             }
         });
         image
@@ -351,7 +405,7 @@ impl Renderer for ImpellerRenderer {
                     if is_ktx2(bytes) {
                         log::info!("Loading KTX2 image: key:{}", key);
                         if let Some((texture, width, height)) =
-                            create_texture_from_ktx(&self.impeller_context, bytes)
+                            create_texture_from_ktx(self.impeller_context(), bytes)
                         {
                             log::info!("Upload complete: {}x{}", width, height);
                             self.resources.add_image(key.clone(), texture, width, height);
@@ -372,7 +426,7 @@ impl Renderer for ImpellerRenderer {
                             image_bytes.len()
                         );
                         if let Some(texture) =
-                            create_texture(&self.impeller_context, width, height, &image_bytes)
+                            create_texture(self.impeller_context(), width, height, &image_bytes)
                         {
                             log::info!("Upload complete");
                             self.resources.add_image(key.clone(), texture, width, height);
@@ -389,7 +443,7 @@ impl Renderer for ImpellerRenderer {
                 if is_ktx2(bytes) {
                     log::info!("Loading KTX2 image: key:{}", key);
                     if let Some((texture, width, height)) =
-                        create_texture_from_ktx(&self.impeller_context, bytes)
+                        create_texture_from_ktx(self.impeller_context(), bytes)
                     {
                         log::info!("Upload complete: {}x{}", width, height);
                         self.resources.add_image(key.clone(), texture, width, height);
@@ -409,7 +463,7 @@ impl Renderer for ImpellerRenderer {
                         image_bytes.len()
                     );
                     if let Some(texture) =
-                        create_texture(&self.impeller_context, width, height, &image_bytes)
+                        create_texture(self.impeller_context(), width, height, &image_bytes)
                     {
                         log::info!("Upload complete");
                         self.resources.add_image(key.clone(), texture, width, height);
@@ -462,6 +516,11 @@ impl Renderer for ImpellerRenderer {
         }
     }
 
+    fn clear_fonts(&mut self) -> Result<(), HarError> {
+        self.typography_context = impeller::TypographyContext::new();
+        Ok(())
+    }
+
     fn loaded_fonts(&self) -> Result<HashSet<FontInfo>, HarError> {
         // TODO: b/323232323 - Implement this method on ImpellerRenderer to return loaded fonts.
         Err(HarError::Msg("loaded_fonts not implemented".to_string()))
@@ -472,6 +531,9 @@ impl Renderer for ImpellerRenderer {
     /// # Safety
     ///
     /// The Renderer's GL context must be current on the thread.
+    ///
+    /// TODO: b/535265555 - Check if make_current can be a no-op for !Send renderers.
+    /// If so, this function is always safe to call, and this safety comment should be updated.
     #[tracing::instrument(skip_all)]
     unsafe fn render(&mut self, display_list: &[DisplayListEntry]) {
         if self.impeller_surface.is_none() {
@@ -483,6 +545,7 @@ impl Renderer for ImpellerRenderer {
         // Clear the surface.
         let mut clear = Paint::new();
         clear.set_color(&ImpellerColor::from_rgba(0.0, 0.0, 0.0, 0.0));
+        clear.set_blend_mode(ImpellerBlendMode::kImpellerBlendModeClear);
         dlb.draw_paint(&clear);
 
         #[cfg(feature = "debug-background")]
@@ -676,25 +739,43 @@ impl Renderer for ImpellerRenderer {
                     opacity,
                     ..
                 } => {
-                    // # Safety:
-                    // The caller of `render` guarantees that the OpenGL context is current.
-                    let image =
-                        unsafe { self.get_or_create_image_texture(resource_token, width, height) };
-
-                    if let Some(image) = image {
-                        draw_image_texture(
-                            &mut dlb,
-                            width,
-                            height,
-                            &squoosh_rect_2_impeller(&entry.bounds),
-                            fill,
-                            opacity,
-                            &image,
-                        );
+                    match self.raw_image_storage.get_resource(*resource_token) {
+                        Some(Resource::Raster(_)) => {
+                            // SAFETY: calling get_or_create_image_texture is
+                            // safe here as it is only called on the main
+                            // thread and uses valid resource tokens.
+                            let image = unsafe {
+                                self.get_or_create_image_texture(resource_token, width, height)
+                            };
+                            if let Some(image) = image {
+                                draw_image_texture(
+                                    &mut dlb,
+                                    width,
+                                    height,
+                                    &squoosh_rect_2_impeller(&entry.bounds),
+                                    fill,
+                                    opacity,
+                                    &image,
+                                );
+                            }
+                        }
+                        Some(Resource::Vector(vector_image)) => {
+                            let rect = bounds_as_size(entry);
+                            path::draw_vector_background(
+                                &mut dlb,
+                                &self.resources,
+                                &rect,
+                                &vector_image,
+                                *opacity,
+                            );
+                        }
+                        None => {
+                            log::warn!("Image resource {:?} not found in storage", resource_token);
+                        }
                     }
                 }
                 DisplayListAppearance::ExternalImage { tag, rect, opacity } => {
-                    match self.resources.get_image(tag) {
+                    match self.resources.get_image(tag.as_ref()) {
                         Some(ref img) => {
                             log::trace!("Rendering external image: {:?}", tag);
                             // Temporarily, we're using the default style for the preview.
@@ -746,70 +827,73 @@ impl Renderer for ImpellerRenderer {
         drop(draw_span);
 
         if let Some(pixels) = &mut self.screenshot {
-            let _screenshot_span = tracing::info_span!("Take screenshot").entered();
-            let buffer = pixels.as_mut_ptr() as *mut std::ffi::c_void;
+            if let Some(source_fbo) = self.fbo {
+                let _screenshot_span = tracing::info_span!("Take screenshot").entered();
+                let buffer = pixels.as_mut_ptr() as *mut std::ffi::c_void;
 
-            // # Safety:
-            // The `pixels` buffer is valid for the duration of this function, and
-            // the `width` and `height` are valid dimensions for the framebuffer.
-            unsafe {
-                let mut fbo = 0;
-                let mut texture = 0;
-                gl::GenFramebuffers(1, &mut fbo);
-                gl::GenTextures(1, &mut texture);
-                gl::BindTexture(gl::TEXTURE_2D, texture);
-                gl::TexImage2D(
-                    gl::TEXTURE_2D,
-                    0,
-                    gl::RGBA as i32,
-                    self.width as i32,
-                    self.height as i32,
-                    0,
-                    gl::RGBA,
-                    gl::UNSIGNED_BYTE,
-                    std::ptr::null(),
-                );
-                gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
-                gl::FramebufferTexture2D(
-                    gl::FRAMEBUFFER,
-                    gl::COLOR_ATTACHMENT0,
-                    gl::TEXTURE_2D,
-                    texture,
-                    0,
-                );
+                // # Safety:
+                // The `pixels` buffer is valid for the duration of this function, and
+                // the `width` and `height` are valid dimensions for the framebuffer.
+                unsafe {
+                    let mut fbo = 0;
+                    let mut texture = 0;
+                    gl::GenFramebuffers(1, &mut fbo);
+                    gl::GenTextures(1, &mut texture);
+                    gl::BindTexture(gl::TEXTURE_2D, texture);
+                    gl::TexImage2D(
+                        gl::TEXTURE_2D,
+                        0,
+                        gl::RGBA8 as i32,
+                        self.width as i32,
+                        self.height as i32,
+                        0,
+                        gl::RGBA,
+                        gl::UNSIGNED_BYTE,
+                        std::ptr::null(),
+                    );
+                    gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
+                    gl::FramebufferTexture2D(
+                        gl::FRAMEBUFFER,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::TEXTURE_2D,
+                        texture,
+                        0,
+                    );
 
-                // Blit from default framebuffer (0) to our new FBO to resolve MSAA if necessary
-                gl::BindFramebuffer(gl::READ_FRAMEBUFFER, 0);
-                gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo);
-                gl::BlitFramebuffer(
-                    0,
-                    0,
-                    self.width as i32,
-                    self.height as i32,
-                    0,
-                    0,
-                    self.width as i32,
-                    self.height as i32,
-                    gl::COLOR_BUFFER_BIT,
-                    gl::NEAREST,
-                );
+                    // Blit from the wrapped framebuffer to our new FBO to resolve MSAA if necessary
+                    gl::BindFramebuffer(gl::READ_FRAMEBUFFER, source_fbo as gl::types::GLuint);
+                    gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo);
+                    gl::BlitFramebuffer(
+                        0,
+                        0,
+                        self.width as i32,
+                        self.height as i32,
+                        0,
+                        0,
+                        self.width as i32,
+                        self.height as i32,
+                        gl::COLOR_BUFFER_BIT,
+                        gl::NEAREST,
+                    );
 
-                gl::BindFramebuffer(gl::READ_FRAMEBUFFER, fbo);
+                    gl::BindFramebuffer(gl::READ_FRAMEBUFFER, fbo);
+                    gl::ReadPixels(
+                        0,
+                        0,
+                        self.width as i32,
+                        self.height as i32,
+                        gl::RGBA,
+                        gl::UNSIGNED_BYTE,
+                        buffer,
+                    );
 
-                gl::ReadPixels(
-                    0,
-                    0,
-                    self.width as i32,
-                    self.height as i32,
-                    gl::RGBA,
-                    gl::UNSIGNED_BYTE,
-                    buffer,
-                );
-
-                // Restore default framebuffer and cleanup
-                gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
-                gl::DeleteTextures(1, &texture);
-                gl::DeleteFramebuffers(1, &fbo);
+                    // Restore default framebuffer and cleanup
+                    gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+                    gl::DeleteTextures(1, &texture);
+                    gl::DeleteFramebuffers(1, &fbo);
+                }
+            } else {
+                log::error!("Cannot take screenshot: no active FBO bound to the renderer.");
             }
         }
 
@@ -818,12 +902,29 @@ impl Renderer for ImpellerRenderer {
         // SAFETY: The OpenGL context was made current at the beginning of this function,
         // fulfilling the requirement for swap_buffers to be called with an active context.
         unsafe {
-            if !self.context.gl_context.swap_buffers() {
+            if !self.gl_context.swap_buffers() {
                 log::error!("Failed to swap buffers");
             }
         }
 
         drop(swap_span);
+    }
+
+    unsafe fn clear(&mut self) -> Result<(), HarError> {
+        // SAFETY: The caller must ensure that the Renderer's GL context is current
+        // on the thread.
+        //
+        // TODO: b/535265555 - Check if make_current can be a no-op for !Send renderers.
+        // If so, this function is always safe to call, and this safety comment should
+        // be updated.
+        //
+        // NOTE: The inner unsafe block is required because the Android build system enforces
+        // the `unsafe_op_in_unsafe_fn` lint.
+        unsafe {
+            gl::ClearColor(0.0, 0.0, 0.0, 0.0);
+            gl::Clear(gl::COLOR_BUFFER_BIT);
+        }
+        Ok(())
     }
 
     /// Sets the display rotation for the renderer.
@@ -861,6 +962,7 @@ impl Renderer for ImpellerRenderer {
         unsafe {
             gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut fbo);
         };
+        self.fbo = Some(fbo);
 
         // Wrap a new Impeller surface around the current FBO.
         log::info!("Creating Impeller surface for FBO {} ({}x{})", fbo, self.width, self.height);
@@ -871,7 +973,7 @@ impl Renderer for ImpellerRenderer {
         // are guaranteed to be valid.
         self.impeller_surface = unsafe {
             impeller::Surface::create_wrapped_fbo(
-                &self.impeller_context,
+                self.impeller_context(),
                 fbo as u64,
                 ImpellerPixelFormat::kImpellerPixelFormatRGBA8888,
                 &size,
@@ -920,74 +1022,91 @@ impl Renderer for ImpellerRenderer {
     #[tracing::instrument(skip_all)]
     unsafe fn load_additional_images(
         &mut self,
-        display_list: &[DisplayListEntry],
+        display_list: &[DisplayListEntry<'_>],
     ) -> Result<(), HarError> {
         for entry in display_list {
             if let DisplayListAppearance::Image { name, .. } = &entry.appearance {
-                if let Some(resource) = self.raw_image_storage.get_resource(*name) {
-                    log::trace!(
-                        "Found resource for {name:?}: {resource:?}. Storage: {:p}",
-                        &self.raw_image_storage
-                    );
-                    // Check if a texture for this key has already been created.
-                    if let Some(mut texture) =
-                        self.resources.get_image(name.to_image_key().as_str())
-                    {
-                        // If the existing texture has the correct dimensions,
-                        // update it with the new image data, but only if it is dirty.
-                        if texture.width == resource.width && texture.height == resource.height {
-                            if !texture.is_dirty {
-                                log::trace!("Image is already loaded {name:?} but not dirty.");
-                                continue;
-                            }
-                            log::debug!("Updating texture for key {:?}", name);
-
-                            // # Safety:
-                            // The `data` pointer is valid for the duration of this loop iteration,
-                            // and the `texture` is a valid Impeller texture. The dimensions match
-                            // the existing texture, so no reallocation is needed
-                            unsafe {
-                                update_texture(
-                                    &mut texture,
-                                    resource.width,
-                                    resource.height,
-                                    resource.data.as_slice(),
-                                );
-                            }
-                            // Mark it non-dirty to avoid loading it again.
-                            self.resources.mark_clean(name.to_image_key().as_str());
-                            continue;
-                        }
-                    }
-
-                    // Otherwise, create a new texture for the image.
-                    log::debug!("Creating texture for key {:?}: {resource:?}", name);
-                    if let Some(texture) = create_texture(
-                        &self.impeller_context,
-                        resource.width,
-                        resource.height,
-                        resource.data.as_slice(),
-                    ) {
-                        self.resources.add_image(
-                            name.to_image_key(),
-                            texture,
-                            resource.width,
-                            resource.height,
-                        );
-                        log::info!("Texture created for {name:?}");
-                    } else {
-                        log::error!(
-                            "Failed to create texture for image '{:?}' during \
-                             load_additional_images. Storage: {:p}",
-                            name,
+                match self.raw_image_storage.get_resource(*name) {
+                    Some(Resource::Raster(resource)) => {
+                        log::trace!(
+                            "Found resource for {name:?}: {resource:?}. Storage: {:p}",
                             &self.raw_image_storage
                         );
+                        if resource.width == 0 || resource.height == 0 {
+                            continue;
+                        }
+
+                        // Check if a texture for this key has already been created.
+                        if let Some(mut texture) =
+                            self.resources.get_image(name.to_image_key().as_str())
+                        {
+                            // If the existing texture has the correct dimensions,
+                            // update it with the new image data, but only if it is dirty.
+                            if texture.width == resource.width && texture.height == resource.height
+                            {
+                                if !texture.is_dirty {
+                                    log::trace!("Image is already loaded {name:?} but not dirty.");
+                                    continue;
+                                }
+                                log::debug!("Updating texture for key {:?}", name);
+
+                                // # Safety:
+                                // The `data` pointer is valid for the
+                                // duration of this loop iteration, and the
+                                // `texture` is a valid Impeller texture.
+                                // The dimensions match the existing texture,
+                                // so no reallocation is needed
+                                unsafe {
+                                    update_texture(
+                                        &mut texture,
+                                        resource.width,
+                                        resource.height,
+                                        resource.data.as_slice(),
+                                    );
+                                }
+                                // Mark it non-dirty to avoid loading it again.
+                                self.resources.mark_clean(name.to_image_key().as_str());
+                                continue;
+                            }
+                        }
+
+                        // Otherwise, create a new texture for the image.
+                        log::debug!("Creating texture for key {:?}: {resource:?}", name);
+                        if let Some(texture) = create_texture(
+                            self.impeller_context(),
+                            resource.width,
+                            resource.height,
+                            resource.data.as_slice(),
+                        ) {
+                            self.resources.add_image(
+                                name.to_image_key(),
+                                texture,
+                                resource.width,
+                                resource.height,
+                            );
+                            log::info!("Texture created for {name:?}");
+                        } else {
+                            log::error!(
+                                "Failed to create texture for image '{:?}' during \
+                                 load_additional_images. Storage: {:p}",
+                                name,
+                                &self.raw_image_storage
+                            );
+                        }
                     }
-                } else {
-                    log::warn!(
-                        "Image {name:?} not found for {entry:?}. Resource manager: {:?}",
-                        self.raw_image_storage
-                    );
+                    Some(Resource::Vector(_)) => {
+                        log::warn!(
+                            "Encountered Resource::Vector for image token {:?} in \
+                             load_additional_images",
+                            name
+                        );
+                    }
+                    None => {
+                        log::warn!(
+                            "Image {name:?} not found for {entry:?}. Resource manager: {:?}",
+                            self.raw_image_storage
+                        );
+                    }
                 }
             }
         }
@@ -1004,16 +1123,30 @@ impl Renderer for ImpellerRenderer {
         &mut self,
         mut external_image: Arc<dyn ExternalImage>,
     ) -> Result<(), HarError> {
+        let tag = external_image.tag().to_string();
+        let width = external_image.width();
+        let height = external_image.height();
+
+        // Make the Renderer's GL context current before manipulating the EGLImage
+        // backing.
+        // SAFETY: All renderer contexts only run on the looper thread. No other
+        // thread has access to any renderer context, so this is safe.
+        unsafe {
+            self.make_current().map_err(|e| HarError::Msg(e.to_string()))?;
+        }
+
+        // Attaches the given ExternalImage backing to the given Image.
         fn attach_backing(
             image: &Image,
             backing: &mut Arc<dyn ExternalImage>,
         ) -> Result<(), HarError> {
-            // Fetch the OpenGL texture handle from the Impeller Texture and bind it
-            // to the current context.
-            // # Safety: The OpenGL texture handle is only used to update the EGLImage
+            // SAFETY: The OpenGL texture handle is only used to update the EGLImage
             // backing of the texture, and then the current OpenGL texture is rebound
-            // to nothing.
+            // to nothing. The GL context is made current at the start of the outer
+            // function and is never released.
             unsafe {
+                // Fetch the OpenGL texture handle from the Impeller Texture and bind it
+                // to the current context.
                 let tex_handle = image.texture.get_opengl_handle();
                 gl::BindTexture(gl::TEXTURE_2D, tex_handle as u32);
 
@@ -1026,16 +1159,49 @@ impl Renderer for ImpellerRenderer {
             Ok(())
         }
 
-        let tag = external_image.tag().to_string();
-        let width = external_image.width();
-        let height = external_image.height();
+        // Creates a new Impeller image and associates it with the given backing data.
+        fn create_and_bind_new_texture(
+            resources: &mut Resources,
+            impeller_context: &impeller::Context,
+            tag: String,
+            width: u32,
+            height: u32,
+            external_image: Arc<dyn ExternalImage>,
+        ) -> Result<(), HarError> {
+            // SAFETY: The OpenGL texture handle is only used to create a new Impeller
+            // Texture, and then the current OpenGL texture is unbound. The GL context
+            // was make current at the start of the outer function and isn't unbound
+            // at any time.
+            unsafe {
+                let mut texture_handle: gl::types::GLuint = 0;
+                gl::GenTextures(1, &mut texture_handle);
+                gl::BindTexture(gl::TEXTURE_2D, texture_handle as u32);
 
-        // Make the Renderer's GL context current before manipulating the EGLImage
-        // backing.
-        // # Safety: All renderer contexts only run on the looper thread. No other thread has
-        // access to any renderer context, so this is safe.
-        unsafe {
-            self.make_current().map_err(|e| HarError::Msg(e.to_string()))?;
+                external_image.bind_texture_backing()?;
+
+                let texture_descriptor = ImpellerTextureDescriptor {
+                    pixel_format: impeller::ImpellerPixelFormat::kImpellerPixelFormatRGBA8888,
+                    size: impeller::ImpellerISize { width: width as i64, height: height as i64 },
+                    mip_count: 1,
+                };
+
+                if let Some(texture) = impeller::Texture::create_with_opengl_texture_handle(
+                    impeller_context,
+                    &texture_descriptor,
+                    texture_handle as u64,
+                ) {
+                    #[allow(clippy::arc_with_non_send_sync)]
+                    let image =
+                        Image { texture: Arc::new(texture), width, height, is_dirty: false };
+                    resources.add_external_image(tag.clone(), image, external_image);
+                    Ok(())
+                } else {
+                    Err(HarError::Msg(format!(
+                        "Failed to create texture for external image '{}'",
+                        tag
+                    )))
+                }
+            }
         }
 
         // Check the tag to see if the Image is already stored in resources.
@@ -1048,45 +1214,35 @@ impl Renderer for ImpellerRenderer {
             );
 
             // Update the image's backing data and release the old data.
-            attach_backing(stored_image, &mut external_image)?;
+            if let Err(e) = attach_backing(stored_image, &mut external_image) {
+                log::warn!(
+                    "Failed to attach backing to existing texture: {:?}. Recreating texture...",
+                    e
+                );
+                return create_and_bind_new_texture(
+                    &mut self.resources,
+                    self.impeller_context.as_ref().expect("Impeller context missing"),
+                    tag,
+                    width,
+                    height,
+                    external_image,
+                );
+            }
+
             let old_backing = self.resources.replace_external_image_backing(&tag, external_image);
             drop(old_backing);
 
             Ok(())
         } else {
             log::trace!("Creating external image: {} {}x{}", &tag, width, height);
-
-            // Create a new Impeller image and associate it with the given backing data.
-            // SAFETY: The OpenGL texture handle is only used to create a new Impeller
-            // Texture, and then the current OpenGL texture is unbound.
-            unsafe {
-                let mut texture_handle: gl::types::GLuint = 0;
-                gl::GenTextures(1, &mut texture_handle);
-                gl::BindTexture(gl::TEXTURE_2D, texture_handle as u32);
-
-                external_image.bind_texture_backing()?;
-
-                let texture_descriptor = ImpellerTextureDescriptor {
-                    pixel_format: ImpellerPixelFormat::kImpellerPixelFormatRGBA8888,
-                    size: ImpellerISize { width: width as i64, height: height as i64 },
-                    mip_count: 1,
-                };
-
-                if let Some(texture) = impeller::Texture::create_with_opengl_texture_handle(
-                    &self.impeller_context,
-                    &texture_descriptor,
-                    texture_handle as u64,
-                ) {
-                    // TODO refactor so the clippy allow is no longer needed.
-                    #[allow(clippy::arc_with_non_send_sync)]
-                    let image =
-                        Image { texture: Arc::new(texture), width, height, is_dirty: false };
-                    self.resources.add_external_image(tag, image, external_image);
-                } else {
-                    log::error!("Failed to create texture for external image '{}'", tag);
-                }
-            }
-            Ok(())
+            create_and_bind_new_texture(
+                &mut self.resources,
+                self.impeller_context.as_ref().expect("Impeller context missing"),
+                tag,
+                width,
+                height,
+                external_image,
+            )
         }
     }
 
@@ -1099,7 +1255,7 @@ impl Renderer for ImpellerRenderer {
     unsafe fn make_current(&mut self) -> Result<(), HarError> {
         // # Safety: make_current() returns an error if the context is not valid.
         unsafe {
-            self.context.gl_context.make_current().map_err(|e| HarError::Msg(e.to_string()))?;
+            self.gl_context.make_current().map_err(|e| HarError::Msg(e.to_string()))?;
         }
         Ok(())
     }
@@ -1130,6 +1286,10 @@ impl Renderer for ImpellerRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use har_graphics_types::Background;
+    use har_graphics_types::RenderMethod;
+    use har_graphics_types::ScaleMode;
+    use har_graphics_types::VectorImage;
     use har_platform_api::graphics::GLContext;
     use har_platform_api::looper::HarGlDisplay;
 
@@ -1196,25 +1356,25 @@ mod tests {
 
     #[test]
     fn test_renderer_gl_context_struct() {
-        // Just verify struct construction
-        let mut context = RendererGLContext { gl_context: Box::new(MockGLContext) };
+        // Just verify struct construction (using Box directly now)
+        let mut gl_context: Box<dyn GLContext> = Box::new(MockGLContext);
         // SAFETY: Calling swap_buffers on a mock implementation is safe in this test context.
         unsafe {
             // Should be safe to call on mock (mock returns true/false depending on impl)
-            assert!(context.gl_context.swap_buffers());
+            assert!(gl_context.swap_buffers());
         }
     }
 
     #[test]
     fn test_get_gl_proc_address_safety() {
-        let renderer_context = RendererGLContext { gl_context: Box::new(MockGLContext) };
-        let user_data = &renderer_context as *const RendererGLContext as *mut std::ffi::c_void;
+        let boxed_t = Box::new(MockGLContext);
+        let user_data = &*boxed_t as *const MockGLContext as *mut std::ffi::c_void;
         let name = std::ffi::CString::new("glGetString").unwrap();
 
         // SAFETY: get_gl_proc_address handles pointer dereference and string creation safely
         // given valid inputs,
         // and we provide valid pointers here.
-        let ptr = unsafe { get_gl_proc_address(name.as_ptr(), user_data) };
+        let ptr = unsafe { get_gl_proc_address::<MockGLContext>(name.as_ptr(), user_data) };
         assert!(ptr.is_null()); // Mock returns null
     }
 
@@ -1233,7 +1393,7 @@ mod tests {
             bounds: rect,
             absolute_bounds: rect, // Assuming this field exists and is same type
             interactive: false,
-            name: Some("test".to_string()),
+            name: Some("test".into()),
             appearance: DisplayListAppearance::Rect { rect, style: Default::default() },
         };
         let size_rect = bounds_as_size(&entry);
@@ -1241,5 +1401,83 @@ mod tests {
         assert_eq!(size_rect.y, 0.0);
         assert_eq!(size_rect.width, 100.0);
         assert_eq!(size_rect.height, 200.0);
+    }
+
+    #[test]
+    fn test_draw_vector_background_recursion_limit() {
+        use impeller::DisplayListBuilder;
+        let mut dlb = DisplayListBuilder::new(None);
+        let mut resources = Resources::new();
+
+        // Create a circular reference: VectorImage A has a background fill
+        // that uses Background::Image with key "vector_A" (itself!).
+        let circular_background = Background::Image {
+            key: "vector_A".to_string(),
+            transform: None,
+            scale_mode: ScaleMode::Stretch,
+            opacity: 1.0,
+            res_name: None,
+            render_method: RenderMethod::Default,
+        };
+
+        let element = har_graphics_types::VectorElement::Path(Box::new(
+            har_graphics_types::VectorPathElement {
+                path: vec![],
+                stroke: vec![],
+                fill: Some(circular_background),
+                stroke_brush: None,
+                stroke_width: 0.0,
+                opacity: 1.0,
+                transform: har_graphics_types::AffineTransform::IDENTITY,
+            },
+        ));
+
+        let vector_a =
+            Arc::new(VectorImage { width: 100.0, height: 100.0, elements: vec![element] });
+
+        resources.add_vector_image("vector_A".to_string(), vector_a.clone());
+
+        // Calling draw_vector_background should not crash / stack overflow,
+        // it should hit the recursion depth limit (16) and return safely.
+        let rect = ImpellerRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
+        crate::renderer::path::draw_vector_background(&mut dlb, &resources, &rect, &vector_a, 1.0);
+    }
+
+    #[test]
+    fn test_render_vector_image_resource() {
+        use har_graphics_types::{AffineTransform, Color, VectorElement, VectorPathElement};
+        use impeller::DisplayListBuilder;
+
+        let mut dlb = DisplayListBuilder::new(None);
+        let resources = Resources::new();
+
+        // Create a simple VectorImage
+        let vector_image = VectorImage {
+            width: 100.0,
+            height: 100.0,
+            elements: vec![VectorElement::Path(Box::new(VectorPathElement {
+                path: vec![],
+                stroke: vec![],
+                fill: Some(Background::Solid {
+                    color: Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+                    opacity: 1.0,
+                }),
+                stroke_brush: None,
+                stroke_width: 0.0,
+                opacity: 1.0,
+                transform: AffineTransform::IDENTITY,
+            }))],
+        };
+
+        // This verifies we can draw the vector background onto a DisplayListBuilder
+        // without crashing, which tests the traversal and FFI recording paths.
+        let rect = ImpellerRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
+        crate::renderer::path::draw_vector_background(
+            &mut dlb,
+            &resources,
+            &rect,
+            &vector_image,
+            1.0,
+        );
     }
 }

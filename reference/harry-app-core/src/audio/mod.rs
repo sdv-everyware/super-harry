@@ -18,6 +18,8 @@
 
 /// Defines audio assets.
 pub mod assets;
+/// Message-passing audio dispatcher.
+pub mod dispatcher;
 /// Reports audio health.
 #[cfg(feature = "health-monitoring")]
 pub mod health_reporting;
@@ -25,3 +27,8 @@ pub mod health_reporting;
 pub mod initialization;
 /// Plays a welcome chime.
 pub mod welcome_chime;
+
+/// Audio commands dispatched via side-effects channel.
+pub use dispatcher::AudioCommand;
+/// Message-passing handle for dispatching audio commands.
+pub use dispatcher::AudioDispatcher;

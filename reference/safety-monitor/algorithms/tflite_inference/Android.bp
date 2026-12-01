@@ -29,10 +29,6 @@ rust_library {
         "libzerocopy",
         "liblog_rust",
     ],
-    apex_available: [
-        "//apex_available:platform",
-        "//apex_available:anyapex",
-    ],
+    product_available: true,
     min_sdk_version: "29",
-    vendor_available: true,
 }

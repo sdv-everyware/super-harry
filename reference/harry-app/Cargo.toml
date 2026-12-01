@@ -22,25 +22,23 @@ build = "build.rs"
 name = "harry-app"
 path = "src/main.rs"
 
-[[bin]]
-name = "safety-design-compiler"
-path = "src/compiler-main.rs"
+
 
 [features]
 # Enable linux build by default
 default = ["harry-windowed"]
 
 harry-windowed = ["harry-app-platform-specific/windowed", "user-input-evdev"]
+headless = ["harry-app-platform-specific/headless", "flip-canvas"]
 harry-tracing = ["harry-app-platform-specific/tracing", "har_monitoring/tracing"]
 harry-android = ["impeller-renderer/flip-canvas", "harry-app-platform-specific/sharedlib-looper", "harry-app-platform-specific/tracing-android"]
 # TODO(b/430649021): Add back "harry-app-platform-specific/tracing-android" after fixing the libandroid.so dependency.
-harry-sdv = ["impeller-renderer/flip-canvas", "harry-app-platform-specific/sdv", "user-input-evdev"]
+harry-sdv = ["impeller-renderer/flip-canvas", "user-input-evdev"]
 # Developer/debugging features
 developer-mode = []
 flip-canvas = ["impeller-renderer/flip-canvas"]
 emulate-driverui-connection = ["impeller-renderer/debug-background", "har-platform-api/emulate-driverui-connection"]
 driverui-grpc = []
-ego-car = [ "gl", "gl-helpers", "har-gl-context", "harry-app-core/ego-car", "har-adas-viz" ]
 memory-profile = [ "har-platform-linux/memory-profile" ]
 # Whether to run additional threads which monitor and log potential health issues.
 health-monitoring = []
@@ -58,14 +56,19 @@ dc_bundle = { workspace = true }
 har-audio = { workspace = true }
 har-log = { workspace = true }
 harry-control-api = { workspace = true }
+harry-tonic-server = { workspace = true }
 har-platform-api = { workspace = true }
+display_safety_flags = { workspace = true }
 har-platform-linux = { workspace = true, optional = true }
 har-types = { workspace = true }
+har-graphics-types = { workspace = true }
+har-svg = { workspace = true }
 harry = { workspace = true }
 harry-app-platform-specific = { workspace = true, default-features = false}
 harry-app-utils = { workspace = true }
 harry-app-i18n = { workspace = true }
 harry-app-core = { workspace = true, features = ["health-monitoring"] }
+harry-test-log = { workspace = true }
 harry-animation = {workspace = true}
 har-ui-model-derive = { workspace = true }
 har-user-input-evdev = {workspace = true, optional = true}
@@ -80,15 +83,17 @@ simple_logger = { workspace = true }
 squoosh = { workspace = true }
 task_scheduler = { workspace = true }
 clap = { workspace = true, features = ["derive"]}
+fake-perception = { workspace = true }
+vehicle-data-scripts = { workspace = true }
 
 # For GRPC
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 # ego-car
-gl = { workspace = true, optional = true }
-gl-helpers = { workspace = true , optional = true }
-har-gl-context = { workspace = true, optional = true }
-har-adas-viz = { workspace = true, optional = true }
+gl = { workspace = true }
+gl-helpers = { workspace = true }
+har-gl-context = { workspace = true }
+har-adas-viz = { workspace = true }
 
 # camera emulation / test pattern generator
 emulated-camera = { workspace = true, optional = true }
@@ -100,9 +105,6 @@ time = { workspace = true }
 # Tracing dependencies
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-
-[target.'cfg(not(soong))'.dependencies]
-harry-tonic-server = {workspace = true}
 
 [dev-dependencies]
 mockall.workspace = true

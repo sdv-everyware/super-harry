@@ -18,42 +18,68 @@ package {
 }
 
 har_apex_prebuilts = [
-    "com.google.display_safety.har.init.rc",
     "harry_asset_audio",
     "harry_asset_camera",
     "harry_asset_common_configs",
     "harry_asset_sdv_configs",
+    "harry_asset_sdv_base_config",
+    "harry_asset_sdv_demo_sequence",
     "harry_asset_documents",
     "harry_asset_fonts",
     "harry_asset_locales",
     "harry_asset_artifacts_config",
     "harry_asset_artifacts_images",
     "harry_asset_artifacts_models",
-    "com.google.display_safety.har.init_data_folder_apex.sh",
+    "harry_asset_adas_core",
+    "harry_asset_adas_field_ggx",
+    "harry_asset_adas_field_lambertian",
     "harry_asset_documents_dcf_info",
 ]
 
+soong_config_string_variable {
+    name: "HAR_DEPLOYMENT_TYPE",
+    values: [
+        "apex_bootstrap",
+        "apex_updatable",
+        "standalone",
+    ],
+}
+
+soong_config_module_type {
+    name: "har_apex",
+    module_type: "apex",
+    config_namespace: "HARRY_APP",
+    variables: ["HAR_DEPLOYMENT_TYPE"],
+    properties: [
+        "enabled",
+        "manifest",
+        "updatable",
+    ],
+}
+
 apex_defaults {
     name: "har_apex_defaults",
-    manifest: "apex_manifest.json",
+    manifest: "apex_bootstrap_manifest.json",
+    updatable: false,
     // Using the cert from the SDV samples.
-    key: "com.google.display_safety.har.key",
-    certificate: ":com.google.display_safety.har.certificate",
+    key: "com.google.sdv.display_safety.har.key",
+    certificate: ":com.google.sdv.display_safety.har.certificate",
     compile_multilib: "both",
-    updatable: true,
     min_sdk_version: "35",
     // We want this apex file available in the list of artifacts on go/ab
     dist: {
         targets: ["sdv-binary-pdk"],
     },
     platform_apis: false,
-    vendor: true,
+    product_specific: true,
     // The SELinux security contexts (or labels) assigned the executable and other files within the
     // APEX. It allows the definition of SELinux policies for these files.
     file_contexts: "file_contexts",
     // The init .rc script for the APEX package. It is automatically parsed by the init process
     // after the APEX package had been mounted.
+    native_shared_libs: ["libharry_grpcio_server_plugin"],
     prebuilts: har_apex_prebuilts,
+    sh_binaries: ["com.google.sdv.display_safety.har.init_data_folder_apex.sh"],
     arch: {
         riscv64: {
             enabled: false,
@@ -61,9 +87,28 @@ apex_defaults {
     },
 }
 
-apex {
-    name: "com.google.display_safety.har",
+har_apex {
+    name: "com.google.sdv.display_safety.har",
     defaults: ["har_apex_defaults"],
+    soong_config_variables: {
+        HAR_DEPLOYMENT_TYPE: {
+            apex_bootstrap: {
+                manifest: "apex_bootstrap_manifest.json",
+                updatable: false,
+            },
+            apex_updatable: {
+                manifest: "apex_updatable_manifest.json",
+                updatable: true,
+            },
+            standalone: {
+                enabled: false,
+            },
+            conditions_default: {
+                manifest: "apex_bootstrap_manifest.json",
+                updatable: false,
+            },
+        },
+    },
     arch: {
         arm64: {
             binaries: select(soong_config_variable("HARRY_PREBUILT", "USE_PREBUILT_HARRY_APP"), {
@@ -71,6 +116,7 @@ apex {
                 default: [
                     "harry_app",
                     "har_safety_monitor",
+                    "har_design_compiler",
                 ],
             }) + select(soong_config_variable("HARRY_PREBUILT", "USE_PREBUILT_FFMPEG"), {
                 "false": [],
@@ -83,6 +129,7 @@ apex {
                 default: [
                     "harry_app",
                     "har_safety_monitor",
+                    "har_design_compiler",
                 ],
             }) + select(soong_config_variable("HARRY_PREBUILT", "USE_PREBUILT_FFMPEG"), {
                 "false": [],
@@ -93,7 +140,7 @@ apex {
 }
 
 apex {
-    name: "com.google.display_safety.har.update",
+    name: "com.google.sdv.display_safety.har.update",
     defaults: ["har_apex_defaults"],
     manifest: "apex_manifest_update.json",
     arch: {
@@ -103,6 +150,7 @@ apex {
                 default: [
                     "harry_app",
                     "har_safety_monitor",
+                    "har_design_compiler",
                 ],
             }) + select(soong_config_variable("HARRY", "USE_PREBUILT_FFMPEG"), {
                 "false": [],
@@ -115,6 +163,7 @@ apex {
                 default: [
                     "harry_app",
                     "har_safety_monitor",
+                    "har_design_compiler",
                 ],
             }) + select(soong_config_variable("HARRY", "USE_PREBUILT_FFMPEG"), {
                 "false": [],
@@ -124,39 +173,28 @@ apex {
     },
 }
 
-// openssl genrsa -out keys/com.google.display_safety.har.pem 4096
+// openssl genrsa -out keys/com.google.sdv.display_safety.har.pem 4096
 // $ANDROID_TOP_DIR/out/host/linux-x86/bin/avbtool extract_public_key \
-//    --key com.google.display_safety.har.pem \
-//    --output com.google.display_safety.har.avbpubkey
+//    --key com.google.sdv.display_safety.har.pem \
+//    --output com.google.sdv.display_safety.har.avbpubkey
 apex_key {
-    name: "com.google.display_safety.har.key",
-    public_key: "keys/com.google.display_safety.har.avbpubkey",
-    private_key: "keys/com.google.display_safety.har.pem",
+    name: "com.google.sdv.display_safety.har.key",
+    public_key: "keys/com.google.sdv.display_safety.har.avbpubkey",
+    private_key: "keys/com.google.sdv.display_safety.har.pem",
 }
 
 // $ANDROID_TOP_DIR/development/tools/make_key \
-//     com.google.display_safety.har \
-//     "/C=US/ST=California/L=Mountain View/O=Google Inc./OU=Android/CN=com.google.display_safety.har" \
+//     com.google.sdv.display_safety.har \
+//     "/C=US/ST=California/L=Mountain View/O=Google Inc./OU=Android/CN=com.google.sdv.display_safety.har" \
 //     rsa
 android_app_certificate {
-    name: "com.google.display_safety.har.certificate",
-    certificate: "keys/com.google.display_safety.har",
+    name: "com.google.sdv.display_safety.har.certificate",
+    certificate: "keys/com.google.sdv.display_safety.har",
 }
 
-prebuilt_etc {
-    name: "com.google.display_safety.har.init.rc",
-    src: "init.display_safety.har.rc",
-    installable: false,
-}
-
-prebuilt_etc {
-    name: "com.google.display_safety.har.init.update.rc",
-    src: "init.display_safety.har.update.rc",
-    installable: false,
-}
-
-prebuilt_etc {
-    name: "com.google.display_safety.har.init_data_folder_apex.sh",
+sh_binary {
+    name: "com.google.sdv.display_safety.har.init_data_folder_apex.sh",
     src: "init_data_folder.sh",
+    product_specific: true,
     installable: false,
 }

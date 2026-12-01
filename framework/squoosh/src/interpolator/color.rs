@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use har_types::Color;
+use har_graphics_types::Color;
 use harry_animation::animated_value::NumberInterpolator;
 use harry_animation::api::Interpolator;
 

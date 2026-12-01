@@ -22,8 +22,10 @@ use har_platform_api::error::Error;
 /// A simple generic metadata provider implementation.
 pub struct AudioMetadataProvider {}
 
-impl<PlatformPlaybackMetadata: PlaybackMetadata> PlaybackMetadataProvider<PlatformPlaybackMetadata>
+impl<PlatformPlaybackMetadata> PlaybackMetadataProvider<PlatformPlaybackMetadata>
     for AudioMetadataProvider
+where
+    PlatformPlaybackMetadata: PlaybackMetadata,
 {
     fn provide_metadata(
         stream_metadata: AudioStreamMetadata,

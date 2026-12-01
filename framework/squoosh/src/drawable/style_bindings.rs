@@ -15,7 +15,7 @@
  */
 
 /// Identifies a specific field within the Style or View that can be driven by a variable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BindingTarget {
     /// Binds to the text color.
     TextColor,
@@ -30,7 +30,10 @@ pub enum BindingTarget {
     /// Binds to the height.
     Height,
     /// Binds to a specific background color by index.
-    BackgroundColor(usize), // Index into the background vector
+    BackgroundColor {
+        /// Index into the background vector
+        index: usize,
+    },
     /// Binds to a specific color stop within a gradient background.
     GradientStopColor {
         /// The index of the background to target.

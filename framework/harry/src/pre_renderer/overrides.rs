@@ -18,12 +18,13 @@ use crate::pre_renderer::PreRenderer;
 use customizations::render_customizations::{DisplayState, NodeSelector};
 use customizations::Customized;
 use dc_bundle::definition::NodeQuery;
+use squoosh::overrides::SquooshComponentInfo;
 use squoosh::repository::SquooshVariantRepository;
 use squoosh::view::SquooshView;
 
 impl<'a> PreRenderer<'a> {
-    /// Performs all override customizations (variant swaps, list expansion, text/style overrides)
-    /// on the given view tree.
+    /// Performs all override customizations (variant swaps, list expansion,
+    /// text/style overrides) on the given view tree.
     ///
     /// This method modifies the `squoosh_view` in place. It handles:
     /// - Swapping component instances with their specified variants.
@@ -33,16 +34,18 @@ impl<'a> PreRenderer<'a> {
     /// # Arguments
     ///
     /// * `squoosh_view` - The view tree to apply overrides to.
-    /// * `new_uid_start` - A counter for generating unique IDs for new nodes created during
-    ///   expansion (e.g. list items).
+    /// * `new_uid_start` - A counter for generating unique IDs for new nodes
+    ///   created during expansion (e.g. list items).
     pub fn perform_overrides(&mut self, squoosh_view: &mut SquooshView, new_uid_start: &mut u32) {
-        self.perform_overrides_recursive(squoosh_view, new_uid_start);
+        self.perform_overrides_recursive(squoosh_view, new_uid_start, false);
+        self.apply_component_overrides(squoosh_view);
     }
 
     fn perform_overrides_recursive(
         &mut self,
         squoosh_view: &mut SquooshView,
         new_uid_start: &mut u32,
+        has_parent_component: bool,
     ) {
         let view_customization = self.customizations.get(squoosh_view.node_name());
 
@@ -58,20 +61,54 @@ impl<'a> PreRenderer<'a> {
                 variant_name.clone(),
                 component.component_set_name.clone(),
             );
+
+            // Check if the node is in the repository.
+            // If not, try to lazy-load it from the document.
+            if self.squoosh_repository.get_squoosh_variant(&query_string).is_none() {
+                if let Some(view_proto) = self.doc.views.get(&query_string) {
+                    self.squoosh_repository.ingest_view(
+                        self.doc,
+                        view_proto,
+                        query_string.clone(),
+                        &self.customizations,
+                    );
+                } else {
+                    // If the specific variant view is not directly defined in the document's
+                    // top-level views map (because variants are stored inside a ComponentSet
+                    // view), locate the parent ComponentSet and ingest it. This recursively
+                    // ingests and indexes all of its variant definitions.
+                    let component_set_key =
+                        NodeQuery::component_set(component.component_set_name.clone()).encode();
+                    if let Some(component_set_view) = SquooshVariantRepository::find_component_set(
+                        self.doc,
+                        &component.component_set_name,
+                    ) {
+                        self.squoosh_repository.ingest_view(
+                            self.doc,
+                            component_set_view,
+                            component_set_key,
+                            &self.customizations,
+                        );
+                    }
+                }
+            }
+
             if let Some(variant_view) = self.squoosh_repository.get_squoosh_variant(&query_string) {
                 // Use the new encapsulated method to perform the swap
-                squoosh_view.swap_with_variant(variant_view);
+                squoosh_view.swap_with_variant(variant_view, has_parent_component);
             } else {
                 panic!(
-                    "ERROR: Could not find node {:?} in SquooshVariantRepository (variant: {:?}).",
+                    "Could not find node {:?} in SquooshVariantRepository (variant: {:?}, query_string: {:?}), component: {:?}",
                     squoosh_view.node_name(),
-                    &variant_name
+                    &variant_name,
+                    &query_string,
+                    &component.component_set_name
                 );
             }
         }
 
-        // When a list customization was specified, clear the existing children and add the
-        // listed nodes in the same order.
+        // When a list customization was specified, clear the existing children and add
+        // the listed nodes in the same order.
         if let Some(list_customization) = view_customization.get_list_customization() {
             let mut current_children = squoosh_view.take_children();
             current_children.clear();
@@ -150,16 +187,24 @@ impl<'a> PreRenderer<'a> {
             squoosh_view.set_children(current_children);
         }
 
-        // Apply component overrides (text, style) to the current SquooshView and its descendants.
-        self.apply_component_overrides(squoosh_view);
+        let is_component_instance = squoosh_view.component_info().is_some();
+        let child_has_parent_component = has_parent_component || is_component_instance;
 
         // Recursively perform overrides on this view's children.
         for child in squoosh_view.children_mut() {
-            self.perform_overrides_recursive(child, new_uid_start);
+            self.perform_overrides_recursive(child, new_uid_start, child_has_parent_component);
         }
     }
 
     fn apply_component_overrides(&self, squoosh_view: &mut SquooshView) {
+        self.apply_component_overrides_recursive(squoosh_view, &[]);
+    }
+
+    fn apply_component_overrides_recursive(
+        &self,
+        squoosh_view: &mut SquooshView,
+        component_stack: &[SquooshComponentInfo],
+    ) {
         let view_customization = self.customizations.get(squoosh_view.node_name());
 
         // If the view is explicitly set to "gone", treat it as display: none.
@@ -172,12 +217,27 @@ impl<'a> PreRenderer<'a> {
             squoosh_view.set_text(text_override.clone());
         }
 
-        // Apply style overrides if available from SquooshComponentOverrides.
-        if let Some(component_info) = squoosh_view.component_info() {
+        // Build stack of active component infos for this node and its children.
+        // Component info is only cloned when entering a component instance root, avoiding
+        // borrow conflicts with squoosh_view.
+        let current_info = squoosh_view.component_info().cloned();
+        let mut local_stack;
+        let active_stack = if let Some(info) = current_info {
+            local_stack = Vec::with_capacity(component_stack.len() + 1);
+            local_stack.extend_from_slice(component_stack);
+            local_stack.push(info);
+            &local_stack[..]
+        } else {
+            component_stack
+        };
+
+        // Apply style overrides from active component infos in hierarchy order.
+        // Inner component defaults apply first, then parent/outer component overrides
+        // apply on top to ensure parent overrides are preserved across nested subtrees.
+        for component_info in active_stack.iter().rev() {
             if let Some(overrides_table) =
                 component_info.overrides_table.get(squoosh_view.node_name())
             {
-                // Apply style overrides from the overrides_table
                 if let Some(style_override) = &overrides_table.style {
                     squoosh_view.apply_style_override(style_override.clone());
                 }
@@ -186,15 +246,17 @@ impl<'a> PreRenderer<'a> {
 
         // Recursively apply overrides to children.
         for child in squoosh_view.children_mut() {
-            self.apply_component_overrides(child);
+            self.apply_component_overrides_recursive(child, active_stack);
         }
     }
 
-    /// Assigns new unique IDs to a SquooshView and its children, starting from a given UID.
+    /// Assigns new unique IDs to a SquooshView and its children, starting from
+    /// a given UID.
     ///
-    /// This function is used to assign new UIDs to views that are cloned when a list
-    /// customization is applied. It recursively traverses the SquooshView tree, assigning
-    /// a new UID to each view and returning the next available UID.
+    /// This function is used to assign new UIDs to views that are cloned when a
+    /// list customization is applied. It recursively traverses the
+    /// SquooshView tree, assigning a new UID to each view and returning the
+    /// next available UID.
     fn bump_list_item_uid(view: &mut SquooshView, uid_start: u32) -> u32 {
         let mut uid_start = uid_start;
         view.set_unique_id(uid_start);
@@ -276,7 +338,8 @@ mod tests {
         );
         squoosh_variant_repository.add_variant("ComponentSet", "VariantA", variant_a_view);
 
-        // Variant B with distinct style and variant name to verify swap and preservation
+        // Variant B with distinct style and variant name to verify swap and
+        // preservation
         let variant_b_view = SquooshViewBuilder::new()
             .node_name("VariantB".to_string())
             .unique_id(300)
@@ -302,7 +365,8 @@ mod tests {
             create_test_prerenderer(&doc, customizations, &mut squoosh_variant_repository);
         prerenderer.perform_overrides(&mut parent_view, &mut new_uid_start);
 
-        // Verify that properties from VariantB were swapped, and identity (name/ID) was preserved
+        // Verify that properties from VariantB were swapped, and identity (name/ID) was
+        // preserved
         assert_eq!(parent_view.style().opacity, 0.5, "Opacity should be swapped from VariantB");
         assert_eq!(
             parent_view.variant(),
@@ -567,5 +631,65 @@ mod tests {
             .squoosh_repository
             .make_variant_query_string("VariantA".to_string(), "ComponentSet".to_string());
         assert!(prerenderer.squoosh_repository.get_squoosh_variant(&variant_key).is_some());
+    }
+
+    #[test]
+    fn test_nested_component_overrides_stack() {
+        let mut squoosh_variant_repository = SquooshVariantRepository::new(None);
+        let doc = DesignComposeDefinition::default();
+
+        // Inner component root
+        let mut inner_info = SquooshComponentInfo {
+            id: "inner_id".to_string(),
+            name: "InnerComponent".to_string(),
+            component_set_name: "".to_string(),
+            overrides_table: HashMap::new(),
+        };
+        let inner_override = squoosh::overrides::SquooshComponentOverrides {
+            style: Some(squoosh::drawable::style_override::StyleOverride {
+                opacity: Some(0.8),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        inner_info.overrides_table.insert("SubNode".to_string(), inner_override);
+
+        let mut inner_component_view = new_squoosh_rect_view("InnerInstance", 20, Some(inner_info));
+        let sub_node_view = new_squoosh_rect_view("SubNode", 21, None);
+        inner_component_view.set_children(vec![sub_node_view]);
+
+        // Outer component root which overrides SubNode's opacity to 0.2
+        let mut outer_info = SquooshComponentInfo {
+            id: "outer_id".to_string(),
+            name: "OuterComponent".to_string(),
+            component_set_name: "".to_string(),
+            overrides_table: HashMap::new(),
+        };
+        let outer_override = squoosh::overrides::SquooshComponentOverrides {
+            style: Some(squoosh::drawable::style_override::StyleOverride {
+                opacity: Some(0.2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        outer_info.overrides_table.insert("SubNode".to_string(), outer_override);
+
+        let mut outer_component_view = new_squoosh_rect_view("OuterInstance", 10, Some(outer_info));
+        let outer_children = vec![inner_component_view];
+        outer_component_view.set_children(outer_children);
+
+        let prerenderer = create_test_prerenderer(
+            &doc,
+            RenderCustomizations::new(),
+            &mut squoosh_variant_repository,
+        );
+
+        prerenderer.apply_component_overrides(&mut outer_component_view);
+
+        // Verify SubNode received outer component's override (0.2) over inner default (0.8)
+        let inner_child = &outer_component_view.children()[0];
+        let sub_node_child = &inner_child.children()[0];
+        assert_eq!(sub_node_child.node_name(), "SubNode");
+        assert_eq!(sub_node_child.style().opacity, 0.2);
     }
 }

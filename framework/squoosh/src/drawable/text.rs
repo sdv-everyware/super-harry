@@ -23,7 +23,7 @@ use dc_bundle::text_style as DcTextStyle;
 use dc_bundle::variable::num_or_var::NumOrVarType;
 use dc_bundle::variable::NumOrVar;
 
-use har_types::Color;
+use har_graphics_types::Color;
 
 use super::drawable::get_num_or_die;
 use super::style::Background;
@@ -197,6 +197,8 @@ pub enum TextAlignVertical {
     Center = 2,
     /// Align text to the bottom.
     Bottom = 3,
+    /// Align text to the typographic baseline.
+    Baseline = 4,
 }
 
 impl From<DcText::TextAlignVertical> for TextAlignVertical {

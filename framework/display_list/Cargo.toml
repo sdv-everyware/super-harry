@@ -20,5 +20,8 @@ edition = "2021"
 [lib]
 
 [dependencies]
+har-graphics-types = { workspace = true }
 har-types = { workspace = true }
 squoosh = { workspace = true }
+rustutils = { workspace = true }
+log = { workspace = true }

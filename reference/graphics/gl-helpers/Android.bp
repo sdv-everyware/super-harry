@@ -30,7 +30,6 @@ rust_library {
         "librand",
     ],
     device_supported: true,
-    vendor_available: true,
     product_available: true,
     min_sdk_version: "29",
     apex_available: [

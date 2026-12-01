@@ -213,6 +213,10 @@ mod tests {
         fn looper_performance(&self) -> Result<HarryLooperPerformanceReport, MonitoringError> {
             Ok(HarryLooperPerformanceReport::default())
         }
+
+        fn wait_for_first_frame(&self, _document_id: &str) -> Result<(), MonitoringError> {
+            Ok(())
+        }
     }
 
     struct MockPerformanceLogFormatter {

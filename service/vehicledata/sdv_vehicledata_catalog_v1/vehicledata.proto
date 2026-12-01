@@ -14,7 +14,7 @@
 
 syntax = "proto3";
 
-package com.sdv.google.display_safety;
+package com.google.sdv.display_safety;
 import "sdv/vsidl/v1/annotations.proto";
 
 message VehicleSpeed {
@@ -22,7 +22,7 @@ message VehicleSpeed {
         // Expected speed topic updates are around 50Hz
         // Set the buffer size to 2X the message per second.
         message_count: 100
-        model: SINGLE_PUB
+        model: MULTI_PUB
     };
     uint32 speed = 1;
     float precise_speed = 2;
@@ -32,7 +32,7 @@ message VehicleSpeed {
 message TellTaleStatus {
     option (.sdv.vsidl.v1.publication) = {
         message_count: 8
-        model: SINGLE_PUB
+        model: MULTI_PUB
     };
   bool alert = 1;
 }
@@ -47,7 +47,7 @@ enum Gear {
 message CurrentGear {
     option (.sdv.vsidl.v1.publication) = {
         message_count: 8
-        model: SINGLE_PUB
+        model: MULTI_PUB
     };
     Gear gear = 1;
 }
@@ -56,7 +56,85 @@ message CurrentGear {
 message EngineRpm {
     option (.sdv.vsidl.v1.publication) = {
         message_count: 100
-        model: SINGLE_PUB
+        model: MULTI_PUB
     };
     uint32 rpm = 1;
+}
+
+// Remaining range of the vehicle in distance units.
+message RangeRemaining {
+    option (.sdv.vsidl.v1.publication) = {
+        message_count: 8
+        model: MULTI_PUB
+    };
+    float remaining_range = 1;
+}
+
+enum AdasObjectState {
+    ADAS_OBJECT_STATE_NORMAL = 0;
+    ADAS_OBJECT_STATE_LEAD = 1;
+    ADAS_OBJECT_STATE_WARNING = 2;
+    ADAS_OBJECT_STATE_IN_BLINDSPOT_LEFT = 3;
+    ADAS_OBJECT_STATE_IN_BLINDSPOT_RIGHT = 4;
+}
+
+message AdasObject {
+    uint64 id = 1;
+    string class_tag = 2;
+    AdasObjectState state = 3;
+    float position_x = 4;
+    float position_y = 5;
+    float position_z = 6;
+    float heading_rad = 7;
+    float confidence = 8;
+}
+
+enum AdasSplineState {
+    ADAS_SPLINE_STATE_NORMAL = 0;
+    ADAS_SPLINE_STATE_ACTIVE = 1;
+    ADAS_SPLINE_STATE_WARNING = 2;
+}
+
+enum AdasLineType {
+    ADAS_LINE_TYPE_SOLID = 0;
+    ADAS_LINE_TYPE_DASHED = 1;
+    ADAS_LINE_TYPE_DOUBLE_SOLID = 2;
+    ADAS_LINE_TYPE_BOTTS_DOTS = 3;
+}
+
+message Point2D {
+    float x = 1;
+    float y = 2;
+}
+
+message AdasSpline {
+    uint32 id = 1;
+    string semantic_tag = 2;
+    AdasSplineState state = 3;
+    AdasLineType line_type = 4;
+    uint32 dash_length = 5;
+    repeated Point2D points = 6;
+    float width = 7;
+}
+
+message AdasLaneSurface {
+    uint32 id = 1;
+    repeated Point2D left_points = 2;
+    repeated Point2D right_points = 3;
+    bool is_active = 4;
+}
+
+enum LateralControlState {
+    LATERAL_CONTROL_STATE_UNAVAILABLE = 0;
+    LATERAL_CONTROL_STATE_AVAILABLE = 1;
+    LATERAL_CONTROL_STATE_ENGAGED = 2;
+}
+
+message AdasSystemState {
+    LateralControlState lateral_control_state = 1;
+}
+
+message AdasParkingSensors {
+    repeated float front_sensors = 1;
+    repeated float rear_sensors = 2;
 }

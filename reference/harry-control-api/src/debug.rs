@@ -24,6 +24,8 @@ pub struct MoveBuggyRequest {
     pub x: f32,
     /// Target y coordinate
     pub y: f32,
+    /// Target telltale name
+    pub telltale_name: Option<String>,
 }
 
 /// The status of the debug response.

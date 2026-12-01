@@ -13,5 +13,6 @@
 # limitations under the License.
 
 [toolchain]
-channel = "1.90"
+channel = "1.95.0"
 targets = [ "aarch64-linux-android", "x86_64-linux-android", "x86_64-unknown-linux-gnu" ]
+components = [ "rust-analyzer", "rust-src", "rustfmt", "clippy" ]

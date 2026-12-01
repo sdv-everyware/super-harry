@@ -17,7 +17,89 @@
 use crate::conversion::to_squoosh_view;
 use crate::view::SquooshView;
 use customizations::render_customizations::RenderCustomizations;
-use customizations::AnimationSpec;
+use customizations::{AnimationMatrix, AnimationSpec, Customized};
+
+/// Error returned when the build_static_key buffer overflows.
+#[derive(Debug)]
+pub struct BufferOverflowError;
+impl std::fmt::Display for BufferOverflowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BufferOverflowError")
+    }
+}
+impl std::error::Error for BufferOverflowError {}
+
+/// A key for transition lookups using Small-Buffer Optimization (SBO) to avoid heap allocations
+/// for strings <= 256 bytes (99.9% of Figma variants), falling back to heap allocation if exceeded.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TransitionLookupKey {
+    /// Inlined stack-allocated buffer for keys up to 256 bytes.
+    Stack {
+        /// Fixed-size stack buffer.
+        buf: [u8; 256],
+        /// Valid string length in bytes.
+        len: usize,
+    },
+    /// Heap-allocated fallback for keys longer than 256 bytes.
+    Heap(String),
+}
+
+impl TransitionLookupKey {
+    /// Returns the string slice representation of the key.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Stack { buf, len } => std::str::from_utf8(&buf[..*len]).unwrap_or(""),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+}
+
+impl std::borrow::Borrow<str> for TransitionLookupKey {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::ops::Deref for TransitionLookupKey {
+    type Target = str;
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+/// Builds a TransitionLookupKey for variant lookups avoiding heap allocations when <= 256 bytes.
+pub fn build_transition_lookup_key(
+    from: &str,
+    to: &str,
+    anim_name: Option<&str>,
+) -> Result<TransitionLookupKey, BufferOverflowError> {
+    let anim = anim_name.unwrap_or("Default");
+    let len = from.len() + to.len() + anim.len() + 2;
+    if len > 256 {
+        let mut s = String::with_capacity(len);
+        s.push_str(from);
+        s.push('\x1f');
+        s.push_str(to);
+        s.push('\x1f');
+        s.push_str(anim);
+        return Ok(TransitionLookupKey::Heap(s));
+    }
+    let mut key = TransitionLookupKey::Stack { buf: [0; 256], len: 0 };
+    if let TransitionLookupKey::Stack { buf, len: key_len } = &mut key {
+        buf[..from.len()].copy_from_slice(from.as_bytes());
+        *key_len += from.len();
+        buf[*key_len] = b'\x1f';
+        *key_len += 1;
+        buf[*key_len..*key_len + to.len()].copy_from_slice(to.as_bytes());
+        *key_len += to.len();
+        buf[*key_len] = b'\x1f';
+        *key_len += 1;
+        buf[*key_len..*key_len + anim.len()].copy_from_slice(anim.as_bytes());
+        *key_len += anim.len();
+    }
+    Ok(key)
+}
 use dc_bundle::definition::NodeQuery;
 use dc_bundle::design_compose_definition::DesignComposeDefinition;
 use dc_bundle::view::view_data::View_data_type;
@@ -44,8 +126,35 @@ impl SquooshVariantRepository {
         Self { variants: HashMap::new(), default_animation_spec }
     }
 
+    fn normalize_variant_query_key(key: &str) -> Option<String> {
+        if !key.starts_with("variant:") || !key.contains(", ") {
+            return None;
+        }
+        let mut parts = key.splitn(2, '\x1f');
+        let variant_part = parts.next()?;
+        let parent_part = parts.next();
+
+        let prefix_stripped = &variant_part["variant:".len()..];
+        let mut props: Vec<&str> = prefix_stripped.split(", ").collect();
+        let original = props.clone();
+        props.sort_unstable();
+        if props == original {
+            return None;
+        }
+        let sorted_variant = props.join(", ");
+        let mut normalized = format!("variant:{}", sorted_variant);
+        if let Some(parent) = parent_part {
+            normalized.push('\x1f');
+            normalized.push_str(parent);
+        }
+        Some(normalized)
+    }
+
     /// Inserts a view into the repository.
     pub fn insert(&mut self, key: String, view: SquooshView) {
+        if let Some(normalized) = Self::normalize_variant_query_key(&key) {
+            self.variants.insert(normalized, view.clone());
+        }
         self.variants.insert(key, view);
     }
 
@@ -61,12 +170,99 @@ impl SquooshVariantRepository {
         variant_name: String,
         component_set_name: String,
     ) -> String {
-        format!("{}:{}", component_set_name, variant_name)
+        NodeQuery::variant(variant_name.as_str(), component_set_name.as_str()).encode()
     }
 
     /// Retrieves a SquooshView variant from the repository using the component set and variant names.
     pub fn get_squoosh_variant(&self, query_string: &String) -> Option<&SquooshView> {
-        self.variants.get(query_string)
+        self.variants.get(query_string).or_else(|| {
+            Self::normalize_variant_query_key(query_string)
+                .and_then(|norm| self.variants.get(&norm))
+        })
+    }
+
+    /// Resolves an animation transition spec from an AnimationMatrix following the Fallback
+    /// Cascade:
+    /// 1. Custom Key: Check for explicit transition matching
+    ///    (`source_variant` + `target_variant` + `animation_name`).
+    /// 2. Default Transition: Fall back to default transition
+    ///    (`source_variant` + `target_variant`).
+    /// 3. Instant Swap: If no transition key exists in `.dcf`, safely fall back to instant variant
+    ///    swap (returns `None`).
+    pub fn resolve_transition_spec(
+        matrix: &AnimationMatrix,
+        from_variant: Option<&str>,
+        to_variant: Option<&str>,
+        animation_name: Option<&str>,
+    ) -> Option<AnimationSpec> {
+        let from_raw = from_variant.unwrap_or_default();
+        let to_raw = to_variant.unwrap_or_default();
+        let from = from_raw.rsplit('=').next().unwrap_or(from_raw);
+        let to = to_raw.rsplit('=').next().unwrap_or(to_raw);
+
+        if to.is_empty() {
+            return None;
+        }
+
+        let index = matrix.get_index();
+
+        let lookup = |key: &str| -> Option<AnimationSpec> { index.get(key).cloned() };
+        let norm_from = from.rsplit('=').next().unwrap_or(from);
+        let norm_to = to.rsplit('=').next().unwrap_or(to);
+
+        // 1. Custom Key
+        if let Some(anim_name) = animation_name {
+            if !anim_name.is_empty() && anim_name != "Default" {
+                for (f, t) in [(from, to), (norm_from, norm_to)] {
+                    if let Ok(k) = build_transition_lookup_key(f, t, Some(anim_name)) {
+                        if let Some(spec) = lookup(k.as_str()) {
+                            return Some(spec);
+                        }
+                    }
+                }
+                for t in [to, norm_to] {
+                    if let Ok(k) = build_transition_lookup_key("*", t, Some(anim_name)) {
+                        if let Some(spec) = lookup(k.as_str()) {
+                            return Some(spec);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Default Transition
+        for (f, t) in [(from, to), (norm_from, norm_to)] {
+            if let Ok(k) = build_transition_lookup_key(f, t, Some("Default")) {
+                if let Some(spec) = lookup(k.as_str()) {
+                    return Some(spec);
+                }
+            }
+        }
+
+        // 3. Fallback: Any transition from exact `from` -> `to` (even if named e.g.
+        // "SportMode" or "EcoShift")
+        if !from.is_empty() && from != "*" {
+            for t in &matrix.transitions {
+                let t_from = t.source_variant.rsplit('=').next().unwrap_or(&t.source_variant);
+                let t_to = t.target_variant.rsplit('=').next().unwrap_or(&t.target_variant);
+                if (t.source_variant == from && t.target_variant == to)
+                    || (t_from == norm_from && t_to == norm_to)
+                {
+                    return Some(t.animation_spec.clone());
+                }
+            }
+        }
+
+        for t in [to, norm_to] {
+            if let Ok(k) = build_transition_lookup_key("*", t, Some("Default")) {
+                if let Some(spec) = lookup(k.as_str()) {
+                    return Some(spec);
+                }
+            }
+        }
+
+        // 4. Instant Swap
+        None
     }
 
     /// Populates the repository with all reachable SquooshView variants from the given
@@ -78,12 +274,21 @@ impl SquooshVariantRepository {
         root_node_id: &str,
         customizations: &RenderCustomizations,
     ) {
-        // The DesignComposeDefinition stores views with encoded keys (e.g., "name:root_node").
-        // We need to encode the raw root_node_id to find it.
+        // Eagerly build indexes for any AnimationMatrices provided right now
+        // to prevent large heap allocations forming on the first frame of animation.
+        for (_, collection) in customizations.iter() {
+            if let Some(customizations::AnimationOverride::Matrix(matrix)) =
+                collection.get_animation_customization()
+            {
+                matrix.build_index();
+            }
+        }
+
         let key = NodeQuery::name(root_node_id).encode();
 
         // Get the root view to start traversal
         let Some(root_view) = doc.views.get(&key) else {
+            log::warn!("Root node {} (key: {}) NOT FOUND in document views", root_node_id, key);
             return; // Root node not found
         };
 
@@ -163,11 +368,11 @@ impl SquooshVariantRepository {
                             if let Some(variant_component_info) =
                                 variant_view_proto.component_info.as_ref()
                             {
-                                let key = format!(
-                                    "{}:{}",
-                                    variant_component_info.component_set_name,
-                                    variant_component_info.name
-                                );
+                                let key = NodeQuery::variant(
+                                    variant_component_info.name.as_str(),
+                                    variant_component_info.component_set_name.as_str(),
+                                )
+                                .encode();
 
                                 if self.get(&key).is_none() {
                                     // Check if the variant exists as a top-level entry in doc.views.
@@ -328,8 +533,13 @@ mod tests {
 
         assert_eq!(repository.variants.len(), 3);
         assert!(repository.get("name:RootInstance").is_some());
-        assert!(repository.get("MyComponentSet:Default").is_some());
-        assert!(repository.get("MyComponentSet:Pressed").is_some());
+        log::debug!("KEYS: {:?}", repository.variants.keys());
+        assert!(repository
+            .get(&NodeQuery::variant("Default", "MyComponentSet").encode())
+            .is_some());
+        assert!(repository
+            .get(&NodeQuery::variant("Pressed", "MyComponentSet").encode())
+            .is_some());
     }
 
     #[test]
@@ -413,8 +623,12 @@ mod tests {
 
         assert_eq!(repository.variants.len(), 3);
         assert!(repository.get("name:RootOuterInstance").is_some());
-        assert!(repository.get("OuterCompSet:OuterVariant").is_some());
-        assert!(repository.get("NestedCompSet:NestedVariant").is_some());
+        assert!(repository
+            .get(&NodeQuery::variant("OuterVariant", "OuterCompSet").encode())
+            .is_some());
+        assert!(repository
+            .get(&NodeQuery::variant("NestedVariant", "NestedCompSet").encode())
+            .is_some());
     }
 
     #[test]
@@ -506,7 +720,142 @@ mod tests {
         // Ensure both variants are in the repository, and no infinite loop occurred.
         assert_eq!(repository.variants.len(), 3);
         assert!(repository.get("name:RootLoopInstance").is_some());
-        assert!(repository.get("LoopCompSet:VariantA").is_some());
-        assert!(repository.get("LoopCompSet:VariantB").is_some());
+        assert!(repository.get(&NodeQuery::variant("VariantA", "LoopCompSet").encode()).is_some());
+        assert!(repository.get(&NodeQuery::variant("VariantB", "LoopCompSet").encode()).is_some());
+    }
+
+    #[test]
+    fn test_build_transition_lookup_key_zero_allocation() {
+        let key1 = build_transition_lookup_key("VariantA", "VariantB", Some("AlertPop")).unwrap();
+        assert_eq!(key1.as_str(), "VariantA\x1fVariantB\x1fAlertPop");
+
+        let key2 = build_transition_lookup_key("VariantA", "VariantB", None).unwrap();
+        assert_eq!(key2.as_str(), "VariantA\x1fVariantB\x1fDefault");
+    }
+
+    #[test]
+    fn test_build_transition_lookup_key_collision_freedom() {
+        let k1 = build_transition_lookup_key("State1", "State2", Some("Anim")).unwrap();
+        let k2 = build_transition_lookup_key("State1State2", "", Some("Anim")).unwrap();
+        let k3 = build_transition_lookup_key("State1", "State2Anim", None).unwrap();
+        assert_ne!(k1.as_str(), k2.as_str());
+        assert_ne!(k1.as_str(), k3.as_str());
+    }
+
+    #[test]
+    fn test_fallback_cascade_resolution() {
+        use customizations::TransitionSpec;
+        use har_types::animation::AnimationName;
+        use harry_animation::animations::Animations;
+        use harry_animation::api::RepeatType;
+        use harry_animation::smooth_animation::{Easing, SmoothAnimation};
+        use std::time::Duration;
+
+        let custom_spec = AnimationSpec {
+            initial_delay: None,
+            animation: Animations::Smooth(SmoothAnimation::new(
+                Duration::from_millis(100),
+                RepeatType::NoRepeat,
+                Easing::linear(),
+            )),
+            interrupt_type: None,
+            custom_timeline: None,
+        };
+
+        let default_spec = AnimationSpec {
+            initial_delay: None,
+            animation: Animations::Smooth(SmoothAnimation::new(
+                Duration::from_millis(300),
+                RepeatType::NoRepeat,
+                Easing::linear(),
+            )),
+            interrupt_type: None,
+            custom_timeline: None,
+        };
+
+        let matrix = AnimationMatrix::new(vec![
+            TransitionSpec {
+                source_variant: "StateA".to_string(),
+                target_variant: "StateB".to_string(),
+                animation_name: AnimationName::from("StateA->StateB:CustomAnim"),
+                animation_spec: custom_spec.clone(),
+            },
+            TransitionSpec {
+                source_variant: "StateA".to_string(),
+                target_variant: "StateC".to_string(),
+                animation_name: AnimationName::from("StateA->StateC:Default"),
+                animation_spec: default_spec.clone(),
+            },
+        ]);
+
+        // 1. Custom Key match
+        let res1 = SquooshVariantRepository::resolve_transition_spec(
+            &matrix,
+            Some("StateA"),
+            Some("StateB"),
+            Some("CustomAnim"),
+        );
+        assert_eq!(res1, Some(custom_spec.clone()));
+
+        // 2. Fall back to Default Transition when requested custom animation is not found
+        let res2 = SquooshVariantRepository::resolve_transition_spec(
+            &matrix,
+            Some("StateA"),
+            Some("StateC"),
+            Some("NonExistentAnim"),
+        );
+        assert_eq!(res2, Some(default_spec));
+
+        // 3. Fall back to direct (from, to) transition in matrix when no Default exists
+        // for the pair and animation_name is None
+        let res_direct = SquooshVariantRepository::resolve_transition_spec(
+            &matrix,
+            Some("#driving/shift-state=StateA"),
+            Some("#driving/shift-state=StateB"),
+            None,
+        );
+        assert_eq!(
+            res_direct,
+            Some(custom_spec),
+            "Must match StateA -> StateB transition even when named and animation_name is None"
+        );
+
+        // 4. Fall back to Instant Swap (None) when no transition key exists in matrix / .dcf
+        let res3 = SquooshVariantRepository::resolve_transition_spec(
+            &matrix,
+            Some("StateX"),
+            Some("StateY"),
+            Some("AnyAnim"),
+        );
+        assert_eq!(res3, None, "Missing animation key must fall back to instant swap (None)");
+    }
+
+    #[test]
+    fn test_transition_lookup_key_borrow_trait() {
+        use std::borrow::Borrow;
+        let key = build_transition_lookup_key("VariantA", "VariantB", Some("Anim")).unwrap();
+        let str_ref: &str = key.borrow();
+        assert_eq!(str_ref, "VariantA\x1fVariantB\x1fAnim");
+    }
+
+    #[test]
+    fn test_transition_lookup_key_buffer_overflow_safety() {
+        let long_str = "a".repeat(120);
+        let res1 = build_transition_lookup_key(&long_str, "b", Some("c"));
+        assert!(res1.is_ok());
+        assert!(matches!(res1.unwrap(), TransitionLookupKey::Stack { .. }));
+        let res2 = build_transition_lookup_key(&long_str, "b".repeat(200).as_str(), Some("c"));
+        assert!(res2.is_ok());
+        assert!(matches!(res2.unwrap(), TransitionLookupKey::Heap(_)));
+    }
+
+    #[test]
+    fn test_normalize_variant_query_key() {
+        let key = "variant:#heartbeat=off, #debug=off\x1f#Welcome-ui";
+        let norm = SquooshVariantRepository::normalize_variant_query_key(key);
+        assert_eq!(norm, Some("variant:#debug=off, #heartbeat=off\x1f#Welcome-ui".to_string()));
+
+        let key2 = "variant:#debug=off, #heartbeat=off\x1f#Welcome-ui";
+        assert_eq!(SquooshVariantRepository::normalize_variant_query_key(key2), None);
     }
 }

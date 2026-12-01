@@ -1,0 +1,8 @@
+service har_audio /vendor/bin/hw/com.google.displaysafety.audio.service
+    class hal
+    user audioserver
+    group audio
+
+on post-fs-data
+    # Force init to start the audio daemon after /vendor is fully mounted
+    start har_audio

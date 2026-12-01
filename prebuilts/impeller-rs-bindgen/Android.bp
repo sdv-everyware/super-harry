@@ -35,7 +35,6 @@ rust_bindgen {
     sdk_version: "current",
     min_sdk_version: "29",
     product_available: true,
-    vendor_available: true,
 
     wrapper_src: "impeller-wrapper.h",
     native_coverage: false,

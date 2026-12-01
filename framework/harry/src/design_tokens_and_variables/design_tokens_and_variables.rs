@@ -67,22 +67,19 @@ pub struct DesignTokensAndVariables {
 
     /// Mode to use in the application.
     pub variable_mode: VariableMode,
-}
 
-impl DesignTokensAndVariables {
-    /// Returns the default DesignTokensAndVariables state.
-    pub const fn default() -> Self {
-        DesignTokensAndVariables {
-            variable_source: VariableSource::Remote,
-            collection_name: None,
-            variable_mode: VariableMode::Default,
-        }
-    }
+    /// Color tokens map overrides.
+    pub color_tokens: std::collections::HashMap<String, dc_bundle::color::Color>,
 }
 
 impl Default for DesignTokensAndVariables {
     fn default() -> Self {
-        Self::default()
+        DesignTokensAndVariables {
+            variable_source: VariableSource::Remote,
+            collection_name: None,
+            variable_mode: VariableMode::Default,
+            color_tokens: std::collections::HashMap::new(),
+        }
     }
 }
 

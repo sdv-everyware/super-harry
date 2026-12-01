@@ -27,15 +27,21 @@ mod har_gl_context_factory;
 mod har_gl_context_manager;
 mod har_gl_error;
 mod har_gl_metrics;
-mod pbuffer_surface;
+mod surfaceless_context;
 mod to_gbm_format;
+mod window_surface;
 
+// TODO(b/543561793): Rename Display to EglDevice/EglConnection to align
+// with modern APIs and avoid naming collisions with std::fmt::Display. Remove
+// this type alias when done.
+pub use egl::display::Display as DisplayConnection;
 pub use har_gl_context::HarGlContext;
 pub use har_gl_context::HarGlContextId;
 pub use har_gl_context_factory::DefaultHarGlContextFactory;
 pub use har_gl_context_manager::HarGlContextManager;
 pub use har_gl_error::*;
-pub use pbuffer_surface::*;
+pub use surfaceless_context::*;
+pub use window_surface::*;
 
 pub use direct_rendering::kms::DisplayInfo;
 

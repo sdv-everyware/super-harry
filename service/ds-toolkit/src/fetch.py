@@ -25,8 +25,9 @@ def fetch_command(
     sdv_media_build_type: BuildType,
 ):
     """Fetches artifacts for AB builds."""
-    ivi_provided = args.sdv_ivi_build is not None
-    media_provided = args.sdv_media_build is not None
+    # A component build is considered provided if its deduced BuildType is not NONE.
+    ivi_provided = sdv_ivi_build_type != BuildType.NONE
+    media_provided = sdv_media_build_type != BuildType.NONE
     driverui_provided = args.driverui_build is not None
 
     # Fetching only makes sense if at least one component is specified.

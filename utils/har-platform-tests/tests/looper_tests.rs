@@ -124,7 +124,7 @@ fn looper_multidisplay_add_display() {
     // Add another display (the 2nd display in the config array.)
     let secondary_display_config = &TestSupport::config().unwrap().displays[1];
     let secondary_display_options = LooperOptions {
-        display_id: Some(secondary_display_config.display_id.clone()),
+        display_id: Some(secondary_display_config.display_id),
         display_params: HashMap::new(),
         root_node_id: String::from("#Stage"),
         width: secondary_display_config.width,
@@ -169,7 +169,7 @@ fn looper_multidisplay_conflicting_display_ids() {
     // Add another display but with the same configuration (display ID collision).
     let secondary_display_config = &TestSupport::config().unwrap().displays[0];
     let secondary_display_options = LooperOptions {
-        display_id: Some(secondary_display_config.display_id.clone()),
+        display_id: Some(secondary_display_config.display_id),
         display_params: HashMap::new(),
         root_node_id: String::from("#Stage"),
         width: secondary_display_config.width,
@@ -269,20 +269,27 @@ fn run_loop_render() {
             thread::sleep(time::Duration::from_secs(1));
             println!("Looper running second {} of 4", isecond);
 
-            let display_list = draw_test_pattern(
-                0.0,
-                0.0,
-                display_config.width as f32,
-                display_config.height as f32,
-                isecond,
-            );
+            let mmap = har_platform_api::looper::MmappedBump::new(1024 * 1024);
+            let token = har_platform_api::looper::RenderToken::new(mmap);
+
+            let view_descriptors = token.with_view_descriptors(|bump| {
+                let display_list = draw_test_pattern(
+                    bump,
+                    0.0,
+                    0.0,
+                    display_config.width as f32,
+                    display_config.height as f32,
+                    isecond,
+                );
+                let mut views = bump.alloc_vec(1).unwrap();
+                views
+                    .push(ViewDescriptor::new(display_config.display_id, display_list, None))
+                    .unwrap();
+                views
+            });
 
             looper_tx
-                .send(LooperMessage::DisplayList(vec![ViewDescriptor::new(
-                    display_config.display_id,
-                    display_list,
-                    None,
-                )]))
+                .send(LooperMessage::DisplayList(view_descriptors))
                 .expect("Could not send displaylist to window.");
 
             // TODO: I'm making things easy here, but we really should only wait minimum frame rate latency before screenshotting.

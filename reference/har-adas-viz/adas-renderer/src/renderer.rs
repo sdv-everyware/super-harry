@@ -478,36 +478,42 @@ impl Renderer {
 
     /// Deletes all MSAA and resolve framebuffers/renderbuffers.
     ///
-    /// # Safety:
+    /// # Safety
     ///
     /// The OpenGL context managed by `self.gl_shadow` must be valid and active on the current
     /// thread.
     unsafe fn delete_framebuffers(&mut self) {
         if let Some(fbo) = self.msaa_fbo.take() {
-            self.gl_shadow.delete_framebuffer(fbo);
+            // SAFETY: Caller guarantees valid GL context
+            unsafe { self.gl_shadow.delete_framebuffer(fbo) };
         }
         if let Some(rb) = self.msaa_color.take() {
-            self.gl_shadow.delete_renderbuffer(rb);
+            // SAFETY: Caller guarantees valid GL context
+            unsafe { self.gl_shadow.delete_renderbuffer(rb) };
         }
         if let Some(rb) = self.msaa_depth_stencil.take() {
-            self.gl_shadow.delete_renderbuffer(rb);
+            // SAFETY: Caller guarantees valid GL context
+            unsafe { self.gl_shadow.delete_renderbuffer(rb) };
         }
         if let Some(fbo) = self.resolve_fbo.take() {
-            self.gl_shadow.delete_framebuffer(fbo);
+            // SAFETY: Caller guarantees valid GL context
+            unsafe { self.gl_shadow.delete_framebuffer(fbo) };
         }
         if let Some(rb) = self.resolve_color.take() {
-            self.gl_shadow.delete_renderbuffer(rb);
+            // SAFETY: Caller guarantees valid GL context
+            unsafe { self.gl_shadow.delete_renderbuffer(rb) };
         }
     }
 
     /// Reallocate multi-sampled and resolve framebuffers.
     ///
-    /// # Safety:
+    /// # Safety
     ///
     /// The OpenGL context managed by `self.gl_shadow` must be valid and active on the current
     /// thread.
     unsafe fn reallocate_framebuffers(&mut self) {
-        self.delete_framebuffers();
+        // SAFETY: Caller guarantees valid GL context
+        unsafe { self.delete_framebuffers() };
 
         if self.width == 0 || self.height == 0 || self.msaa_samples <= 1 {
             return;
@@ -515,67 +521,84 @@ impl Renderer {
 
         let gl = &self.gl_shadow;
 
-        let preserved_fbo = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
+        // SAFETY: Caller guarantees valid GL context
+        let preserved_fbo = unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) };
 
         let width = self.width as i32;
         let height = self.height as i32;
         let samples = self.msaa_samples as i32;
 
-        self.msaa_fbo = gl.create_framebuffer().ok();
-        gl.bind_framebuffer(glow::FRAMEBUFFER, self.msaa_fbo);
+        // SAFETY: Caller guarantees valid GL context
+        self.msaa_fbo = unsafe { gl.create_framebuffer() }.ok();
+        // SAFETY: Caller guarantees valid GL context
+        unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, self.msaa_fbo) };
 
-        self.msaa_color = gl.create_renderbuffer().ok();
-        gl.bind_renderbuffer(glow::RENDERBUFFER, self.msaa_color);
-        gl.renderbuffer_storage_multisample(
-            glow::RENDERBUFFER,
-            samples,
-            glow::RGBA8,
-            width,
-            height,
-        );
-        gl.framebuffer_renderbuffer(
-            glow::FRAMEBUFFER,
-            glow::COLOR_ATTACHMENT0,
-            glow::RENDERBUFFER,
-            self.msaa_color,
-        );
+        // SAFETY: Caller guarantees valid GL context
+        self.msaa_color = unsafe { gl.create_renderbuffer() }.ok();
+        // SAFETY: Caller guarantees valid GL context
+        unsafe {
+            gl.bind_renderbuffer(glow::RENDERBUFFER, self.msaa_color);
+            gl.renderbuffer_storage_multisample(
+                glow::RENDERBUFFER,
+                samples,
+                glow::RGBA8,
+                width,
+                height,
+            );
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::RENDERBUFFER,
+                self.msaa_color,
+            )
+        };
 
-        self.msaa_depth_stencil = gl.create_renderbuffer().ok();
-        gl.bind_renderbuffer(glow::RENDERBUFFER, self.msaa_depth_stencil);
-        gl.renderbuffer_storage_multisample(
-            glow::RENDERBUFFER,
-            samples,
-            glow::DEPTH24_STENCIL8,
-            width,
-            height,
-        );
-        gl.framebuffer_renderbuffer(
-            glow::FRAMEBUFFER,
-            glow::DEPTH_ATTACHMENT,
-            glow::RENDERBUFFER,
-            self.msaa_depth_stencil,
-        );
-        gl.framebuffer_renderbuffer(
-            glow::FRAMEBUFFER,
-            glow::STENCIL_ATTACHMENT,
-            glow::RENDERBUFFER,
-            self.msaa_depth_stencil,
-        );
+        // SAFETY: Caller guarantees valid GL context
+        self.msaa_depth_stencil = unsafe { gl.create_renderbuffer() }.ok();
+        // SAFETY: Caller guarantees valid GL context
+        unsafe {
+            gl.bind_renderbuffer(glow::RENDERBUFFER, self.msaa_depth_stencil);
+            gl.renderbuffer_storage_multisample(
+                glow::RENDERBUFFER,
+                samples,
+                glow::DEPTH24_STENCIL8,
+                width,
+                height,
+            );
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::RENDERBUFFER,
+                self.msaa_depth_stencil,
+            );
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::STENCIL_ATTACHMENT,
+                glow::RENDERBUFFER,
+                self.msaa_depth_stencil,
+            )
+        };
 
-        self.resolve_fbo = gl.create_framebuffer().ok();
-        gl.bind_framebuffer(glow::FRAMEBUFFER, self.resolve_fbo);
+        // SAFETY: Caller guarantees valid GL context
+        self.resolve_fbo = unsafe { gl.create_framebuffer() }.ok();
+        // SAFETY: Caller guarantees valid GL context
+        unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, self.resolve_fbo) };
 
-        self.resolve_color = gl.create_renderbuffer().ok();
-        gl.bind_renderbuffer(glow::RENDERBUFFER, self.resolve_color);
-        gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, width, height);
-        gl.framebuffer_renderbuffer(
-            glow::FRAMEBUFFER,
-            glow::COLOR_ATTACHMENT0,
-            glow::RENDERBUFFER,
-            self.resolve_color,
-        );
+        // SAFETY: Caller guarantees valid GL context
+        self.resolve_color = unsafe { gl.create_renderbuffer() }.ok();
+        // SAFETY: Caller guarantees valid GL context
+        unsafe {
+            gl.bind_renderbuffer(glow::RENDERBUFFER, self.resolve_color);
+            gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, width, height);
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::RENDERBUFFER,
+                self.resolve_color,
+            );
 
-        gl.bind_framebuffer(glow::FRAMEBUFFER, preserved_fbo);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, preserved_fbo)
+        };
     }
 
     /// Set the viewport width & height; these values are passed to `glViewport` prior to rendering.
@@ -667,7 +690,7 @@ impl Renderer {
             .collect();
 
         // Sort by depth
-        with_depth.sort_by(|a, b| a.depth.cmp(&b.depth));
+        with_depth.sort_by_key(|a| a.depth);
 
         #[cfg(feature = "alpha_mask")]
         // SAFETY: `self.gl_shadow` ensures an active OpenGL context. Modifying stencil state is a

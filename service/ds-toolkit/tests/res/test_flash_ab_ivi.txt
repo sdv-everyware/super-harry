@@ -4,4 +4,4 @@ Executing: /google/data/ro/projects/android/fetch_artifact --bid 12345 --target 
 Executing: /google/data/ro/projects/android/fetch_artifact --bid 12345 --target cluster_sdv_ivi_qc8255_ds-trunk_staging-userdebug sdv-qnx-vm-flasher/sdv_qnx_vm_flasher_bundle.zip
   Extracting kernel from: /tmp/ds_toolkit_mock/some-img.zip
   Unzipping flasher bundle: /tmp/ds_toolkit_mock/sdv_qnx_vm_flasher_bundle.zip
-Executing: /tmp/ds_toolkit_mock/qnx-tooling/flash/sdv-qnx-vm-flasher -c sdv_8255/sdv-ivi-1.json -u /tmp/aaos-build --purge-var-log --no-backup --ramdisk --ip 1.2.3.4 --zip some-img.zip --kernel kernel (in /tmp/ds_toolkit_mock)
+Executing: /tmp/ds_toolkit_mock/qnx-tooling/flash/sdv-qnx-vm-flasher -c sdv_8255/sdv-ivi-1.json --purge-var-log --no-backup --ramdisk --ip 1.2.3.4 --zip some-img.zip --kernel kernel (in /tmp/ds_toolkit_mock)

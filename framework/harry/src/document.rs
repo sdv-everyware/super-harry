@@ -155,18 +155,18 @@ mod test {
         let path = format!(
             "{}/{}",
             env!("CARGO_MANIFEST_DIR"),
-            "../../service/harry-prebuilt/data/assets/common/figma/SB6ME0eT2ku8rFT7Y3eBX8"
+            "../../service/harry-prebuilt/data/assets/common/figma/cluster_legacy.dcf"
         );
         #[cfg(soong)]
-        let path = "common/figma/SB6ME0eT2ku8rFT7Y3eBX8";
+        let path = "common/figma/cluster_legacy.dcf";
 
         #[cfg(target_os = "android")]
-        let temp_path = "/data/local/tmp/tmp_SB6ME0eT2ku8rFT7Y3eBX8_saved".to_owned();
+        let temp_path = "/data/local/tmp/tmp_cluster_legacy.dcf_saved".to_owned();
 
         #[cfg(target_os = "linux")]
         let temp_path = {
             let dir = std::env::temp_dir();
-            let path = dir.join("tmp_SB6ME0eT2ku8rFT7Y3eBX8_saved");
+            let path = dir.join("tmp_cluster_legacy.dcf_saved");
             let path = path.to_str().expect("No path");
             path.to_string()
         };

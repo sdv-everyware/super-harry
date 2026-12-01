@@ -29,3 +29,5 @@ pub use display_list::DisplayListAppearance;
 pub use display_list::DisplayListEntry;
 /// Re-export of `MaskLayer` for applying alpha masks.
 pub use display_list::MaskLayer;
+/// Re-export of `StyledTextRunRef` for borrowed styled text runs.
+pub use display_list::StyledTextRunRef;

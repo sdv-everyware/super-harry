@@ -33,7 +33,10 @@ python_test_host {
         "res/**/*",
         "tests/res/**/*",
     ],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
 }
 
 python_library_host {

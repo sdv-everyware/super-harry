@@ -7,6 +7,7 @@ A command-line tool for launching and flashing multiple components for Display S
 ### `launch`
 
 Launch CVDs (Cuttlefish Virtual Devices). This command generates a configuration file and then uses it to launch the CVDs.
+**Note**: If launched with only one of `-mb` or `-ib`, `ds_toolkit` dynamically prunes the unrequested VM instance and any overlays from the multi-cvd configuration, enabling single-VM Cuttlefish environments.
 
 ### `flash`
 
@@ -30,11 +31,16 @@ Generate the configuration file without launching or flashing.
 *   `-mt`, `--sdv_media_target`, `--sdv-media-target`: Target name for the SDV Media build.
 *   `-ib`, `--sdv_ivi_build`, `--sdv-ivi-build`: Build ID or path to the SDV IVI build directory.
 *   `-it`, `--sdv_ivi_target`, `--sdv-ivi-target`: Target name for the SDV IVI build.
+*   `-ht`, `--host_tools`, `--host-tools`: (For `launch` and `gen_config` commands) Path to the host tools directory (e.g., `/path/to/out/host/linux-x86`). Allowed only when at least one build is a local or default build (not an AB build). When provided, it populates the `host_package` field in the generated multi-cvd configuration.
 *   `-db`, `--driverui_build`, `--driverui-build`: (For `fetch` command) Build ID for the DriverUI build. If no value is provided, fetches the latest build from the `main-car-apps-dev` branch.
 *   `-dt`, `--driverui_target`, `--driverui-target`: (For `fetch` command) Target name for the DriverUI build. Defaults to `car_apps_gradle-all`.
 *   `--signed`: (For `fetch` command) Fetch the signed version of DriverUI (`driver-ui-platform-release.apk`). Defaults to false. If `$ANDROID_BUILD_TOP` is defined, the file is renamed to `DriverUI.apk` upon download.
 *   `-d`, `--dir`: (For `fetch` command) Directory to download artifacts to. Defaults to current directory (or specific path for DriverUI if not provided).
+*   `--dry-run`: (For `flash` command) Print the flash command without executing it.
+*   `--host-trace`, `--host_trace`: (For `flash` command) Enable host tracing on QNX when flashing. Defaults to false to accelerate local flashing cycles.
 *   `--mode`: (For `gen_config` command) Mode for which to generate the configuration (`launch` or `flash`). Defaults to `launch`.
+*   `--enable-mode-test-harness`, `--enable_mode_test_harness`: Add extra bootconfig argument for setting `androidboot.sdv.harplatform.test_harness=1` in the Cuttlefish JSON template for `launch`, and use the test harness flash configuration when flashing.
+*   `--enable-mode-dev`, `--enable_mode_dev`: Add extra bootconfig argument for setting `androidboot.sdv.har.enable_harry_rw_data=true` in the Cuttlefish JSON template for `launch`, and use the dev flash configuration when flashing.
 
 ## Default AB Targets
 

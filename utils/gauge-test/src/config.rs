@@ -25,7 +25,7 @@ use har_types::color_format::ColorFormat;
 #[derive(Parser, Debug)]
 pub struct CommandLineArgs {
     /// The path to the data folder.
-    #[arg(short, long, default_value = "crates/utils/gauge-test/data")]
+    #[arg(short, long, default_value = "utils/gauge-test/data")]
     pub data_path: String,
 
     /// The document id to load from the data folder.
@@ -58,7 +58,8 @@ pub fn get_display_config(args: &CommandLineArgs) -> Vec<Display> {
         root_node_id: args.root_node.clone(),
         display_params: {
             let mut display_params = HashMap::new();
-            display_params.insert("interface_id".to_string(), 1.to_string());
+            display_params.insert("connector_interface".to_string(), "Virtual".to_string());
+            display_params.insert("interface_id".to_string(), "1".to_string());
             display_params.insert("use_exact_size".to_string(), false.to_string());
             display_params.insert("use_preferred_mode".to_string(), false.to_string());
             display_params.insert("color_format".to_string(), ColorFormat::ABGR8888.to_string());

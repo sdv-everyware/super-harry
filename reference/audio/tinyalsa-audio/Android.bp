@@ -21,7 +21,7 @@ rust_defaults {
     name: "libtinyalsa_audio_defaults",
     crate_name: "tinyalsa_audio",
     edition: "2021",
-    vendor_available: true,
+    product_available: true,
     rustlibs: [
         "libtinyalsa_rs",
         "libanyhow",
@@ -94,7 +94,10 @@ rust_test {
     defaults: ["libtinyalsa_audio_defaults"],
     srcs: ["src/lib.rs"],
     rustlibs: ["libtinyalsa_audio"],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     arch: {
         riscv64: {
             enabled: false,

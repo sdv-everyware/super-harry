@@ -20,6 +20,7 @@ use har_screencap::DisplayBuffer;
 use har_telltale_algorithm_interface::TelltaleAlgorithm;
 
 static PIXEL_TOLERANCE: u32 = 20;
+static COLOR_TOLERANCE: u8 = 20;
 
 /// Algorithm that performs a direct pixel-by-pixel comparison with a reference image.
 pub struct StaticPixelCheck {
@@ -31,7 +32,38 @@ pub struct StaticPixelCheck {
 impl StaticPixelCheck {
     /// Creates a new StaticPixelCheck instance.
     pub fn new(artifact_pixels: Vec<u8>, tt_width: usize, tt_height: usize) -> Self {
-        Self { artifact_pixels, tt_width, tt_height }
+        let mut modified_pixels = artifact_pixels.clone();
+        for y in 0..tt_height {
+            for x in 0..tt_width {
+                let mut should_erode = false;
+
+                let min_y = y.saturating_sub(1);
+                let max_y = std::cmp::min(y + 1, tt_height.saturating_sub(1));
+                let min_x = x.saturating_sub(1);
+                let max_x = std::cmp::min(x + 1, tt_width.saturating_sub(1));
+
+                for ny in min_y..=max_y {
+                    for nx in min_x..=max_x {
+                        let n_idx = (ny * tt_width + nx) * 4;
+                        if n_idx + 3 < artifact_pixels.len() && artifact_pixels[n_idx + 3] < 255 {
+                            should_erode = true;
+                            break;
+                        }
+                    }
+                    if should_erode {
+                        break;
+                    }
+                }
+
+                if should_erode {
+                    let idx = (y * tt_width + x) * 4;
+                    if idx + 3 < modified_pixels.len() {
+                        modified_pixels[idx + 3] = 0;
+                    }
+                }
+            }
+        }
+        Self { artifact_pixels: modified_pixels, tt_width, tt_height }
     }
 
     fn find_telltale_in_buffer(
@@ -83,9 +115,12 @@ impl StaticPixelCheck {
                 // Only check fully opaque pixels in the artifact
                 if artifact_pixel[3] == 255 {
                     on_screen_pixels += 1;
-                    if artifact_pixel[0] != screen_pixel[0]
-                        || artifact_pixel[1] != screen_pixel[1]
-                        || artifact_pixel[2] != screen_pixel[2]
+                    let diff_r = (artifact_pixel[0] as i16 - screen_pixel[0] as i16).abs();
+                    let diff_g = (artifact_pixel[1] as i16 - screen_pixel[1] as i16).abs();
+                    let diff_b = (artifact_pixel[2] as i16 - screen_pixel[2] as i16).abs();
+                    if diff_r > COLOR_TOLERANCE as i16
+                        || diff_g > COLOR_TOLERANCE as i16
+                        || diff_b > COLOR_TOLERANCE as i16
                     {
                         mismatched_pixels += 1;
                     }
@@ -103,5 +138,63 @@ impl StaticPixelCheck {
 impl TelltaleAlgorithm for StaticPixelCheck {
     fn check(&mut self, buffer: &DisplayBuffer) -> bool {
         self.find_telltale_in_buffer(buffer.data(), buffer.width(), buffer.height())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_erosion_no_alpha_less_than_255() {
+        let pixels = vec![255; 3 * 3 * 4];
+        let checker = StaticPixelCheck::new(pixels.clone(), 3, 3);
+        assert_eq!(checker.artifact_pixels, pixels);
+    }
+
+    #[test]
+    fn test_erosion_one_pixel_with_alpha_less_than_255_in_3x3() {
+        let mut pixels = vec![255; 3 * 3 * 4];
+        // Set alpha of pixel at (1, 1) to 200
+        pixels[19] = 200;
+
+        let checker = StaticPixelCheck::new(pixels, 3, 3);
+        for y in 0..3 {
+            for x in 0..3 {
+                let idx = (y * 3 + x) * 4;
+                assert_eq!(checker.artifact_pixels[idx + 3], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_erosion_one_pixel_with_alpha_less_than_255_in_5x5() {
+        let mut pixels = vec![255; 5 * 5 * 4];
+        pixels[(2 * 5 + 2) * 4 + 3] = 200;
+
+        let checker = StaticPixelCheck::new(pixels, 5, 5);
+        for y in 0..5 {
+            for x in 0..5 {
+                let idx = (y * 5 + x) * 4;
+                let is_neighbor = (y as i32 - 2).abs() <= 1 && (x as i32 - 2).abs() <= 1;
+                if is_neighbor {
+                    assert_eq!(
+                        checker.artifact_pixels[idx + 3],
+                        0,
+                        "Pixel at ({}, {}) should be eroded",
+                        x,
+                        y
+                    );
+                } else {
+                    assert_eq!(
+                        checker.artifact_pixels[idx + 3],
+                        255,
+                        "Pixel at ({}, {}) should not be eroded",
+                        x,
+                        y
+                    );
+                }
+            }
+        }
     }
 }

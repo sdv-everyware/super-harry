@@ -17,11 +17,12 @@ package {
     default_team: "trendy_team_aaos_display_safety_triage",
 }
 
-rust_binary {
-    name: "harry_app",
+rust_defaults {
+    name: "harry_app_defaults",
     srcs: [
         "src/main.rs",
     ],
+    crate_root: "src/main.rs",
     stem: "harry",
     rustlibs: [
         "libhar_audio",
@@ -29,10 +30,13 @@ rust_binary {
         "libhar_platform_api",
         "libharry",
         "libharry_app_core",
+        "libharry_test_log",
         "libharry_app_platform_specific",
         "liblog_rust",
         "libhar_log",
         "libhar_types",
+        "libhar_graphics_types",
+        "libhar_svg",
         "libharry_animation",
         "libharry_control_api",
         "libimpeller_renderer",
@@ -42,23 +46,26 @@ rust_binary {
         "libclap",
         "libharry_app_utils",
         "libtokio",
-        "libtinyalsa_audio",
-        "libhar_grpc_services",
-        "libgrpcio",
         "libfutures",
         "libtracing",
         "librustutils",
         "libharry_grpcio_server",
         "libhar_user_input_evdev",
         "libserde_json",
+        "libgl",
+        "libgl_helpers",
+        "libhar_gl_context",
+        "libhar_adas_viz",
+        "libdc_bundle",
+        "libfake_perception",
+        "libdisplay_safety_flags_rust",
+        "libvehicle_data_scripts",
     ],
-    apex_available: [
-        "//apex_available:platform",
-        "//apex_available:anyapex",
-    ],
-    features: ["user-input-evdev"],
-    vendor_available: true,
+    product_specific: true,
     min_sdk_version: "29",
+    proc_macros: [
+        "libderive_customizations",
+    ],
     prefer_rlib: true,
     ld_flags: ["-Wl,--no-as-needed"],
     arch: {
@@ -66,16 +73,12 @@ rust_binary {
             enabled: false,
         },
     },
-
     shared_libs: [
         "libGLESv2",
         "libgbm",
         "liblog",
         "libEGL",
         "libimpeller",
-        "libhar_grpc",
-        "libgrpc_wrap",
-        "libtinyalsav2",
         "libdrm",
         "libsdv_status",
     ],
@@ -86,11 +89,55 @@ rust_binary {
     ],
 }
 
+rust_binary {
+    name: "harry_app",
+    defaults: ["harry_app_defaults"],
+    installable: false,
+    features: [
+        "user-input-evdev",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+}
+
+rust_binary {
+    name: "harry_app_standalone",
+    defaults: ["harry_app_defaults"],
+    installable: true,
+    bootstrap: true,
+    features: [
+        "user-input-evdev",
+    ],
+    required: [
+        "libharry_grpcio_server_plugin",
+    ],
+    lto: {
+        thin: true,
+    },
+    flags: [
+        "-C",
+        "codegen-units=1",
+    ],
+    ld_flags: [
+        "-Wl,--gc-sections",
+        "-Wl,-O1",
+        "-Wl,-rpath,/product/lib64",
+    ],
+    strip: {
+        all: true,
+    },
+    sanitize: {
+        never: true,
+    },
+}
+
 cc_library_shared {
     name: "libhar_grpc",
     stem: "libgrpc++",
     shared_libs: ["libgrpc++"],
-    vendor: true,
+    product_specific: true,
     min_sdk_version: "29",
     arch: {
         riscv64: {
@@ -104,41 +151,27 @@ cc_library_shared {
     ],
 }
 
-rust_binary {
-    name: "har_design_compiler",
-    crate_name: "har_design_compiler",
-    srcs: ["src/compiler-main.rs"],
+rust_test {
+    name: "harry_app_document_test",
+    crate_name: "document_test",
+    srcs: ["tests/document_test.rs"],
     rustlibs: [
         "libharry_app_core",
         "libharry_app_utils",
-        "libclap",
-        "libcustomizations",
-        "libimpeller_renderer",
-        "libharry_app_platform_specific_headless",
         "libdc_bundle",
-        "libhar_platform_api",
         "libharry",
-        "libimage",
+        "libcustomizations",
         "liblog_rust",
         "libhar_log",
-        "libsquoosh",
         "libserde",
-        "libhar_monitoring",
         "libserde_json",
     ],
-    shared_libs: ["libimpeller"],
-    proc_macros: ["libhar_ui_model_derive"],
-    features: [
-        "headless",
-        "force-include-dl-names",
+    test_suites: ["general-tests"],
+    auto_gen_config: true,
+    data: [
+        ":harry_app_document_test_assets",
+        ":harry_inter_bold_font",
     ],
-    flags: ["--cfg 'headless'"],
-    apex_available: [
-        "//apex_available:platform",
-        "//apex_available:anyapex",
-    ],
-
-    vendor_available: true,
     min_sdk_version: "29",
     prefer_rlib: true,
     arch: {
@@ -146,10 +179,16 @@ rust_binary {
             enabled: false,
         },
     },
-
     visibility: [
         "//packages/services/display_safety/reference:__subpackages__",
         "//packages/services/display_safety/utils:__subpackages__",
         "//packages/services/display_safety/service:__subpackages__",
     ],
+}
+
+genrule {
+    name: "harry_inter_bold_font_rs",
+    srcs: [":harry_inter_bold_font"],
+    out: ["inter_bold.otf"],
+    cmd: "cp $(in) $(out)",
 }

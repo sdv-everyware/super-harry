@@ -16,6 +16,7 @@
 
 use crate::commlib::api::SocketClientError::{ChannelClosed, ClientConnectionAborted};
 use crate::commlib::responder::ChannelResponder;
+use har_types::animation::AnimationName;
 use std::sync::mpsc::{RecvError, RecvTimeoutError, SendError};
 
 // TODO b/435757469 this is a temporary solution for compatibility with GoB/Cargo
@@ -113,6 +114,8 @@ pub struct DesignTokenUpdate {
     pub theme: String,
     /// The variable mode (e.g., Light, Dark).
     pub variable_mode: String,
+    /// Color tokens map.
+    pub color_tokens: std::collections::HashMap<String, dc_bundle::color::Color>,
 }
 
 /// Data for a locale update request.
@@ -129,6 +132,8 @@ pub struct VariantSwitch {
     pub node_id: String,
     /// The specification of the variant to apply.
     pub variant_spec: String,
+    /// The name of the animation to play, if any.
+    pub animation_name: Option<AnimationName>,
 }
 
 /// Data for a container configuration change.

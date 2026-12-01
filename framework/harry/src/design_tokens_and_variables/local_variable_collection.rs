@@ -244,6 +244,65 @@ impl LocalVariableCollection {
             _ => None,
         }
     }
+
+    /// Updates the colors of the collection based on the values in the map.
+    pub fn update_from_map(&mut self, map: &std::collections::HashMap<String, Color>) {
+        for (k, v) in map {
+            let key = k.split('/').next_back().unwrap_or(k).to_lowercase().replace(' ', "");
+            match key.as_str() {
+                "primary" => self.primary = v.clone(),
+                "surfacetint" => self.surface_tint = v.clone(),
+                "onprimary" => self.on_primary = v.clone(),
+                "primarycontainer" => self.primary_container = v.clone(),
+                "onprimarycontainer" => self.on_primary_container = v.clone(),
+                "secondary" => self.secondary = v.clone(),
+                "onsecondary" => self.on_secondary = v.clone(),
+                "secondarycontainer" => self.secondary_container = v.clone(),
+                "onsecondarycontainer" => self.on_secondary_container = v.clone(),
+                "tertiary" => self.tertiary = v.clone(),
+                "ontertiary" => self.on_tertiary = v.clone(),
+                "tertiarycontainer" => self.tertiary_container = v.clone(),
+                "ontertiarycontainer" => self.on_tertiary_container = v.clone(),
+                "error" => self.error = v.clone(),
+                "onerror" => self.on_error = v.clone(),
+                "errorcontainer" => self.error_container = v.clone(),
+                "onerrorcontainer" => self.on_error_container = v.clone(),
+                "background" => self.background = v.clone(),
+                "onbackground" => self.on_background = v.clone(),
+                "surface" => self.surface = v.clone(),
+                "onsurface" => self.on_surface = v.clone(),
+                "surfacevariant" => self.surface_variant = v.clone(),
+                "onsurfacevariant" => self.on_surface_variant = v.clone(),
+                "outline" => self.outline = v.clone(),
+                "outlinevariant" => self.outline_variant = v.clone(),
+                "shadow" => self.shadow = v.clone(),
+                "scrim" => self.scrim = v.clone(),
+                "inversesurface" => self.inverse_surface = v.clone(),
+                "inverseonsurface" => self.inverse_on_surface = v.clone(),
+                "inverseprimary" => self.inverse_primary = v.clone(),
+                "primaryfixed" => self.primary_fixed = v.clone(),
+                "onprimaryfixed" => self.on_primary_fixed = v.clone(),
+                "primaryfixeddim" => self.primary_fixed_dim = v.clone(),
+                "onprimaryfixedvariant" => self.on_primary_fixed_variant = v.clone(),
+                "secondaryfixed" => self.secondary_fixed = v.clone(),
+                "onsecondaryfixed" => self.on_secondary_fixed = v.clone(),
+                "secondaryfixeddim" => self.secondary_fixed_dim = v.clone(),
+                "onsecondaryfixedvariant" => self.on_secondary_fixed_variant = v.clone(),
+                "tertiaryfixed" => self.tertiary_fixed = v.clone(),
+                "ontertiaryfixed" => self.on_tertiary_fixed = v.clone(),
+                "tertiaryfixeddim" => self.tertiary_fixed_dim = v.clone(),
+                "ontertiaryfixedvariant" => self.on_tertiary_fixed_variant = v.clone(),
+                "surfacedim" => self.surface_dim = v.clone(),
+                "surfacebright" => self.surface_bright = v.clone(),
+                "surfacecontainerlowest" => self.surface_container_lowest = v.clone(),
+                "surfacecontainerlow" => self.surface_container_low = v.clone(),
+                "surfacecontainer" => self.surface_container = v.clone(),
+                "surfacecontainerhigh" => self.surface_container_high = v.clone(),
+                "surfacecontainerhighest" => self.surface_container_highest = v.clone(),
+                _ => {}
+            }
+        }
+    }
 }
 
 #[cfg(test)]

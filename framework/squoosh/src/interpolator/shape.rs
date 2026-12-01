@@ -32,6 +32,50 @@ impl Interpolator<Shape> for ShapeInterpolator {
             Shape::Rect { is_mask } => {
                 if let Shape::Rect { is_mask: from_is_mask } = &from {
                     Shape::Rect { is_mask: if progress < 0.5 { *from_is_mask } else { *is_mask } }
+                } else if let Shape::RoundRect {
+                    corner_radii: from_corner_radii,
+                    corner_smoothing: from_corner_smoothing,
+                    is_mask: from_is_mask,
+                } = &from
+                {
+                    Shape::RoundRect {
+                        corner_radii: [
+                            self.number_interpolator.interpolate(
+                                &from_corner_radii[0],
+                                &0.0,
+                                progress,
+                            ),
+                            self.number_interpolator.interpolate(
+                                &from_corner_radii[1],
+                                &0.0,
+                                progress,
+                            ),
+                            self.number_interpolator.interpolate(
+                                &from_corner_radii[2],
+                                &0.0,
+                                progress,
+                            ),
+                            self.number_interpolator.interpolate(
+                                &from_corner_radii[3],
+                                &0.0,
+                                progress,
+                            ),
+                        ],
+                        corner_smoothing: self.number_interpolator.interpolate(
+                            from_corner_smoothing,
+                            &0.0,
+                            progress,
+                        ),
+                        is_mask: {
+                            if from_is_mask != is_mask {
+                                warn!(
+                                    "Unexpected is_mask value: {:?} -> to: {:?}",
+                                    &from_is_mask, &is_mask
+                                );
+                            }
+                            *is_mask
+                        },
+                    }
                 } else {
                     warn!("Unexpected shape type: {:?} -> to: {:?}", &from, &to);
                     to.clone()
@@ -70,6 +114,21 @@ impl Interpolator<Shape> for ShapeInterpolator {
                         ],
                         corner_smoothing: self.number_interpolator.interpolate(
                             from_corner_smoothing,
+                            corner_smoothing,
+                            progress,
+                        ),
+                        is_mask: if progress < 0.5 { *from_is_mask } else { *is_mask },
+                    }
+                } else if let Shape::Rect { is_mask: from_is_mask } = &from {
+                    Shape::RoundRect {
+                        corner_radii: [
+                            self.number_interpolator.interpolate(&0.0, &corner_radii[0], progress),
+                            self.number_interpolator.interpolate(&0.0, &corner_radii[1], progress),
+                            self.number_interpolator.interpolate(&0.0, &corner_radii[2], progress),
+                            self.number_interpolator.interpolate(&0.0, &corner_radii[3], progress),
+                        ],
+                        corner_smoothing: self.number_interpolator.interpolate(
+                            &0.0,
                             corner_smoothing,
                             progress,
                         ),
@@ -238,7 +297,7 @@ mod tests {
 
     #[test]
     fn test_shape_interpolator_path() {
-        use crate::drawable::shape::{PathElement, StrokeCap, WindingRule};
+        use har_graphics_types::{PathElement, StrokeCap, WindingRule};
         let interpolator = ShapeInterpolator::default();
         let from = Shape::Path {
             paths: vec![].into(),
@@ -260,7 +319,7 @@ mod tests {
 
     #[test]
     fn test_shape_interpolator_arc() {
-        use crate::drawable::shape::StrokeCap;
+        use har_graphics_types::StrokeCap;
         let interpolator = ShapeInterpolator::default();
         let from = Shape::Arc {
             paths: vec![].into(),
@@ -304,7 +363,13 @@ mod tests {
             is_mask: false,
         };
         let result = interpolator.interpolate(&from, &to, 0.5);
-        assert_eq!(result, to);
+
+        let expected = Shape::RoundRect {
+            corner_radii: [0.5, 0.5, 0.5, 0.5],
+            corner_smoothing: 0.5,
+            is_mask: false,
+        };
+        assert_eq!(result, expected);
     }
 
     #[test]
@@ -357,7 +422,7 @@ mod tests {
         let to = Shape::Arc {
             paths: vec![].into(),
             strokes: vec![].into(),
-            stroke_cap: crate::drawable::shape::StrokeCap::None,
+            stroke_cap: har_graphics_types::StrokeCap::None,
             start_degrees: 1.0,
             sweep_degrees: 1.0,
             inner_radius: 1.0,

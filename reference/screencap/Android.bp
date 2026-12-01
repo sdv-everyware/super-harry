@@ -23,7 +23,6 @@ rust_bindgen {
     wrapper_src: "dmabuf_wrapper.h",
     source_stem: "bindings",
     product_available: true,
-    vendor_available: true,
     min_sdk_version: "29",
     arch: {
         riscv64: {
@@ -76,7 +75,6 @@ rust_library {
     defaults: ["har_screencap@rust_defaults"],
     srcs: ["src/lib.rs"],
     product_available: true,
-    vendor_available: true,
     min_sdk_version: "29",
     host_supported: true,
     visibility: [
@@ -100,6 +98,7 @@ rust_test {
     ],
     test_suites: [
         "automotive-sdv-tests",
+        "display-safety-unit-tests",
         "general-tests",
     ],
     test_options: {
@@ -120,5 +119,4 @@ rust_binary {
         "libhar_screencap",
     ],
     product_available: true,
-    vendor_available: true,
 }

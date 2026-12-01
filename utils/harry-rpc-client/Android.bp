@@ -26,6 +26,7 @@ rust_defaults {
         "libtokio",
         "libharry_grpcio_client",
         "libharry_control_api",
+        "libhar_sdv_vehicledata_client",
     ],
     proc_macros: [
         "libclap_derive",
@@ -35,7 +36,6 @@ rust_defaults {
         "//apex_available:anyapex",
     ],
     product_available: true,
-    vendor_available: true,
     min_sdk_version: "29",
     arch: {
         riscv64: {

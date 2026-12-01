@@ -1,0 +1,63 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_defaults {
+    name: "libhar_adas_viz_defaults",
+    crate_name: "har_adas_viz",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    srcs: ["src/lib.rs"],
+    edition: "2024",
+    features: ["native"],
+    rustlibs: [
+        "libadas_renderer",
+        "libgl_helpers",
+        "libglam",
+        "libhar_gl_context",
+        "libharry_control_api",
+        "liboem_signals_reference",
+        "libserde_json",
+        "libviz_framework",
+        "libviz_variant_base",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    product_available: true,
+    min_sdk_version: "29",
+}
+
+rust_library {
+    name: "libhar_adas_viz",
+    defaults: ["libhar_adas_viz_defaults"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}
+
+rust_test {
+    name: "har_adas_viz_tests",
+    defaults: ["libhar_adas_viz_defaults"],
+    test_suites: [
+        "display-safety-unit-tests",
+    ],
+    auto_gen_config: true,
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}

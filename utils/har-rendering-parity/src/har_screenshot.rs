@@ -17,21 +17,21 @@
 use crate::layout_helper::ParityLayoutHelper;
 use crate::localization::NoLocalizationProvider;
 use crate::renderer_setup::RendererManager;
-use crate::runner::RenderingParityRunnerArgs;
 use crate::tests::ParityTest;
 use customizations::render_customizations::RenderCustomizations;
 use har_platform_api::error::Error;
 use har_platform_api::looper::DisplayId;
 use har_platform_api::looper::ImageKeyMap;
+
 use har_platform_api::looper::Looper;
 use har_platform_api::looper::LooperMessage;
-use har_platform_api::looper::LooperOptions;
 use har_platform_api::looper::ViewDescriptor;
 use harry::design_tokens_and_variables::DesignTokensAndVariables;
 use harry::pre_render_cache::PreRenderCache;
-use log::debug;
+use squoosh::drawable::bounds::Size;
 use squoosh::repository::SquooshVariantRepository;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -44,11 +44,11 @@ pub use har_platform_linux::looper::LooperImpl;
 /// Generate a .png snapshot of a given figma document at a specified node.
 /// TODO: additional component state.
 pub fn render_to_screenshot(
-    args: &RenderingParityRunnerArgs,
+    looper: &mut LooperImpl<RendererManager>,
+    design_doc_path: &Path,
+    output_image_path: &Path,
     test: &ParityTest,
 ) -> Result<(), Error> {
-    let design_doc_path = args.design_docs_cache.join(test.design_filename());
-    let output_image_path = args.harry_screenshots_out.join(test.image_filename());
     // Load the necessary serialized design doc.
     let (_header, doc) = harry::document::load_serialized_design_doc(design_doc_path)?;
 
@@ -61,18 +61,8 @@ pub fn render_to_screenshot(
     let display_id = DisplayId::new(0);
 
     let bounding_box = root_view.style().layout_style().bounding_box()?;
-    let looper_options = LooperOptions {
-        display_id: Some(display_id),
-        display_params: HashMap::new(),
-        width: bounding_box.width as u32,
-        height: bounding_box.height as u32,
-        dpi: 160.0f32,
-        root_node_id: test.node.to_string(),
-        take_screenshots: true,
-        driverui_health_node_id: String::new(),
-    };
-
-    let mut looper = LooperImpl::new(looper_options, RendererManager)?;
+    let width = bounding_box.width;
+    let height = bounding_box.height;
 
     // TODO: build out customizations by running a closure for given tests.
     let customizations = RenderCustomizations::new();
@@ -104,16 +94,32 @@ pub fn render_to_screenshot(
         Arc::new(Mutex::new(localization_provider)),
         Some(Arc::new(Mutex::new(layout_helper))),
         &mut squoosh_repository,
+        Arc::new(Mutex::new(HashMap::new())),
     );
 
-    let (display_list, _next_update) =
-        prerenderer.render(&test.node, &mut pre_render_cache, vec![]);
+    let mmap = har_platform_api::looper::MmappedBump::new(32 * 1024 * 1024);
+    let capacity = mmap.capacity();
+    let token = har_platform_api::looper::RenderToken::new(mmap);
 
-    let view_descriptors = vec![ViewDescriptor { display_id, display_list, latency_token: None }];
+    let view_descriptors = token.with_view_descriptors(|bump| {
+        let mut views = bump.alloc_vec(1).unwrap();
+        let (display_list, _next_update) =
+            prerenderer.render(&test.node, &mut pre_render_cache, vec![], bump, capacity).unwrap();
+
+        views.push(ViewDescriptor { display_id, display_list, latency_token: None }).unwrap();
+        views
+    });
+
+    log::debug!("Updating looper display size to: {}x{}", width, height);
+    looper
+        .tick(LooperMessage::UpdateDisplaySize(display_id, 160.0, Size::new(width, height)))
+        .map_err(|e| Error::from(e.to_string()))?;
+
+    looper.tick(LooperMessage::Clear(vec![display_id])).map_err(|e| Error::from(e.to_string()))?;
 
     let looper_message =
         LooperMessage::DocumentAndDisplayList(Arc::new(doc), view_descriptors, ImageKeyMap::new());
-    let tick_output = looper.tick(looper_message)?;
+    let tick_output = looper.tick(looper_message).map_err(|e| Error::from(e.to_string()))?;
 
     // There should be screenshot(s) for the specified display.
     let Some(screenshots) = &tick_output.screenshots else {
@@ -125,14 +131,15 @@ pub fn render_to_screenshot(
     for screenshot in screenshots.iter() {
         if screenshot.display_id == display_id {
             // Write the screenshot to a file at the correct path
-            debug!("***Writing screenshot file: {:?}***", &output_image_path);
-            let _ = image::save_buffer(
-                output_image_path.clone(),
+            if let Err(e) = image::save_buffer(
+                output_image_path,
                 &screenshot.data,
                 screenshot.width,
                 screenshot.height,
                 image::ColorType::Rgba8,
-            );
+            ) {
+                log::warn!("Failed to save screenshot to {:?}: {:?}", output_image_path, e);
+            }
         }
     }
 

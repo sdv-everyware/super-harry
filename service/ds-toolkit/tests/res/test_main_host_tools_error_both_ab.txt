@@ -1,0 +1,1 @@
+Error: --host_tools is only allowed when at least one build is not an AB build.

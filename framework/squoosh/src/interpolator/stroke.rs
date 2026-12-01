@@ -78,7 +78,7 @@ impl Interpolator<Stroke> for StrokeInterpolator {
 mod tests {
     use super::*;
     use crate::drawable::style::{Background, StrokeAlign};
-    use har_types::Color;
+    use har_graphics_types::Color;
 
     #[test]
     fn test_stroke_interpolator_uniform() {
@@ -86,12 +86,18 @@ mod tests {
         let from = Stroke {
             stroke_align: StrokeAlign::Center,
             stroke_weight: StrokeWeight::Uniform(0.0),
-            strokes: vec![Background::Solid(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })],
+            strokes: vec![Background::Solid {
+                color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+                opacity: 0.2,
+            }],
         };
         let to = Stroke {
             stroke_align: StrokeAlign::Center,
             stroke_weight: StrokeWeight::Uniform(1.0),
-            strokes: vec![Background::Solid(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })],
+            strokes: vec![Background::Solid {
+                color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                opacity: 0.8,
+            }],
         };
         let result = interpolator.interpolate(&from, &to, 0.5);
         if let StrokeWeight::Uniform(weight) = result.stroke_weight {
@@ -100,11 +106,12 @@ mod tests {
             panic!("Wrong stroke weight type");
         }
         assert_eq!(result.strokes.len(), 1);
-        if let Background::Solid(color) = &result.strokes[0] {
+        if let Background::Solid { color, opacity } = &result.strokes[0] {
             assert_eq!(color.r, 0.5);
             assert_eq!(color.g, 0.5);
             assert_eq!(color.b, 0.5);
             assert_eq!(color.a, 0.5);
+            assert_eq!(*opacity, 0.5);
         } else {
             panic!("Wrong background type");
         }
@@ -121,7 +128,10 @@ mod tests {
                 bottom: 0.0,
                 left: 0.0,
             },
-            strokes: vec![Background::Solid(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })],
+            strokes: vec![Background::Solid {
+                color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+                opacity: 1.0,
+            }],
         };
         let to = Stroke {
             stroke_align: StrokeAlign::Center,
@@ -131,7 +141,10 @@ mod tests {
                 bottom: 1.0,
                 left: 1.0,
             },
-            strokes: vec![Background::Solid(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })],
+            strokes: vec![Background::Solid {
+                color: Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                opacity: 1.0,
+            }],
         };
         let result = interpolator.interpolate(&from, &to, 0.5);
         if let StrokeWeight::Individual { top, right, bottom, left } = result.stroke_weight {

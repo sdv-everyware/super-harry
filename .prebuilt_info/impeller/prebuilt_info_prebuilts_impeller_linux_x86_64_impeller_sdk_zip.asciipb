@@ -1,0 +1,11 @@
+drops {
+  dest_file: "prebuilts/impeller/linux/x86_64/impeller_sdk.zip"
+  version: "c416acfeb8126e097f758c664aaa3da929e27da0"
+  version_group: "impeller"
+  git_project: "platform/packages/services/display_safety"
+  local_drop {
+    source_file: "linux-x86_64/impeller_sdk.zip"
+  }
+  git_branch: "main"
+  transform: TRANSFORM_NONE
+}

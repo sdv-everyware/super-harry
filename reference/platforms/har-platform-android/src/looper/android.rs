@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-use display_list::DisplayList;
 use display_list::DisplayListAppearance;
 use external_image::ExternalImage;
 use har_gl_context::DefaultHarGlContextFactory;
@@ -27,12 +26,11 @@ use har_platform_api::graphics::HarDirectRenderingContextId;
 use har_platform_api::looper::observer::SimpleRenderObserver;
 use har_platform_api::looper::ExternalScene;
 use har_platform_api::looper::HarGlDisplay;
-use har_platform_api::looper::TickOutput;
-use har_platform_api::looper::ViewDescriptor;
-use har_platform_api::looper::{filter_messages, ExternalRenderer, RedrawTarget};
-use har_platform_api::looper::{load_resources_from_doc, UiEventListener};
-use har_platform_api::looper::{DisplayId, Looper, LooperMessage, LooperOptions, RendererHelper};
-use har_platform_api::looper::{ExternalRendererMessage, UserInputDispatcher};
+use har_platform_api::looper::{
+    filter_messages, DisplayId, ExternalRenderer, ExternalRendererMessage, Looper, LooperMessage,
+    LooperOptions, RedrawTarget, RenderToken, RendererHelper, TickOutput, UiEventListener,
+    UserInputDispatcher, ViewDescriptor, ViewDescriptors,
+};
 use har_platform_api::user_input::interactions::InteractionHelper;
 use har_platform_api::user_input::UserInputEvent;
 use har_platform_api::utils::channel_ext::IterAvailable;
@@ -44,12 +42,31 @@ use har_platform_api::graphics::GLContextError;
 use har_platform_api::graphics::Renderer;
 use impeller_renderer::ImpellerRenderer;
 use std::cell::RefCell;
-
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const EGL_PROP_POLLING_INTERVAL_MS: u64 = 50;
+const EGL_PROP_POLLING_TIMEOUT_MS: u64 = 10_000;
+
+fn wait_for_egl_hardware_properties() {
+    let start_wait = Instant::now();
+    while rustutils::android::system_properties::read("ro.hardware.egl").ok().flatten().is_none()
+        && rustutils::android::system_properties::read("persist.graphics.egl")
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        if start_wait.elapsed() > Duration::from_millis(EGL_PROP_POLLING_TIMEOUT_MS) {
+            log::warn!("Timed out waiting for ro.hardware.egl property");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(EGL_PROP_POLLING_INTERVAL_MS));
+    }
+}
 
 /// A looper implementation for Android.
 pub struct LooperImpl<FactoryType: RendererHelper> {
@@ -62,7 +79,8 @@ pub struct LooperImpl<FactoryType: RendererHelper> {
     pub observer: Option<SimpleRenderObserver>,
     external_context_to_display_ids: HashMap<String, Vec<DisplayId>>,
     fps_monitor: FpsMonitor,
-    last_display_lists: HashMap<DisplayId, DisplayList>,
+    last_view_descriptors: Option<ViewDescriptors>,
+    render_complete_callback: Box<dyn Fn(RenderToken) + 'static>,
 }
 
 struct DisplayContext {
@@ -79,7 +97,9 @@ impl DisplayContext {
         // Reduce the display list to a list of external image tags.
         let external_images: HashMap<String, _> = (view.display_list.iter())
             .filter_map(|e| match &e.appearance {
-                DisplayListAppearance::ExternalImage { tag, rect, .. } => Some((tag.clone(), rect)),
+                DisplayListAppearance::ExternalImage { tag, rect, .. } => {
+                    Some((tag.to_string(), rect))
+                }
                 _ => None,
             })
             .collect();
@@ -139,7 +159,13 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
     /// * `options`: The main looper args
     /// * `renderer_factory`: To create a renderer the looper can use
     /// * `looper_rx`: The receive channel to control the looper
-    fn new(options: LooperOptions, renderer_factory: FactoryType) -> Result<Self, Error> {
+    fn new<FrameCallbackType: Fn(RenderToken) + 'static>(
+        options: LooperOptions,
+        renderer_factory: FactoryType,
+        on_frame_complete_callback: FrameCallbackType,
+    ) -> Result<Self, Error> {
+        wait_for_egl_hardware_properties();
+
         let factory = Arc::new(DefaultHarGlContextFactory::new());
         let manager = HarGlContextManager::new(factory.clone());
         let mut looper = LooperImpl {
@@ -151,7 +177,8 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             gl_context_manager: Rc::new(RefCell::new(manager)),
             external_context_to_display_ids: HashMap::new(),
             fps_monitor: FpsMonitor::new("render"),
-            last_display_lists: HashMap::new(),
+            last_view_descriptors: None,
+            render_complete_callback: Box::new(on_frame_complete_callback),
         };
         looper.add_display(options)?;
         Ok(looper)
@@ -249,75 +276,151 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                 };
                 display_context.external_scenes.push(scene);
             }
-        } else if let LooperMessage::ResourceManagerMessage(message) = message {
-            log::trace!("Received ResourceManagerMessage {:?}", message);
+        } else if let LooperMessage::Clear(display_ids) = message {
+            for id in display_ids {
+                if let Some(display_context) = self.display_contexts.get_mut(&id) {
+                    // SAFETY:
+                    // 1. The looper runs entirely on a single thread, ensuring no other
+                    //    thread is using this OpenGL context concurrently when calling
+                    //    `make_current`.
+                    // 2. We verify `make_current` succeeds (via `Ok(_)`) before calling
+                    //    `clear`, ensuring the context is current on the calling thread
+                    //    when clearing.
+                    unsafe {
+                        match display_context.renderer.make_current() {
+                            Ok(_) => {
+                                if let Err(e) = display_context.renderer.clear() {
+                                    log::error!("Failed to clear renderer: {:?}", e);
+                                }
+                            }
+                            Err(e) => {
+                                log::error!("Failed to make display context current: {:?}", e);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(last) = self.last_view_descriptors.take() {
+                let token = last.into_render_token();
+                (self.render_complete_callback)(token);
+            }
+        } else if let LooperMessage::ResourceManagerMessage(rm_msg) = message {
+            log::trace!("Received ResourceManagerMessage {:?}", rm_msg);
             for window_context in self.display_contexts.values_mut() {
-                window_context.renderer.handle_resource_manager_message(message.clone());
+                window_context.renderer.handle_resource_manager_message(rm_msg.clone());
             }
         } else {
             let mut token = self.fps_monitor.frame_start();
             let new_image_available = matches!(message, LooperMessage::DisplayListAndCamera { .. });
-            let (view_descriptor, new_doc) = message.extract_view_descriptor();
-            for mut view_descriptor in view_descriptor {
-                let current_display_id = view_descriptor.display_id;
-                let display_context = self.display_contexts.get_mut(&current_display_id);
-                if let Some(display_context) = display_context {
-                    // Set a GL context associate with current target display as current.
-                    // # Safety: No other thread has access to any renderer context.
-                    unsafe {
-                        display_context.renderer.make_current().unwrap_or_else(|e| {
-                            panic!(
-                                "Failed to set a current context for a display {}: {:?}",
-                                current_display_id.get_raw_id(),
-                                e
-                            )
-                        });
-                    }
+            let (view_descriptors, new_doc, image_keys) = match message {
+                LooperMessage::DocumentAndDisplayList(doc, dl, image_keys) => {
+                    (Some(dl), Some(doc), Some(image_keys))
+                }
+                LooperMessage::DisplayListAndCamera(dl) => (Some(dl), None, None),
+                LooperMessage::DisplayList(dl) => (Some(dl), None, None),
+                _ => {
+                    let (dl, doc) = message.extract_view_descriptor();
+                    (dl, doc, None)
+                }
+            };
 
-                    if let Some(new_doc) = &new_doc {
-                        load_resources_from_doc(&mut *display_context.renderer, new_doc)
-                            .expect("Error extract display list from looper message");
-                    }
-                    if new_image_available {
-                        // # Safety: The renderer's context was made current above, so it's safe
-                        // to load new images.
-                        unsafe {
-                            display_context
-                                .renderer
-                                .load_additional_images(&view_descriptor.display_list)?;
+            if let Some(mut views) = view_descriptors {
+                let render_result = (|| -> Result<(), Error> {
+                    for view_descriptor in views.views() {
+                        let current_display_id = view_descriptor.display_id;
+                        let display_context = self.display_contexts.get_mut(&current_display_id);
+                        if let Some(display_context) = display_context {
+                            // Set a GL context associate with current target display as current.
+                            // # Safety: No other thread has access to any renderer context.
+                            unsafe {
+                                display_context.renderer.make_current().unwrap_or_else(|e| {
+                                    panic!(
+                                        "Failed to set a current context for a display {}: {:?}",
+                                        current_display_id.get_raw_id(),
+                                        e
+                                    )
+                                });
+                            }
+
+                            if let Some(new_doc) = &new_doc {
+                                self.renderer_factory
+                                    .clear_fonts(&mut *display_context.renderer)?;
+                                let keys = image_keys
+                                    .as_ref()
+                                    .and_then(|ik| ik.get(&current_display_id).cloned());
+                                display_context
+                                    .renderer
+                                    .load_images(new_doc, keys)
+                                    .expect("Error loading images from looper message");
+                                if let Err(e) = self
+                                    .renderer_factory
+                                    .load_deferred_fonts(&mut *display_context.renderer)
+                                {
+                                    log::error!("Failed to load deferred fonts: {:?}", e);
+                                    todo!("Failed to load deferred fonts: {:?}", e);
+                                }
+                            }
+                            if new_image_available {
+                                // # Safety: The renderer's context was made current above,
+                                // so it's safe to load new images.
+                                unsafe {
+                                    display_context
+                                        .renderer
+                                        .load_additional_images(&view_descriptor.display_list)?;
+                                }
+                            }
+
+                            // Update visibility of external renderers based on the contents of the
+                            // display list.
+                            display_context.update_ext_scene_visibility(view_descriptor);
+
+                            // Let external renderers know that a new frame is starting to render.
+                            for renderer in display_context.external_renderers.values() {
+                                let _ = renderer
+                                    .message_port
+                                    .send(ExternalRendererMessage::RenderStart);
+                            }
+
+                            token.render_started();
+                            // # Safety: The renderer's context was made current
+                            // above, so it's safe to render.
+                            unsafe {
+                                // Render the display list
+                                display_context.renderer.render(&view_descriptor.display_list);
+                            }
+                            token.render_finished();
+                            display_context.interaction_helper =
+                                InteractionHelper::from_display_list(&view_descriptor.display_list);
+
+                            // Let external renderers know that a new frame is now visible.
+                            for renderer in display_context.external_renderers.values() {
+                                let _ = renderer
+                                    .message_port
+                                    .send(ExternalRendererMessage::SwapComplete);
+                            }
                         }
                     }
 
-                    // Update visibility of external renderers based on the contents of the
-                    // display list.
-                    display_context.update_ext_scene_visibility(&view_descriptor);
-
-                    // Let external renderers know that a new frame is starting to render.
-                    for renderer in display_context.external_renderers.values() {
-                        let _ = renderer.message_port.send(ExternalRendererMessage::RenderStart);
+                    for i in 0..views.views().len() {
+                        if let Some(token) = views.take_latency_token(i) {
+                            token.resolve();
+                        }
                     }
+                    Ok(())
+                })();
 
-                    token.render_started();
-                    // # Safety: The renderer's context was made current above, so it's safe
-                    // to render.
-                    unsafe {
-                        // Render the display list
-                        display_context.renderer.render(&view_descriptor.display_list);
-                    }
-                    token.render_finished();
-                    display_context.interaction_helper =
-                        InteractionHelper::from_display_list(&view_descriptor.display_list);
-
-                    // Let external renderers know that a new frame is now visible.
-                    for renderer in display_context.external_renderers.values() {
-                        let _ = renderer.message_port.send(ExternalRendererMessage::SwapComplete);
-                    }
+                let previous = self.last_view_descriptors.replace(views);
+                if let Some(prev) = previous {
+                    let token = prev.into_render_token();
+                    (self.render_complete_callback)(token);
                 }
-                if let Some(token) = view_descriptor.latency_token.take() {
-                    token.resolve();
+                if let Some(spare) =
+                    self.last_view_descriptors.as_mut().and_then(|vd| vd.return_spare_tokens())
+                {
+                    (self.render_complete_callback)(spare);
                 }
 
-                self.last_display_lists.insert(current_display_id, view_descriptor.display_list);
+                render_result?;
             }
             self.fps_monitor.complete_frame(token);
         }
@@ -340,7 +443,25 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             for looper_message in filtered_messages {
                 if let LooperMessage::Exit = looper_message {
                     log::trace!("Exit request received. Stopping the looper.");
+                    if let Some(last) = self.last_view_descriptors.take() {
+                        let token = last.into_render_token();
+                        (self.render_complete_callback)(token);
+                    }
                     return Ok(());
+                }
+                if let LooperMessage::AddDisplay(options, response_sender) = looper_message {
+                    log::info!("AddDisplay request received. Initializing new display.");
+                    let result = self.add_display(*options);
+                    if let Err(ref e) = result {
+                        log::error!("Failed to add display: {:?}", e);
+                    }
+                    let _ = response_sender.send(result);
+                    continue;
+                }
+                if let LooperMessage::UpdateDisplaySize(display_id, dpi, size) = looper_message {
+                    let _ =
+                        self.update_size(display_id, dpi, size.width as u32, size.height as u32);
+                    continue;
                 }
                 if let LooperMessage::DispatchUserInputEvent(event) = looper_message {
                     log::info!("Handling event: {event:?}");
@@ -412,37 +533,48 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             .unwrap_or("/dev/dri/card0".to_string())
             .clone();
 
-        let display_interface_val = options.display_params.get("interface_type");
-        let display_interface = if let Some(value) = display_interface_val {
-            let interface_type = str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
-            Some(interface_type)
-        } else {
-            None
-        };
+        let mut connector_interface = options
+            .display_params
+            .get("connector_interface")
+            .or_else(|| options.display_params.get("display_interface"))
+            .or_else(|| options.display_params.get("interface"))
+            .cloned();
 
-        let display_interface_id_val = options.display_params.get("interface_id");
-        let display_interface_id: Option<u32> = if let Some(value) = display_interface_id_val {
-            let interface_id = str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
-            Some(interface_id)
-        } else {
-            None
-        };
+        let mut display_interface_id = options
+            .display_params
+            .get("interface_id")
+            .or_else(|| options.display_params.get("display_interface_id"))
+            .map(|v| str::parse::<u32>(v).map_err(|e| Error::Msg(e.to_string())))
+            .transpose()?;
 
-        let edid_hash_val = options.display_params.get("edid_hash");
-        let edid_hash: Option<u64> = if let Some(value) = edid_hash_val {
-            let hash = str::parse::<u64>(value).map_err(|e| Error::Msg(e.to_string()))?;
-            Some(hash)
-        } else {
-            None
-        };
+        if connector_interface.is_none() && display_interface_id.is_none() {
+            if let Some(name) = options
+                .display_params
+                .get("connector_name")
+                .or_else(|| options.display_params.get("connector"))
+            {
+                if let Some((iface, id_str)) = name.rsplit_once('-') {
+                    connector_interface = Some(iface.to_string());
+                    if let Ok(id) = id_str.parse::<u32>() {
+                        display_interface_id = Some(id);
+                    }
+                } else {
+                    connector_interface = Some(name.clone());
+                }
+            }
+        }
 
-        let z_order_val = options.display_params.get("z_order");
-        let z_order: Option<u32> = if let Some(value) = z_order_val {
-            let z_order = str::parse::<u32>(value).map_err(|e| Error::Msg(e.to_string()))?;
-            Some(z_order)
-        } else {
-            None
-        };
+        let edid_hash = options
+            .display_params
+            .get("edid_hash")
+            .map(|v| str::parse::<u64>(v).map_err(|e| Error::Msg(e.to_string())))
+            .transpose()?;
+
+        let z_order = options
+            .display_params
+            .get("z_order")
+            .map(|v| str::parse::<u32>(v).map_err(|e| Error::Msg(e.to_string())))
+            .transpose()?;
 
         let use_preferred_mode = options.display_params.get("use_preferred_mode");
         let use_preferred_mode = if let Some(value) = use_preferred_mode {
@@ -484,10 +616,9 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             false
         };
 
-        #[allow(deprecated)]
         let context_id = HarGlContextId::DirectRendering(HarDirectRenderingContextId {
             path: display_path,
-            interface_type: display_interface,
+            connector_interface,
             interface_id: display_interface_id,
             edid_hash,
             z_order,
@@ -510,7 +641,9 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
         // context.
         unsafe {
             log::info!("Attempting to make renderer context current ...");
-            impeller_gl_context.make_current().expect("Failed to make Impeller GL context current");
+            impeller_gl_context.make_current().map_err(|e| {
+                Error::Msg(format!("Failed to make Impeller GL context current: {:?}", e))
+            })?;
         }
         let mut renderer = Box::new(
             ImpellerRenderer::new(impeller_gl_context)
@@ -589,10 +722,12 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
 impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
     fn force_redraw(&mut self, target: RedrawTarget) {
         #[cfg(feature = "tracing-android")]
-        let trace_span = crate::tracing::info_span!("looper: force_redraw", ?target).entered();
-        if !self.last_display_lists.is_empty() {
+        let _span = tracing::info_span!("looper: force_redraw", ?target).entered();
+        if let Some(view_descriptors) = &self.last_view_descriptors {
             let mut token = self.fps_monitor.frame_start();
-            for (display_id, display_list) in &self.last_display_lists {
+            for view_descriptor in view_descriptors.views().iter() {
+                let display_id = &view_descriptor.display_id;
+                let display_list = &view_descriptor.display_list;
                 let should_redraw = match &target {
                     RedrawTarget::AllDisplays => true,
                     RedrawTarget::SpecificDisplays(ids) => ids.contains(display_id),
@@ -604,7 +739,7 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
 
                 if let Some(display_context) = self.display_contexts.get_mut(display_id) {
                     // Set a GL context associate with current target display as current.
-                    // # SAFETY: The context is owned and used only by this tyhread. No
+                    // SAFETY: The context is owned and used only by this thread. No
                     // other thread has access to the context.
                     unsafe {
                         display_context.renderer.make_current().unwrap_or_else(|e| {
@@ -621,7 +756,7 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
                     }
 
                     token.render_started();
-                    // # SAFETY: The renderer's context was made current above, so it's safe
+                    // SAFETY: The renderer's context was made current above, so it's safe
                     // to render.
                     unsafe {
                         // Render the display list
@@ -640,7 +775,7 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
             self.fps_monitor.complete_frame(token);
         }
         #[cfg(feature = "tracing-android")]
-        drop(trace_span);
+        drop(_span);
     }
 }
 
@@ -671,6 +806,8 @@ unsafe impl GLContext for ImpellerGLContext {
     }
 
     unsafe fn swap_buffers(&mut self) -> bool {
+        #[cfg(feature = "tracing-android")]
+        let _span = tracing::info_span!("looper: swap_buffers").entered();
         let mut manager = self.context_manager.borrow_mut();
         let context = match manager.get_context(&self.context_id) {
             Err(_) => {

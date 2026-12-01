@@ -39,8 +39,6 @@ use har_platform_api::error::Error;
 // Applications can define their own if they like.
 use harry::camera_data::CameraStreamListenerImpl;
 
-#[cfg(all(feature = "use-emulated-camera", target_os = "android"))]
-use crate::config_defaults::RESOURCE_PATH;
 use har_platform_api::looper::ResourceManagerClient;
 use har_types::resources::ResourceToken;
 use std::sync::mpsc::Sender;
@@ -85,7 +83,8 @@ impl CameraDataSource {
         // We're going to read a configuration from a different location on android devices.
         // If this path is invalid, the default configuration will become effective.
         let mut manager = CameraManager::from_configuration_file(
-            &(RESOURCE_PATH.to_string() + "/common/config/harry-camera-config-emulated.json"),
+            &(crate::config_defaults::get_resource_path()
+                + "/common/config/harry-camera-config-emulated.json"),
             resource_manager_client,
         )?;
 

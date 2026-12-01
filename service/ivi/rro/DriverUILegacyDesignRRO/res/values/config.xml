@@ -17,5 +17,5 @@
 
 <!-- Resources to configure based on each OEM's preference. -->
 <resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
-    <string name="figma_doc" translatable="false">SB6ME0eT2ku8rFT7Y3eBX8</string>
+    <string name="figma_doc" translatable="false">cluster_legacy.dcf</string>
 </resources>

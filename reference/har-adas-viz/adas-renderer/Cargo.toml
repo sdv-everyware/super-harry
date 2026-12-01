@@ -53,8 +53,9 @@ web-sys = { version = "0.3", features = [
 rayon.workspace = true
 
 [dev-dependencies]
-winit = "0.28.7"
-surfman = "0.6"
+winit = "0.30.0"
+surfman = "0.12.1"
+euclid = "0.22"
 
 [[example]]
 name = "render"

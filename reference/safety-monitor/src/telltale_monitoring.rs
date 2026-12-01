@@ -26,7 +26,7 @@ use har_telltale_algorithm_interface::TelltaleAlgorithm;
 use har_tflite_inference_algorithm::TfliteInference;
 use image::io::Reader as ImageReader;
 use rayon::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -44,7 +44,7 @@ struct TelltaleContext {
     last_detected: Option<Instant>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct StaticUiElement {
     pub x: u32,
     pub y: u32,
@@ -54,9 +54,11 @@ pub struct StaticUiElement {
     #[cfg(cv)]
     #[serde(default)]
     pub cv_task: Option<har_cv::WatcherTask>,
+    #[serde(default)]
+    pub fade_out_ms: Option<u64>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 #[allow(dead_code)]
 pub struct Screen {
     pub display: u32,
@@ -68,7 +70,7 @@ pub struct Screen {
     pub driverui_health_width: u32,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 #[allow(dead_code)]
 pub struct Build {
     pub figma_document_id: String,
@@ -78,7 +80,7 @@ pub struct Build {
     pub design_compiler_version: String,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 #[allow(dead_code)]
 pub struct DataJson {
     pub static_ui_elements: Vec<StaticUiElement>,
@@ -198,12 +200,20 @@ fn start_telltale_monitoring_thread_internal(
         #[cfg(tflite)]
         log::info!("TFLite support enabled for telltale monitoring.");
 
+        let use_dynamic = match std::env::var("HAR_TEST_OVERRIDE_DYNAMIC_MONITORING") {
+            Ok(val) => match val.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => display_safety_flags::sm_dynamic_roi_enabled(),
+            },
+            Err(_) => display_safety_flags::sm_dynamic_roi_enabled(),
+        };
         for element in &data_json.static_ui_elements {
             telltale_status.add(element.name.clone(), false);
 
             // Use margin only if we want to support search/drift (e.g. for TFLite or manual override)
             // For the standard fallback, we prefer no margin and StaticPixelCheck for efficiency.
-            let margin = 10; // Restore 10px margin for drift robustness.
+            let margin = if element.cv_task.is_some() && use_dynamic { 30 } else { 0 };
             let has_search_margin = margin > 0;
 
             let roi = har_screencap::Rect {
@@ -215,64 +225,70 @@ fn start_telltale_monitoring_thread_internal(
 
             let mut algorithm: Option<Box<dyn TelltaleAlgorithm>> = None;
 
-            // 1. Try CV Task if available
-            #[cfg(cv)]
-            if let Some(task) = element.cv_task.clone() {
-                let watcher = har_cv::Watcher {
-                    id: element.name.clone(),
-                    roi: har_screencap::Rect {
-                        x: element.x,
-                        y: element.y,
-                        width: element.width,
-                        height: element.height,
-                    },
-                    task: task.clone(),
-                };
-                let mut processor = har_cv::CvProcessor::new(vec![watcher]);
+            if use_dynamic {
+                // 1. Try CV Task if available
+                #[cfg(cv)]
+                if let Some(task) = element.cv_task.clone() {
+                    let watcher = har_cv::Watcher {
+                        id: element.name.clone(),
+                        roi: har_screencap::Rect {
+                            x: element.x,
+                            y: element.y,
+                            width: element.width,
+                            height: element.height,
+                        },
+                        task: task.clone(),
+                    };
+                    let mut processor = har_cv::CvProcessor::new(vec![watcher]);
 
-                if let har_cv::WatcherTask::TemplateMatch { threshold, .. } = task {
-                    let artifact_path =
-                        artifact_base_path.join(&element.name).with_extension("png");
-                    if let Ok(reader) = ImageReader::open(&artifact_path) {
-                        if let Ok(img) = reader.decode() {
-                            let pixels = img.to_rgba8().into_raw();
-                            let filter = CorrelationFilterMatch::new(
-                                element.name.clone(),
-                                pixels,
-                                img.width() as usize,
-                                img.height() as usize,
-                                threshold,
-                            );
-                            processor.add_filter(element.name.clone(), filter);
-                            log::info!("Loaded correlation filter template for {}", element.name);
+                    if let har_cv::WatcherTask::TemplateMatch { threshold, .. } = task {
+                        let artifact_path =
+                            artifact_base_path.join(&element.name).with_extension("png");
+                        if let Ok(reader) = ImageReader::open(&artifact_path) {
+                            if let Ok(img) = reader.decode() {
+                                let pixels = img.to_rgba8().into_raw();
+                                let filter = CorrelationFilterMatch::new(
+                                    element.name.clone(),
+                                    pixels,
+                                    img.width() as usize,
+                                    img.height() as usize,
+                                    threshold,
+                                );
+                                processor.add_filter(element.name.clone(), filter);
+                                log::info!(
+                                    "Loaded correlation filter template for {}",
+                                    element.name
+                                );
+                            }
                         }
                     }
+
+                    algorithm =
+                        Some(Box::new(CvAlgorithm { name: element.name.clone(), processor }));
+                    log::info!("Initialized CV algorithm for {}", element.name);
                 }
 
-                algorithm = Some(Box::new(CvAlgorithm { name: element.name.clone(), processor }));
-                log::info!("Initialized CV algorithm for {}", element.name);
-            }
-
-            // 2. Try TFLite if available and no CV task
-            #[cfg(tflite)]
-            if algorithm.is_none() {
-                if let Some(d) = _delegate {
-                    let wrapper = TfliteWrapper::new();
-                    let model_path =
-                        artifact_base_path.join(&element.name).with_extension("tflite");
-                    if model_path.exists() && wrapper.load_model(&model_path, d) {
-                        wrapper.resize_input(0, roi.width as i32, roi.height as i32, 4);
-                        log::info!(
-                            "Loaded TFLite model for {} with delegate {:?}",
-                            element.name,
-                            d
-                        );
-                        algorithm = Some(Box::new(TfliteInference::new(
-                            element.name.clone(),
-                            wrapper,
-                            roi,
-                            _is_bgra,
-                        )));
+                // 2. Try TFLite if available and no CV task
+                #[cfg(tflite)]
+                if algorithm.is_none() {
+                    if let Some(d) = _delegate {
+                        let wrapper = TfliteWrapper::new();
+                        let model_path =
+                            artifact_base_path.join(&element.name).with_extension("tflite");
+                        if model_path.exists() && wrapper.load_model(&model_path, d) {
+                            wrapper.resize_input(0, roi.width as i32, roi.height as i32, 4);
+                            log::info!(
+                                "Loaded TFLite model for {} with delegate {:?}",
+                                element.name,
+                                d
+                            );
+                            algorithm = Some(Box::new(TfliteInference::new(
+                                element.name.clone(),
+                                wrapper,
+                                roi,
+                                _is_bgra,
+                            )));
+                        }
                     }
                 }
             }
@@ -443,7 +459,10 @@ fn start_telltale_monitoring_thread_internal(
                 );
             }
 
-            states_tx.send(telltale_status.clone()).expect("Failure to send buffer state");
+            if states_tx.send(telltale_status.clone()).is_err() {
+                log::info!("Receiver dropped, exiting monitoring loop.");
+                break;
+            }
             thread::sleep(Duration::from_millis(crate::shared::MONITOR_LOOP_SLEEP_MS));
         }
     });

@@ -15,27 +15,22 @@
  */
 
 use glob::glob;
-use image::DynamicImage;
 
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::fmt::Formatter;
 
 /// A newtype wrapping the image we loaded from the disk.
-#[derive(Clone)]
-pub struct LoadedImage(pub DynamicImage);
-
-impl Debug for LoadedImage {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LoadedImage".to_string().as_str())
-    }
+#[derive(Clone, Debug)]
+pub enum LoadedResource {
+    Raster(image::DynamicImage),
+    Vector(har_graphics_types::VectorImage),
 }
 
 #[tracing::instrument(skip_all)]
-pub fn load_images(image_folder_path: &str) -> Result<HashMap<String, LoadedImage>, String> {
+pub fn load_images(image_folder_path: &str) -> Result<HashMap<String, LoadedResource>, String> {
     let mut image_map = HashMap::new();
-    let path = format!("{}/**/*.png", image_folder_path);
-    for entry in glob(path.as_str()).expect("Failed to list files.") {
+    let png_path = format!("{}/**/*.png", image_folder_path);
+    for entry in glob(png_path.as_str()).expect("Failed to list PNG files.") {
         match entry {
             Ok(path) => {
                 let name = path
@@ -44,10 +39,29 @@ pub fn load_images(image_folder_path: &str) -> Result<HashMap<String, LoadedImag
                     .to_str()
                     .ok_or("Cannot get file name.")?
                     .to_string();
-                println!("{:?}", path.display());
                 let img =
                     image::open(path.clone()).map_err(|e| format!("Cannot load image: {:?}", e))?;
-                image_map.insert(name, LoadedImage(img));
+                image_map.insert(name, LoadedResource::Raster(img));
+            }
+            Err(e) => return Err(format!("{:?}", e)),
+        }
+    }
+
+    let svg_path = format!("{}/**/*.svg", image_folder_path);
+    for entry in glob(svg_path.as_str()).expect("Failed to list SVG files.") {
+        match entry {
+            Ok(path) => {
+                let name = path
+                    .file_name()
+                    .ok_or("No file specified")?
+                    .to_str()
+                    .ok_or("Cannot get file name.")?
+                    .to_string();
+                let bytes =
+                    std::fs::read(&path).map_err(|e| format!("Cannot read SVG file: {:?}", e))?;
+                let vector_image =
+                    har_svg::parse_svg(&bytes).map_err(|e| format!("Cannot parse SVG: {:?}", e))?;
+                image_map.insert(name, LoadedResource::Vector(vector_image));
             }
             Err(e) => return Err(format!("{:?}", e)),
         }

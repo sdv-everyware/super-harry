@@ -19,11 +19,12 @@ edition = "2021"
 
 [features]
 health-monitoring = []
-ego-car = []
 use-emulated-camera = []
+tracing = ["dep:tracing"]
 
 [dependencies]
 log = {workspace = true}
+tracing = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["clock"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -34,10 +35,15 @@ dc_bundle = { workspace = true }
 derive_customizations = { workspace = true }
 har-audio = { workspace = true }
 har-platform-api = { workspace = true }
+har-graphics-types = { workspace = true }
 har-types = { workspace = true }
 harry = { workspace = true }
 harry-animation = { workspace = true }
 harry-app-i18n = { workspace = true }
 harry-control-api = { workspace = true }
+harry-test-log = { workspace = true }
 har_monitoring = { workspace = true }
 harry-vehicle-data-grpc = {workspace = true}
+
+[dev-dependencies]
+tempfile = { workspace = true }

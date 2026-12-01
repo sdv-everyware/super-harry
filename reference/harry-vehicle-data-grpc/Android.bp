@@ -22,8 +22,6 @@ filegroup {
     srcs: [
         "proto/vehicledata_grpc_service.proto",
         ":driverui_proto_only",
-        // TODO(b/449229272): Remove this service.
-        "proto/legacy_vehicledata.proto",
         "proto/debug.proto",
     ],
     visibility: [
@@ -52,7 +50,6 @@ rust_protobuf {
         "libvsidl_v1_proto_rs",
     ],
     host_supported: true,
-    vendor_available: true,
     product_available: true,
     min_sdk_version: "29",
     apex_available: [

@@ -20,7 +20,7 @@ use crate::smooth_animation::SmoothAnimation;
 use std::time::Duration;
 
 /// Lists all animations that are supported by this implementation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Animations {
     /// Produces animation frames with a smooth progression along a curve.
     Smooth(SmoothAnimation),

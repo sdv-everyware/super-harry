@@ -16,6 +16,7 @@
 
 mod animation;
 mod generation;
+pub(crate) use generation::BumpExt;
 pub(crate) mod layout;
 mod meters;
 mod overrides;
@@ -25,7 +26,7 @@ mod test_utils;
 use crate::design_tokens_and_variables::local_variable_collection::LocalVariableCollection;
 use crate::design_tokens_and_variables::DesignTokensAndVariables;
 use crate::pre_render_cache::{
-    compute_customization_hashes, hash_local_variable_collection, PreRenderCache,
+    compute_customization_hashes, hash_local_variable_collection, BaselineCache, PreRenderCache,
 };
 use crate::pre_renderer::layout::DynamicLayout;
 use crate::text_helper::TextHelper;
@@ -86,11 +87,13 @@ impl<'a> PreRenderer<'a> {
         localized_content_provider: Arc<Mutex<dyn LocalizedContentProvider + Send>>,
         layout_helper_instance: Option<Arc<Mutex<dyn LayoutHelper + Send>>>,
         squoosh_repository: &'a mut SquooshVariantRepository,
+        baseline_cache: BaselineCache,
     ) -> Self {
         let text_helper = TextHelper::new(
             customizations.clone(),
             localized_content_provider.clone(),
             layout_helper_instance.clone(),
+            baseline_cache,
         );
         Self {
             now,
@@ -123,22 +126,23 @@ impl<'a> PreRenderer<'a> {
     /// 1. `DisplayList`: The generated linear display list instructions.
     /// 2. `UpdatePolicy`: The time until the next frame should be rendered (min of requested and
     ///    animation requirements).
-    pub fn render(
+    pub fn render<'bump>(
         &mut self,
         root_node_name: &str,
         pre_render_cache: &mut PreRenderCache,
         requested_updates: Vec<UpdatePolicy>,
-    ) -> (DisplayList, UpdatePolicy) {
+        allocator: &mut rustutils::bump::Bump<'bump>,
+        allocator_capacity: usize,
+    ) -> Result<(DisplayList<'bump>, UpdatePolicy), rustutils::bump::AllocError> {
         let mut squoosh_view;
         let (current_structural_layout_hash, current_display_hash) =
             compute_customization_hashes(&self.customizations);
         let current_local_variable_collection_hash =
             hash_local_variable_collection(&self.local_variable_collection);
 
-        // Fetch the current set of design tokens and variables from the model.
-        static DEFAULT_VARIABLES: DesignTokensAndVariables = DesignTokensAndVariables::default();
+        let default_variables = DesignTokensAndVariables::default();
         let design_tokens_and_variables =
-            self.design_tokens_and_variables.unwrap_or(&DEFAULT_VARIABLES);
+            self.design_tokens_and_variables.unwrap_or(&default_variables);
 
         // We can only reuse the tree if the requested root node is the same as the one in the
         // cache.
@@ -172,16 +176,15 @@ impl<'a> PreRenderer<'a> {
                 }
             }
 
-            squoosh_view = self
-                .squoosh_repository
-                .get_squoosh_variant(&root_key)
-                .unwrap_or_else(|| {
+            squoosh_view = match self.squoosh_repository.get_squoosh_variant(&root_key) {
+                Some(view) => view.clone(),
+                None => {
                     panic!(
-                        "ERROR: Could not find node {:?} in SquooshVariantRepository.",
-                        root_node
-                    )
-                })
-                .clone();
+                        "Could not find node {:?} (key: {:?}) in SquooshVariantRepository",
+                        root_node, root_key
+                    );
+                }
+            };
 
             // PASS 1: Apply override customizations.
             log::trace!("*** Overrides ***");
@@ -257,8 +260,19 @@ impl<'a> PreRenderer<'a> {
 
         // PASS 5: Generate DL.
         log::trace!("*** Generate DL ***");
-        let mut dl = DisplayList::new();
-        self.generate_dl(&mut dl, &squoosh_view, squoosh_view.layout_params().bounds().cloned());
+        // Calculate the display list capacity dynamically based on the allocator's total capacity.
+        // We budget a portion of the allocator's space (e.g., 25%) for drawing instructions.
+        let entry_size = std::mem::size_of::<display_list::DisplayListEntry>();
+        let entries_capacity = (allocator_capacity / 4 / entry_size).max(2048);
+        let entries =
+            allocator.alloc_vec::<display_list::DisplayListEntry<'bump>>(entries_capacity)?;
+        let mut dl = DisplayList::new(entries);
+        self.generate_dl(
+            &mut dl,
+            &squoosh_view,
+            squoosh_view.layout_params().bounds().cloned(),
+            allocator,
+        )?;
 
         squoosh_view.refresh_update_request();
         pre_render_cache.previous_squoosh_view = Some(squoosh_view.clone());
@@ -271,7 +285,11 @@ impl<'a> PreRenderer<'a> {
             }
         }
 
-        (dl, next_update)
+        if dl.has_oom() {
+            return Err(rustutils::bump::AllocError);
+        }
+
+        Ok((dl, next_update))
     }
 }
 
@@ -304,14 +322,29 @@ mod tests {
             create_test_prerenderer(&doc, customizations, &mut squoosh_variant_repository);
         let mut cache = PreRenderCache::default();
 
-        let (dl, policy) = prerenderer.render(
-            "Root",
-            &mut cache,
-            vec![
-                UpdateInMillis(Duration::from_millis(1000)),
-                UpdateInMillis(Duration::from_millis(500)),
-            ],
-        );
+        let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+        // SAFETY: We transmute the backing slice's lifetime to 'static.
+        // This is safe because `backing` is declared locally in the unit test, and we do
+        // not move or drop it while `bump` is in use.
+        let backing_static: &'static mut [core::mem::MaybeUninit<u8>] = unsafe {
+            std::mem::transmute::<
+                &mut [core::mem::MaybeUninit<u8>],
+                &'static mut [core::mem::MaybeUninit<u8>],
+            >(backing.as_mut_slice())
+        };
+        let mut bump = rustutils::bump::Bump::new_slice(backing_static);
+        let (dl, policy) = prerenderer
+            .render(
+                "Root",
+                &mut cache,
+                vec![
+                    UpdateInMillis(Duration::from_millis(1000)),
+                    UpdateInMillis(Duration::from_millis(500)),
+                ],
+                &mut bump,
+                backing.len(),
+            )
+            .unwrap();
         assert_eq!(policy, UpdateInMillis(Duration::from_millis(500)));
         assert!(!dl.is_empty());
     }
@@ -339,8 +372,19 @@ mod tests {
         let mut prerenderer =
             create_test_prerenderer(&doc, customizations, &mut squoosh_variant_repository);
         let mut cache = PreRenderCache::default();
+        let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+        // SAFETY: We transmute the backing slice's lifetime to 'static.
+        // This is safe because `backing` is declared locally in the unit test, and we do
+        // not move or drop it while `bump` is in use.
+        let backing_static: &'static mut [core::mem::MaybeUninit<u8>] = unsafe {
+            std::mem::transmute::<
+                &mut [core::mem::MaybeUninit<u8>],
+                &'static mut [core::mem::MaybeUninit<u8>],
+            >(backing.as_mut_slice())
+        };
+        let mut bump = rustutils::bump::Bump::new_slice(backing_static);
 
         // Should panic
-        prerenderer.render("Root", &mut cache, vec![]);
+        prerenderer.render("Root", &mut cache, vec![], &mut bump, backing.len()).unwrap();
     }
 }

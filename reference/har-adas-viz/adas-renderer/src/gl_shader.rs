@@ -184,160 +184,246 @@ fn patch_shader(shader: &str) -> String {
 }
 
 impl GlShader {
+    /// Compiles a new OpenGL shader program given the vertex and fragment shader definitions
+    /// from the provided `model::Shader`. Returns the constructed `GlShader` encapsulating
+    /// the program and its cached uniform locations.
+    ///
+    /// # Safety
+    ///
+    /// The provided `gl` context must be valid and the calling thread must have a
+    /// current OpenGL context that matches `gl`.
     pub unsafe fn new(shader: &model::Shader, gl: &mut GlShadow) -> GlShader {
         // This is quite dreadful, in the real thing we'll load pre-compiled shader programs so
         // this ugliness will vanish.
-        let _ = gl.get_error();
-        let fragment_shader = gl.create_shader(glow::FRAGMENT_SHADER).unwrap(); // XXX: unwrap!
+        // SAFETY: Caller guarantees valid GL context
+        let _ = unsafe { gl.get_error() };
+        // SAFETY: Caller guarantees valid GL context
+        let fragment_shader = unsafe { gl.create_shader(glow::FRAGMENT_SHADER) }.unwrap(); // XXX: unwrap!
         let fragment_source = patch_shader(&shader.fragment_source);
 
-        gl.shader_source(fragment_shader, fragment_source.as_str());
-        gl.compile_shader(fragment_shader);
+        // SAFETY: Caller guarantees valid GL context
+        unsafe {
+            gl.shader_source(fragment_shader, fragment_source.as_str());
+            gl.compile_shader(fragment_shader)
+        };
 
-        if !gl.get_shader_compile_status(fragment_shader) {
-            panic!("Can't compile fragment shader: {}", gl.get_shader_info_log(fragment_shader));
+        // SAFETY: Caller guarantees valid GL context
+        if !unsafe { gl.get_shader_compile_status(fragment_shader) } {
+            // SAFETY: Caller guarantees valid GL context
+            panic!("Can't compile fragment shader: {}", unsafe {
+                gl.get_shader_info_log(fragment_shader)
+            });
         }
 
-        let vertex_shader = gl.create_shader(glow::VERTEX_SHADER).unwrap(); // XXX: unwrap!
+        // SAFETY: Caller guarantees valid GL context
+        let vertex_shader = unsafe { gl.create_shader(glow::VERTEX_SHADER) }.unwrap(); // XXX: unwrap!
         let vertex_source = patch_shader(&shader.vertex_source);
-        gl.shader_source(vertex_shader, vertex_source.as_str());
-        gl.compile_shader(vertex_shader);
+        // SAFETY: Caller guarantees valid GL context
+        unsafe {
+            gl.shader_source(vertex_shader, vertex_source.as_str());
+            gl.compile_shader(vertex_shader)
+        };
 
-        if !gl.get_shader_compile_status(vertex_shader) {
-            panic!("Can't compile vertex shader: {}", gl.get_shader_info_log(vertex_shader));
+        // SAFETY: Caller guarantees valid GL context
+        if !unsafe { gl.get_shader_compile_status(vertex_shader) } {
+            // SAFETY: Caller guarantees valid GL context
+            panic!("Can't compile vertex shader: {}", unsafe {
+                gl.get_shader_info_log(vertex_shader)
+            });
         }
 
-        let shader_program = gl.create_program().unwrap(); // XXX: unwrap!
-        gl.attach_shader(shader_program, vertex_shader);
-        gl.attach_shader(shader_program, fragment_shader);
-        // XXX: Use constants for these locations.
-        gl.bind_attrib_location(shader_program, 0, "a_Position");
-        gl.bind_attrib_location(shader_program, 1, "a_Normal");
-        gl.bind_attrib_location(shader_program, 2, "a_Tangent");
-        gl.bind_attrib_location(shader_program, 3, "a_UV1");
-        gl.bind_attrib_location(shader_program, 4, "a_UV2");
-        gl.bind_attrib_location(shader_program, 5, "a_Color");
-        gl.link_program(shader_program);
+        // SAFETY: Caller guarantees valid GL context
+        let shader_program = unsafe { gl.create_program() }.unwrap(); // XXX: unwrap!
 
-        if !gl.get_program_link_status(shader_program) {
-            panic!("Can't link shader program: {}", gl.get_program_info_log(shader_program));
+        // SAFETY: Caller guarantees valid GL context
+        unsafe {
+            gl.attach_shader(shader_program, vertex_shader);
+            gl.attach_shader(shader_program, fragment_shader);
+            // XXX: Use constants for these locations.
+            gl.bind_attrib_location(shader_program, 0, "a_Position");
+            gl.bind_attrib_location(shader_program, 1, "a_Normal");
+            gl.bind_attrib_location(shader_program, 2, "a_Tangent");
+            gl.bind_attrib_location(shader_program, 3, "a_UV1");
+            gl.bind_attrib_location(shader_program, 4, "a_UV2");
+            gl.bind_attrib_location(shader_program, 5, "a_Color");
+            gl.link_program(shader_program)
+        };
+
+        // SAFETY: Caller guarantees valid GL context
+        if !unsafe { gl.get_program_link_status(shader_program) } {
+            // SAFETY: Caller guarantees valid GL context
+            panic!("Can't link shader program: {}", unsafe {
+                gl.get_program_info_log(shader_program)
+            });
         }
 
         let shader = GlShader {
             shader_program,
 
             u_model_matrix: UniformMat4(
-                gl.get_uniform_location(shader_program, "u_ModelMatrix"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_ModelMatrix") },
                 [0.0; 16],
             ),
             u_view_projection_matrix: UniformMat4(
-                gl.get_uniform_location(shader_program, "u_ViewProjectionMatrix"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_ViewProjectionMatrix") },
                 [0.0; 16],
             ),
             u_normal_matrix: UniformMat4(
-                gl.get_uniform_location(shader_program, "u_NormalMatrix"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_NormalMatrix") },
                 [0.0; 16],
             ),
             u_camera: UniformVec3(
-                gl.get_uniform_location(shader_program, "u_Camera"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_Camera") },
                 [0.0, 0.0, 0.0],
             ),
-            u_exposure: gl.get_uniform_location(shader_program, "u_Exposure"),
-            u_light_direction: gl.get_uniform_location(shader_program, "u_LightDirection"),
-            u_light_color_intensity: gl
-                .get_uniform_location(shader_program, "u_LightColorIntensity"),
-            u_mip_count: gl.get_uniform_location(shader_program, "u_MipCount"),
-            u_ggx_lookup_table: gl.get_uniform_location(shader_program, "u_GGXLUT"),
-            u_ggx_env_table: gl.get_uniform_location(shader_program, "u_GGXEnvSampler"),
-            u_lambertian_env_sampler: gl
-                .get_uniform_location(shader_program, "u_LambertianEnvSampler"),
-            u_charlie_lookup_table: gl.get_uniform_location(shader_program, "u_CharlieLUT"),
-            u_charlie_env_sampler: gl.get_uniform_location(shader_program, "u_CharlieEnvSampler"),
+            // SAFETY: Caller guarantees valid GL context
+            u_exposure: unsafe { gl.get_uniform_location(shader_program, "u_Exposure") },
+            // SAFETY: Caller guarantees valid GL context
+            u_light_direction: unsafe {
+                gl.get_uniform_location(shader_program, "u_LightDirection")
+            },
+            // SAFETY: Caller guarantees valid GL context
+            u_light_color_intensity: unsafe {
+                gl.get_uniform_location(shader_program, "u_LightColorIntensity")
+            },
+            // SAFETY: Caller guarantees valid GL context
+            u_mip_count: unsafe { gl.get_uniform_location(shader_program, "u_MipCount") },
+            // SAFETY: Caller guarantees valid GL context
+            u_ggx_lookup_table: unsafe { gl.get_uniform_location(shader_program, "u_GGXLUT") },
+            // SAFETY: Caller guarantees valid GL context
+            u_ggx_env_table: unsafe { gl.get_uniform_location(shader_program, "u_GGXEnvSampler") },
+            // SAFETY: Caller guarantees valid GL context
+            u_lambertian_env_sampler: unsafe {
+                gl.get_uniform_location(shader_program, "u_LambertianEnvSampler")
+            },
+            // SAFETY: Caller guarantees valid GL context
+            u_charlie_lookup_table: unsafe {
+                gl.get_uniform_location(shader_program, "u_CharlieLUT")
+            },
+            // SAFETY: Caller guarantees valid GL context
+            u_charlie_env_sampler: unsafe {
+                gl.get_uniform_location(shader_program, "u_CharlieEnvSampler")
+            },
             u_metallic_factor: UniformF32(
-                gl.get_uniform_location(shader_program, "u_MetallicFactor"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_MetallicFactor") },
                 0.0,
             ),
             u_roughness_factor: UniformF32(
-                gl.get_uniform_location(shader_program, "u_RoughnessFactor"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_RoughnessFactor") },
                 0.0,
             ),
             u_base_color_factor: UniformVec4(
-                gl.get_uniform_location(shader_program, "u_BaseColorFactor"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_BaseColorFactor") },
                 [0.0, 0.0, 0.0, 0.0],
             ),
             u_emissive_factor: UniformVec3(
-                gl.get_uniform_location(shader_program, "u_EmissiveFactor"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_EmissiveFactor") },
                 [0.0, 0.0, 0.0],
             ),
             u_alpha_cutoff: UniformF32(
-                gl.get_uniform_location(shader_program, "u_AlphaFactor")
-                    .or_else(|| gl.get_uniform_location(shader_program, "u_AlphaCutoff")),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_AlphaFactor") }
+                    // SAFETY: Caller guarantees valid GL context
+                    .or_else(|| unsafe {
+                        gl.get_uniform_location(shader_program, "u_AlphaCutoff")
+                    }),
                 0.0,
             ),
             u_normal_sampler: UniformI32(
-                gl.get_uniform_location(shader_program, "u_NormalSampler"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_NormalSampler") },
                 0,
             ),
             u_normal_uv_set: UniformI32(
-                gl.get_uniform_location(shader_program, "u_NormalUVSet"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_NormalUVSet") },
                 0,
             ),
             u_normal_scale: UniformF32(
-                gl.get_uniform_location(shader_program, "u_NormalScale"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_NormalScale") },
                 0.0,
             ),
             u_base_color_sampler: UniformI32(
-                gl.get_uniform_location(shader_program, "u_BaseColorSampler"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_BaseColorSampler") },
                 0,
             ),
             u_base_color_uv_set: UniformI32(
-                gl.get_uniform_location(shader_program, "u_BaseColorUVSet"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_BaseColorUVSet") },
                 0,
             ),
             u_metallic_roughness_sampler: UniformI32(
-                gl.get_uniform_location(shader_program, "u_MetallicRoughnessSampler"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_MetallicRoughnessSampler") },
                 0,
             ),
             u_metallic_roughness_set: UniformI32(
-                gl.get_uniform_location(shader_program, "u_MetallicRoughnessUVSet"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_MetallicRoughnessUVSet") },
                 0,
             ),
             u_emissive_sampler: UniformI32(
-                gl.get_uniform_location(shader_program, "u_EmissiveSampler"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_EmissiveSampler") },
                 0,
             ),
             u_emissive_set: UniformI32(
-                gl.get_uniform_location(shader_program, "u_EmissiveUVSet"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_EmissiveUVSet") },
                 0,
             ),
             u_occlusion_sampler: UniformI32(
-                gl.get_uniform_location(shader_program, "u_OcclusionSampler"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_OcclusionSampler") },
                 0,
             ),
             u_occlusion_set: UniformI32(
-                gl.get_uniform_location(shader_program, "u_OcclusionUVSet"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_OcclusionUVSet") },
                 0,
             ),
             u_occlusion_strength: UniformF32(
-                gl.get_uniform_location(shader_program, "u_OcclusionStrength"),
+                // SAFETY: Caller guarantees valid GL context
+                unsafe { gl.get_uniform_location(shader_program, "u_OcclusionStrength") },
                 0.0,
             ),
         };
 
         // Set up the uniforms that don't change between binds.
         gl.use_program(Some(shader_program));
-        gl.uniform_1_f32(shader.u_exposure.as_ref(), 1.0);
-        gl.uniform_1_i32(shader.u_mip_count.as_ref(), 10);
-        gl.uniform_1_i32(shader.u_ggx_lookup_table.as_ref(), 0);
-        gl.uniform_1_i32(shader.u_ggx_env_table.as_ref(), 1);
-        gl.uniform_1_i32(shader.u_lambertian_env_sampler.as_ref(), 2);
-        // TODO: mix into the blue channel of the ggx lookup table
-        gl.uniform_1_i32(shader.u_charlie_lookup_table.as_ref(), 0);
-        // TODO: load charlie environment texture
-        gl.uniform_1_i32(shader.u_charlie_env_sampler.as_ref(), 0);
+        // SAFETY: Caller guarantees valid GL context
+        unsafe {
+            gl.uniform_1_f32(shader.u_exposure.as_ref(), 1.0);
+            gl.uniform_1_i32(shader.u_mip_count.as_ref(), 10);
+            gl.uniform_1_i32(shader.u_ggx_lookup_table.as_ref(), 0);
+            gl.uniform_1_i32(shader.u_ggx_env_table.as_ref(), 1);
+            gl.uniform_1_i32(shader.u_lambertian_env_sampler.as_ref(), 2);
+            // TODO: mix into the blue channel of the ggx lookup table
+            gl.uniform_1_i32(shader.u_charlie_lookup_table.as_ref(), 0);
+            // TODO: load charlie environment texture
+            gl.uniform_1_i32(shader.u_charlie_env_sampler.as_ref(), 0)
+        };
 
         shader
     }
+    /// Binds this shader program to the active OpenGL context, applying the given model, view,
+    /// and projection transforms. It also binds any required scene textures, opacity settings,
+    /// and general unvarying uniform locations.
+    ///
+    /// # Safety
+    ///
+    /// The provided `gl` context must be valid and the calling thread must have an
+    /// current OpenGL context that matches `gl`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn bind(
         &mut self,
@@ -366,8 +452,11 @@ impl GlShader {
                     return unit as i32;
                 }
             }
-            gl.active_texture(glow::TEXTURE0 + texture_unit);
-            gl.bind_texture(glow::TEXTURE_2D, texture_id);
+            // SAFETY: Caller guarantees valid GL context
+            unsafe {
+                gl.active_texture(glow::TEXTURE0 + texture_unit);
+                gl.bind_texture(glow::TEXTURE_2D, texture_id)
+            };
 
             texture_bindings.push(texture_id);
             texture_unit as i32
@@ -386,10 +475,14 @@ impl GlShader {
                 }
                 Uniform::Camera => self.u_camera.set(gl, &camera_position.to_array()),
                 Uniform::LightDirection => {
-                    gl.uniform_3_f32(self.u_light_direction.as_ref(), 0.0, 0.0, -1.0)
+                    // SAFETY: Caller guarantees valid GL context
+                    unsafe { gl.uniform_3_f32(self.u_light_direction.as_ref(), 0.0, 0.0, -1.0) }
                 }
                 Uniform::LightColorIntensity => {
-                    gl.uniform_3_f32(self.u_light_color_intensity.as_ref(), 1.0, 1.0, 1.0)
+                    // SAFETY: Caller guarantees valid GL context
+                    unsafe {
+                        gl.uniform_3_f32(self.u_light_color_intensity.as_ref(), 1.0, 1.0, 1.0)
+                    }
                 }
                 // Skip setting uniform values that never change (which we could have compiled into
                 // the shader...).
@@ -438,26 +531,41 @@ impl GlShader {
                 }
                 // Slow, looking up uniform locations every time, and no shadow to prevent
                 // redundant assignments.
-                Uniform::UniformFloat(location, value) => gl.uniform_1_f32(
-                    gl.get_uniform_location(self.shader_program, location.as_ref()).as_ref(),
-                    *value,
-                ),
-                Uniform::UniformInt(location, value) => gl.uniform_1_i32(
-                    gl.get_uniform_location(self.shader_program, location.as_ref()).as_ref(),
-                    *value,
-                ),
-                Uniform::UniformVec2(location, value) => gl.uniform_2_f32_slice(
-                    gl.get_uniform_location(self.shader_program, location.as_ref()).as_ref(),
-                    value,
-                ),
-                Uniform::UniformVec3(location, value) => gl.uniform_3_f32_slice(
-                    gl.get_uniform_location(self.shader_program, location.as_ref()).as_ref(),
-                    value,
-                ),
-                Uniform::UniformVec4(location, value) => gl.uniform_4_f32_slice(
-                    gl.get_uniform_location(self.shader_program, location.as_ref()).as_ref(),
-                    value,
-                ),
+                // SAFETY: Caller guarantees valid GL context
+                Uniform::UniformFloat(location, value) => unsafe {
+                    gl.uniform_1_f32(
+                        gl.get_uniform_location(self.shader_program, location.as_ref()).as_ref(),
+                        *value,
+                    )
+                },
+                // SAFETY: Caller guarantees valid GL context
+                Uniform::UniformInt(location, value) => unsafe {
+                    gl.uniform_1_i32(
+                        gl.get_uniform_location(self.shader_program, location.as_ref()).as_ref(),
+                        *value,
+                    )
+                },
+                // SAFETY: Caller guarantees valid GL context
+                Uniform::UniformVec2(location, value) => unsafe {
+                    gl.uniform_2_f32_slice(
+                        gl.get_uniform_location(self.shader_program, location.as_ref()).as_ref(),
+                        value,
+                    )
+                },
+                // SAFETY: Caller guarantees valid GL context
+                Uniform::UniformVec3(location, value) => unsafe {
+                    gl.uniform_3_f32_slice(
+                        gl.get_uniform_location(self.shader_program, location.as_ref()).as_ref(),
+                        value,
+                    )
+                },
+                // SAFETY: Caller guarantees valid GL context
+                Uniform::UniformVec4(location, value) => unsafe {
+                    gl.uniform_4_f32_slice(
+                        gl.get_uniform_location(self.shader_program, location.as_ref()).as_ref(),
+                        value,
+                    )
+                },
             }
         }
     }

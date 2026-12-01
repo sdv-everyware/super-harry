@@ -32,6 +32,8 @@ use ktx_utils::{self, KtxVulkanFormat};
 use crate::error::Error;
 use crate::renderer::resources::Image;
 
+use crate::renderer::webp;
+
 /// Applies a runtime conversion to premultiplied alpha, since Impeller *only* supports images
 /// with premultiplied alpha.
 ///
@@ -48,6 +50,14 @@ fn premultiply_alpha(image_rgba8: &mut RgbaImage) {
 
 /// Loads an image from the provided ByteBuf and prepares it for drawing.
 pub fn load_image(buffer: &[u8]) -> Result<RgbaImage, Error> {
+    if matches!(image::guess_format(buffer), Ok(image::ImageFormat::WebP)) {
+        if !display_safety_flags::webp_sideload_enabled() {
+            return Err(Error::Msg("WebP image sideloading is disabled.".to_string()));
+        }
+        let mut image_rgba8 = webp::decode(buffer)?;
+        premultiply_alpha(&mut image_rgba8);
+        return Ok(image_rgba8);
+    }
     let img = image::load_from_memory(buffer).map_err(|err| {
         Error::Msg(format!("Failed to load image from serialized figma doc. {:?}", err))
     })?;
@@ -124,6 +134,13 @@ pub fn create_texture(
     height: u32,
     bytes: &[u8],
 ) -> Option<impeller::Texture> {
+    log::debug!("create_texture: width={}, height={}, bytes_len={}", width, height, bytes.len());
+
+    if width == 0 || height == 0 {
+        log::warn!("Cannot create texture with 0 width or height");
+        return None;
+    }
+
     // Create the texture descriptor, indicating the size and format of the texture.
     let texture_desc = ImpellerTextureDescriptor {
         pixel_format: ImpellerPixelFormat::kImpellerPixelFormatRGBA8888,
@@ -260,5 +277,18 @@ mod tests {
     #[test]
     fn test_vk_format_to_impeller_format_invalid() {
         assert!(vk_format_to_impeller_format(KtxVulkanFormat::Undefined).is_none());
+    }
+
+    #[test]
+    fn test_load_image_webp() {
+        let webp_bytes = include_bytes!("../../tests/resources/webp_test.webp");
+        let result = load_image(webp_bytes);
+        if display_safety_flags::webp_sideload_enabled() {
+            assert!(result.is_ok());
+        } else {
+            assert!(result.is_err());
+            let err = result.unwrap_err();
+            assert!(matches!(err, crate::error::Error::Msg(ref msg) if msg.contains("disabled")));
+        }
     }
 }

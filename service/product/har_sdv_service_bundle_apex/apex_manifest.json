@@ -1,5 +1,5 @@
 {
-    "name": "com.sdv.google.display_safety",
+    "name": "com.google.sdv.display_safety",
     "version": 1,
     "requireNativeLibs": [
         "libsdv_comms_ctx_ffi.so",

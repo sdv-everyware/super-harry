@@ -1,4 +1,3 @@
-use std::fmt::Debug;
 /*
  * Copyright (C) 2025 The Android Open Source Project
  *
@@ -15,6 +14,7 @@ use std::fmt::Debug;
  * limitations under the License.
  */
 use crate::error::Error;
+use std::fmt::Debug;
 
 /// A basic store of a single string tagged vehicle datum.
 /// The string identifies the data type and only has meaning on a given platform.
@@ -210,10 +210,10 @@ impl VehicleDataTypeNew<String> for String {
     }
 }
 
-/// "Binary" (vector of unsigned 8 bit integers) implementation of the VehicleDataTypeNew trait.
+/// Vector of unsigned 8 bit integers implementation of the VehicleDataTypeNew trait.
 /// Allows client code to instantiate the enumeration more easily.
 impl VehicleDataTypeNew<Vec<u8>> for Vec<u8> {
-    /// Instantiate a new `VehicleDataType::Vec<u8>` with a specified string tag and value.
+    /// Instantiate a new `VehicleDataType::Binary` with a specified string tag and value.
     ///
     /// # Arguments
     ///
@@ -225,7 +225,7 @@ impl VehicleDataTypeNew<Vec<u8>> for Vec<u8> {
     }
 }
 
-/// Instantiate a new `VehicleDataType` enum value with a specified string tag and value.
+/// Instantiate a `VehicleDataType` enum value given a string tag and a generic data type.
 ///
 /// Note that the types specified must have an implementation above. To support new types, add an addition implementation of the `vehicle_data_new` trait for the type as above.
 ///

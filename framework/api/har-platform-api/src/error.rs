@@ -159,7 +159,7 @@ mod tests {
     use std::sync::mpsc;
     #[cfg(not(target_os = "android"))]
     use std::sync::PoisonError;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
     fn test_display() {
@@ -264,15 +264,15 @@ mod tests {
 
     #[test]
     fn test_from_system_time_error() {
-        let time_err = SystemTime::now()
-            .duration_since(UNIX_EPOCH + Duration::from_secs(999999999999))
-            .unwrap_err();
+        let time1 = UNIX_EPOCH;
+        let time2 = UNIX_EPOCH + Duration::from_secs(1);
+        let time_err = time1.duration_since(time2).unwrap_err();
         let err = Error::from(time_err.clone());
         assert_eq!(err, Error::Msg(format!("SystemTimeError: {:?}", time_err)));
     }
 
     #[test]
-    fn test_from_figma_import_error() {
+    fn test_from_dc_figma_import_error() {
         let figma_err: FigmaImportError =
             FigmaImportError::UnknownEnumVariant { enum_name: "foo".to_string() };
         let err = Error::from(figma_err);

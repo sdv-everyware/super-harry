@@ -27,11 +27,18 @@ from fetch_utils import fetch_build_artifacts, unzip_flasher, extract_kernel
 import glob
 
 
-def run_local_flash(ip: str, product_out: str, repo_root: str, config_file: str):
+def run_local_flash(
+    ip: str,
+    product_out: str,
+    repo_root: str,
+    config_file: str,
+    dry_run: bool = False,
+    host_trace: bool = False,
+):
     """Runs the flash script using local build outputs."""
     # Locates the flashing tool within the source tree.
     flash_script = os.path.join(
-        repo_root, "vendor/google/auto/qnx-tooling/flash/flash_new.py"
+        repo_root, "vendor/google/auto/qnx-tooling/flash/flash.py"
     )
     if not os.path.exists(flash_script):
         print(f"Error: Flash script not found at {flash_script}")
@@ -48,13 +55,15 @@ def run_local_flash(ip: str, product_out: str, repo_root: str, config_file: str)
         "--kernel",
         os.path.join(product_out, "kernel"),
         "--ramdisk",
-        "--unzip",
-        "/tmp/aaos-build",
         "--purge-var-log",
         "--no-backup",
-        "--host-trace",
     ]
+    if host_trace:
+        flash_cmd.append("--host-trace")
     print(f"Executing: {' '.join(str(arg) for arg in flash_cmd)}")
+    if dry_run:
+        print("Dry run enabled, skipping execution.")
+        return
     try:
         subprocess.run(flash_cmd, check=True)
     except subprocess.CalledProcessError as e:
@@ -62,7 +71,13 @@ def run_local_flash(ip: str, product_out: str, repo_root: str, config_file: str)
         sys.exit(1)
 
 
-def run_ab_flash(ip: str, download_dir: str, config_file: str, kernel_name: str):
+def run_ab_flash(
+    ip: str,
+    download_dir: str,
+    config_file: str,
+    kernel_name: str,
+    dry_run: bool = False,
+):
     """Runs the flash script using downloaded AB artifacts."""
     # Find the image zip file among the downloaded artifacts.
     img_zips = glob.glob(os.path.join(download_dir, "*-img-*.zip"))
@@ -84,19 +99,20 @@ def run_ab_flash(ip: str, download_dir: str, config_file: str, kernel_name: str)
 
     # Ensure the unzipped tool and its dependencies are executable.
     qnx_tooling_dir = os.path.join(download_dir, "qnx-tooling")
-    try:
-        subprocess.run(["chmod", "a+x", "-R", qnx_tooling_dir], check=True)
-    except subprocess.CalledProcessError as e:
-        print(
-            f"Warning: Failed to set executable permissions on {qnx_tooling_dir}. Status {e.returncode}."
-        )
+    if dry_run:
+        print(f"Dry run: skipping chmod on {qnx_tooling_dir}")
+    else:
+        try:
+            subprocess.run(["chmod", "a+x", "-R", qnx_tooling_dir], check=True)
+        except subprocess.CalledProcessError as e:
+            print(
+                f"Warning: Failed to set executable permissions on {qnx_tooling_dir}. Status {e.returncode}."
+            )
 
     flash_cmd = [
         flasher_exec,
         "-c",
         config_file,
-        "-u",
-        "/tmp/aaos-build",
         "--purge-var-log",
         "--no-backup",
         "--ramdisk",
@@ -108,6 +124,9 @@ def run_ab_flash(ip: str, download_dir: str, config_file: str, kernel_name: str)
         kernel_name,
     ]
     print(f"Executing: {' '.join(str(arg) for arg in flash_cmd)} (in {download_dir})")
+    if dry_run:
+        print("Dry run enabled, skipping execution.")
+        return
     try:
         subprocess.check_call(
             flash_cmd,
@@ -126,8 +145,9 @@ def flash(
     sdv_media_build_type: BuildType,
 ):
     """Main orchestration for flashing components to hardware."""
-    ivi_provided = args.sdv_ivi_build is not None
-    media_provided = args.sdv_media_build is not None
+    # Determine which component to flash based on whether a build type was provided.
+    ivi_provided = sdv_ivi_build_type != BuildType.NONE
+    media_provided = sdv_media_build_type != BuildType.NONE
 
     # Hardware flashing is currently restricted to one component at a time.
     if ivi_provided and media_provided:
@@ -139,6 +159,7 @@ def flash(
     # Default to Media if the user didn't specify either component.
     if not ivi_provided and not media_provided:
         media_provided = True
+        sdv_media_build_type = BuildType.DEFAULT_LOCAL_BUILD_DIR
 
     if not args.ip:
         print("Error: --ip is required for flashing hardware devices.")
@@ -163,12 +184,20 @@ def flash(
 
     flash_mode_defaults = MODES["FLASH"]
 
+    media_config_file = flash_mode_defaults["SDV_MEDIA"]["CONFIG_FILE"]
+    if getattr(args, "enable_mode_test_harness", False) is True:
+        media_config_file = flash_mode_defaults["SDV_MEDIA"]["CONFIG_FILE_TEST_HARNESS"]
+    elif getattr(args, "enable_mode_dev", False) is True:
+        media_config_file = flash_mode_defaults["SDV_MEDIA"]["CONFIG_FILE_DEV"]
+
     with tempfile.TemporaryDirectory(
         prefix="ds_toolkit_tmp_", dir="."
     ) as temp_download_dir:
         # Handle AB Builds (Fetching and Flashing)
         if ivi_provided and sdv_ivi_build_type == BuildType.AB_BUILD_ID:
-            print(f"Fetching build id: {args.sdv_ivi_build} for SDV_IVI to flash on {args.ip}")
+            print(
+                f"Fetching build id: {args.sdv_ivi_build} for SDV_IVI to flash on {args.ip}"
+            )
             target = (
                 args.sdv_ivi_target
                 if args.sdv_ivi_target
@@ -182,10 +211,13 @@ def flash(
                 temp_download_dir,
                 flash_mode_defaults["SDV_IVI"]["CONFIG_FILE"],
                 kernel_name,
+                getattr(args, "dry_run", False),
             )
 
         if media_provided and sdv_media_build_type == BuildType.AB_BUILD_ID:
-            print(f"Fetching build id: {args.sdv_media_build} for SDV_MEDIA to flash on {args.ip}")
+            print(
+                f"Fetching build id: {args.sdv_media_build} for SDV_MEDIA to flash on {args.ip}"
+            )
             target = (
                 args.sdv_media_target
                 if args.sdv_media_target
@@ -197,19 +229,25 @@ def flash(
             run_ab_flash(
                 args.ip,
                 temp_download_dir,
-                flash_mode_defaults["SDV_MEDIA"]["CONFIG_FILE"],
+                media_config_file,
                 kernel_name,
+                getattr(args, "dry_run", False),
             )
 
         # Handle Local Builds (Flashing)
+        host_trace = getattr(args, "host_trace", False)
         if media_provided:
             if sdv_media_build_type == BuildType.LOCAL_BUILD_DIR:
-                print(f"Using build path: {args.sdv_media_build} for SDV_MEDIA to flash on {args.ip}")
+                print(
+                    f"Using build path: {args.sdv_media_build} for SDV_MEDIA to flash on {args.ip}"
+                )
                 run_local_flash(
                     args.ip,
                     args.sdv_media_build,
                     repo_root,
-                    flash_mode_defaults["SDV_MEDIA"]["CONFIG_FILE"],
+                    media_config_file,
+                    getattr(args, "dry_run", False),
+                    host_trace,
                 )
             elif sdv_media_build_type == BuildType.DEFAULT_LOCAL_BUILD_DIR:
                 product_out = os.path.join(
@@ -221,21 +259,29 @@ def flash(
                         else flash_mode_defaults["SDV_MEDIA"]["LOCAL_TARGET"]
                     ),
                 )
-                print(f"Using default build path: {product_out} for SDV_MEDIA to flash on {args.ip}")
+                print(
+                    f"Using default build path: {product_out} for SDV_MEDIA to flash on {args.ip}"
+                )
                 run_local_flash(
                     args.ip,
                     product_out,
                     repo_root,
-                    flash_mode_defaults["SDV_MEDIA"]["CONFIG_FILE"],
+                    media_config_file,
+                    getattr(args, "dry_run", False),
+                    host_trace,
                 )
         elif ivi_provided:
             if sdv_ivi_build_type == BuildType.LOCAL_BUILD_DIR:
-                print(f"Using build path: {args.sdv_ivi_build} for SDV_IVI to flash on {args.ip}")
+                print(
+                    f"Using build path: {args.sdv_ivi_build} for SDV_IVI to flash on {args.ip}"
+                )
                 run_local_flash(
                     args.ip,
                     args.sdv_ivi_build,
                     repo_root,
                     flash_mode_defaults["SDV_IVI"]["CONFIG_FILE"],
+                    getattr(args, "dry_run", False),
+                    host_trace,
                 )
             elif sdv_ivi_build_type == BuildType.DEFAULT_LOCAL_BUILD_DIR:
                 product_out = os.path.join(
@@ -247,10 +293,14 @@ def flash(
                         else flash_mode_defaults["SDV_IVI"]["LOCAL_TARGET"]
                     ),
                 )
-                print(f"Using default build path: {product_out} for SDV_IVI to flash on {args.ip}")
+                print(
+                    f"Using default build path: {product_out} for SDV_IVI to flash on {args.ip}"
+                )
                 run_local_flash(
                     args.ip,
                     product_out,
                     repo_root,
                     flash_mode_defaults["SDV_IVI"]["CONFIG_FILE"],
+                    getattr(args, "dry_run", False),
+                    host_trace,
                 )

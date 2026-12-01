@@ -23,8 +23,30 @@
 //! - Android (both x86_64 and arm64)
 
 use std::env;
+use std::fs;
+use std::path::Path;
 
 fn main() {
+    let out_dir = env::var("OUT_DIR").expect("Required environment variable OUT_DIR not defined.");
+    let dest_path = Path::new(&out_dir).join("inter_bold.otf");
+    let src_path = Path::new(
+        "../../../service/harry-prebuilt/data/assets/common/localization/fonts/inter_bold.otf",
+    );
+
+    // Copy the font for cargo builds.
+    // In Soong, this is handled by a genrule.
+    if src_path.exists() {
+        fs::copy(&src_path, &dest_path).unwrap();
+    } else {
+        // Fallback for different execution contexts
+        let fallback_path = Path::new(
+            "../../service/harry-prebuilt/data/assets/common/localization/fonts/inter_bold.otf",
+        );
+        if fallback_path.exists() {
+            fs::copy(&fallback_path, &dest_path).unwrap();
+        }
+    }
+
     let target_os = env::var("CARGO_CFG_TARGET_OS")
         .expect("Required environment variable CARGO_CFG_TARGET_OS not defined.");
 

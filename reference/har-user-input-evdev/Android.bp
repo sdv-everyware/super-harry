@@ -27,7 +27,7 @@ rust_defaults {
         "libhar_platform_api",
         "liblog_rust",
     ],
-    vendor_available: true,
+    product_available: true,
     host_supported: true,
     min_sdk_version: "29",
     arch: {
@@ -55,7 +55,10 @@ rust_library {
 rust_test {
     name: "libhar_user_input_evdevtests",
     defaults: ["libhar_user_input_evdev_defaults"],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     auto_gen_config: true,
     arch: {
         riscv64: {

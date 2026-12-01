@@ -1,0 +1,204 @@
+{
+  "static_ui_elements": [
+    {
+      "x": 1373,
+      "y": 643,
+      "width": 50,
+      "height": 50,
+      "name": "telltale/abs",
+      "cv_task": {
+        "ColorCheck": {
+          "expected_rgba": [
+            71,
+            68,
+            17,
+            255
+          ],
+          "tolerance": 32
+        }
+      }
+    },
+    {
+      "x": 1505,
+      "y": 643,
+      "width": 50,
+      "height": 50,
+      "name": "telltale/airbag",
+      "cv_task": {
+        "ColorCheck": {
+          "expected_rgba": [
+            60,
+            27,
+            29,
+            255
+          ],
+          "tolerance": 26
+        }
+      }
+    },
+    {
+      "x": 1307,
+      "y": 643,
+      "width": 50,
+      "height": 50,
+      "name": "telltale/brake",
+      "cv_task": {
+        "ColorCheck": {
+          "expected_rgba": [
+            57,
+            27,
+            28,
+            255
+          ],
+          "tolerance": 24
+        }
+      }
+    },
+    {
+      "x": 351,
+      "y": 643,
+      "width": 50,
+      "height": 50,
+      "name": "telltale/fog-lights",
+      "cv_task": {
+        "ColorCheck": {
+          "expected_rgba": [
+            30,
+            49,
+            35,
+            255
+          ],
+          "tolerance": 20
+        }
+      }
+    },
+    {
+      "x": 285,
+      "y": 643,
+      "width": 50,
+      "height": 50,
+      "name": "telltale/hi-beam",
+      "cv_task": {
+        "ColorCheck": {
+          "expected_rgba": [
+            15,
+            44,
+            57,
+            255
+          ],
+          "tolerance": 21
+        }
+      }
+    },
+    {
+      "x": 219,
+      "y": 643,
+      "width": 50,
+      "height": 50,
+      "name": "telltale/low-beam",
+      "cv_task": {
+        "ColorCheck": {
+          "expected_rgba": [
+            30,
+            49,
+            35,
+            255
+          ],
+          "tolerance": 20
+        }
+      }
+    },
+    {
+      "x": 1439,
+      "y": 643,
+      "width": 50,
+      "height": 50,
+      "name": "telltale/low-tire-pressure",
+      "cv_task": {
+        "ColorCheck": {
+          "expected_rgba": [
+            58,
+            56,
+            18,
+            255
+          ],
+          "tolerance": 25
+        }
+      }
+    },
+    {
+      "x": 1637,
+      "y": 643,
+      "width": 50,
+      "height": 50,
+      "name": "telltale/no-seatbelt",
+      "fade_out_ms": 1900,
+      "cv_task": {
+        "ColorCheck": {
+          "expected_rgba": [
+            62,
+            27,
+            29,
+            255
+          ],
+          "tolerance": 27
+        }
+      }
+    },
+    {
+      "x": 417,
+      "y": 643,
+      "width": 50,
+      "height": 50,
+      "name": "telltale/park-lights",
+      "cv_task": {
+        "ColorCheck": {
+          "expected_rgba": [
+            28,
+            46,
+            33,
+            255
+          ],
+          "tolerance": 20
+        }
+      }
+    },
+    {
+      "x": 483,
+      "y": 643,
+      "width": 50,
+      "height": 50,
+      "name": "telltale/traction",
+      "cv_task": {
+        "ColorCheck": {
+          "expected_rgba": [
+            69,
+            65,
+            17,
+            255
+          ],
+          "tolerance": 31
+        }
+      }
+    }
+  ],
+  "screen": {
+    "display": 2,
+    "width": 1920,
+    "height": 720,
+    "dpi": 160.0,
+    "opaque_pixels_only": true,
+    "driverui_health_pixel_coords": [
+      0,
+      0
+    ],
+    "driverui_health_width": 0
+  },
+  "build": {
+    "figma_document_id": "cluster_main.dcf",
+    "figma_document_name": "Cluster Redesign",
+    "figma_document_version": "28",
+    "figma_document_modified": "2026-04-27T19:27:23Z",
+    "design_compiler_version": "1.0.0"
+  }
+}

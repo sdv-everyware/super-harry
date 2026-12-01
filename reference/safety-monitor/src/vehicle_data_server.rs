@@ -153,11 +153,11 @@ impl VehicleDataServer {
     ) -> Result<Box<dyn harry_control_api::server::ServiceToken>, String> {
         log::info!("Safety Monitor GRPC Server starting for address(es): {listen_addresses:?}");
 
-        #[cfg(not(soong))]
+        #[cfg(not(target_os = "android"))]
         let grpc = harry_tonic_server::TonicVehicleDataServer::new(listen_addresses)
             .expect("Cannot create grpc server");
 
-        #[cfg(soong)]
+        #[cfg(target_os = "android")]
         let grpc = harry_grpcio_server::HarGrpcioServer::new(listen_addresses)
             .expect("Cannot create grpc server");
 
@@ -168,6 +168,7 @@ impl VehicleDataServer {
             Ok(mut service_token) => {
                 match service_token.check_status() {
                     Ok(status) => {
+                        let status: harry_control_api::server::ServiceStatus = status;
                         log::info!("Server status on start: {:?}", status);
                     }
                     Err(e) => {

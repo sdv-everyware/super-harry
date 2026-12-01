@@ -20,6 +20,8 @@
 pub mod approx;
 /// Defines customizers for UI values.
 pub mod customizers;
+/// Defines the IVI UI model.
+pub mod ivi_model;
 /// Defines the UI model.
 pub mod model;
 /// Defines the UI presenter.

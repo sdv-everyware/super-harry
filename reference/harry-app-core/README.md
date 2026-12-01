@@ -74,6 +74,32 @@ platform-specific interactions handled by other crates.
 
 - **`test_log` Module**: Provides utilities for logging during tests.
 
+## Debug Panel & Interactive Development Controls
+
+The High Availability Renderer (HAR) includes an interactive Debug Panel for on-screen inspection, telltale state manipulation, theme switching, and safety monitor visualization.
+
+### Key Features & Controls
+
+1. **Interactive Debug Panel UI**:
+   - **Tabs**: Switch between **Theme** controls and **Safety Monitor** diagnostics tabs.
+   - **Debug Mode Toggle**: Programmatically toggle debug mode on/off to display element boundaries and layout metadata.
+   - **Safety Monitor Outlines**: Toggle rendering of safety monitor bounding boxes and verification outlines.
+   - **Theme & Variant Controls**: Directly toggle active themes (Light/Dark) and UI layout variants (Retro, Modern, Compact, Thin).
+
+2. **Telltale Controls & Long-Press Buggy Relocation**:
+   - **Telltale Buttons**: On-screen buttons allow toggling individual telltales (e.g. Lowbeam, Hibeam, Seatbelt, Low Tire Pressure, ABS, Airbag, Brake, Traction, Fog Lights, Park Lights).
+   - **Long-Press Relocation**: Long-pressing (&ge; 1 second) any telltale button automatically moves the interactive "buggy" vehicle indicator to the bounding box of that telltale.
+   - **Short Tap**: Short tapping (&lt; 1 second) toggles the telltale state without relocating the buggy.
+
+3. **"Ignore Incoming Vehicle Data" Mode**:
+   - **Functionality**: When enabled via the Debug Panel toggle button, HAR ignores incoming vehicle data streams (speed, gear, telltales) from external HALs, retaining manual Debug Panel overrides for isolated testing.
+   - **Local Action Flow**: The on-screen Debug Panel button dispatches `CustomActions::ToggleIgnoreVehicleData` directly within HAR (`touch_handler.rs`), operating completely in-process without requiring network or gRPC calls.
+
+4. **CLI Remote Control (`harry_rpc_client`)**:
+   - The `harry_rpc_client` utility supports sending debug commands remotely:
+     - Move buggy by coordinates: `harry_rpc_client move-buggy --x 150.0 --y 250.0`
+     - Move buggy to telltale by name: `harry_rpc_client move-buggy --name telltale/lowbeam`
+
 ## Features
 
 - `health-monitoring`: Enables audio health monitoring features.

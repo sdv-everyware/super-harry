@@ -1,0 +1,53 @@
+#!/bin/bash
+
+# Mock pkg-config wrapper for minimal CI environments.
+# Returns standard link flags for wayland and gbm libraries to bypass pkg-config lookup panics.
+
+has_libs=false
+has_cflags=false
+libraries=()
+
+for arg in "$@"; do
+  case "$arg" in
+    --libs)
+      has_libs=true
+      ;;
+    --cflags)
+      has_cflags=true
+      ;;
+    --*)
+      # Ignore other options
+      ;;
+    wayland-client|wayland-egl|wayland-cursor|wayland-server|gbm)
+      libraries+=("$arg")
+      ;;
+  esac
+done
+
+if [ ${#libraries[@]} -eq 0 ]; then
+  exit 1
+fi
+
+if [[ "$has_libs" = "false" && "$has_cflags" = "false" ]]; then
+  has_libs="true"
+  has_cflags="true"
+fi
+
+outputs=()
+if [[ "$has_libs" = "true" ]]; then
+  for lib in "${libraries[@]}"; do
+    if [[ "$lib" = "gbm" ]]; then
+      # Return the absolute path to the prebuilt gbm library in the android tree
+      if [[ -n "$ANDROID_BUILD_TOP" ]]; then
+        outputs+=("-L${ANDROID_BUILD_TOP}/prebuilts/android-emulator/linux-x86_64/lib64/gles_llvmpipe" "-lgbm")
+      else
+        outputs+=("-lgbm")
+      fi
+    else
+      outputs+=("-l${lib}")
+    fi
+  done
+fi
+
+echo "${outputs[*]}"
+exit 0

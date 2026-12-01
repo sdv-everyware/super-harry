@@ -24,13 +24,16 @@ rust_defaults {
     cargo_pkg_version: "0.1.0",
     srcs: ["src/lib.rs"],
     edition: "2021",
-    rustlibs: ["liblog_rust"],
+    rustlibs: [
+        "liblog_rust",
+        "libhar_graphics_types",
+        "libhar_types",
+    ],
     apex_available: [
         "//apex_available:platform",
         "//apex_available:anyapex",
     ],
     product_available: true,
-    vendor_available: true,
     host_supported: true,
     min_sdk_version: "29",
     visibility: [
@@ -59,7 +62,10 @@ rust_test {
     rustlibs: [
         "libharry_animation",
     ],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     auto_gen_config: true,
     arch: {
         riscv64: {

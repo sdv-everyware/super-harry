@@ -168,8 +168,16 @@ impl<S: DataCallback + Send + Sync + Clone + 'static> DriverUiService for Driver
         req: grpc::DesignTokenUpdateRequest,
         sink: ::grpcio::UnarySink<grpc::DesignTokenUpdateResponse>,
     ) {
-        let har_request =
-            har::DesignTokenUpdateRequest { theme: req.theme, variable_mode: req.variable_mode };
+        let color_tokens = req
+            .color_tokens
+            .into_iter()
+            .map(|(k, v)| (k, har::Color { r: v.r, g: v.g, b: v.b, a: v.a }))
+            .collect();
+        let har_request = har::DesignTokenUpdateRequest {
+            theme: req.theme,
+            variable_mode: req.variable_mode,
+            color_tokens,
+        };
         match self.service.design_token_update(har_request) {
             Ok(_) => {
                 sink.success(grpc::DesignTokenUpdateResponse::new());
@@ -211,8 +219,15 @@ impl<S: DataCallback + Send + Sync + Clone + 'static> DriverUiService for Driver
         req: grpc::ChangeVariantRequest,
         sink: ::grpcio::UnarySink<grpc::ChangeVariantResponse>,
     ) {
-        let har_request =
-            har::ChangeVariantRequest { node_id: req.node_id, variant_spec: req.variant_spec };
+        let har_request = har::ChangeVariantRequest {
+            node_id: req.node_id,
+            variant_spec: req.variant_spec,
+            animation_name: if req.animation_name.is_empty() {
+                None
+            } else {
+                Some(req.animation_name)
+            },
+        };
         match self.service.change_variant(har_request) {
             Ok(response) => {
                 let mut grpc_response = grpc::ChangeVariantResponse::new();

@@ -18,4 +18,5 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+harry-control-api = { workspace = true }
 har-platform-api = { workspace = true }

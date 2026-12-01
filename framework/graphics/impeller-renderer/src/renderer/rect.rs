@@ -17,6 +17,7 @@
 use crate::renderer::paints::to_bg_paint;
 use crate::renderer::paints::to_box_shadow_paint;
 use crate::renderer::paints::to_stroke_paint;
+use crate::renderer::path::draw_vector_background;
 use crate::renderer::resources::Resources;
 use impeller::DisplayListBuilder;
 use impeller::ImpellerClipOperation;
@@ -25,6 +26,7 @@ use impeller::ImpellerPoint;
 use impeller::ImpellerRect;
 use impeller::ImpellerRoundingRadii;
 use impeller::Paint;
+use squoosh::drawable::style::Background;
 use squoosh::drawable::style::BoxShadow;
 use squoosh::drawable::style::StrokeAlign;
 use squoosh::drawable::style::StrokeWeight;
@@ -49,6 +51,15 @@ pub fn render_rect(
 
     // Render background fill(s). The bounds of the rect describe the fill area exactly.
     for bg in &style.background {
+        if let Background::Image { key, .. } = bg {
+            if let Some(vector_image) = resources.get_vector_image(key) {
+                dlb.save();
+                dlb.clip_rect(rect, ImpellerClipOperation::kImpellerClipOperationIntersect);
+                draw_vector_background(dlb, resources, rect, &vector_image, style.opacity);
+                dlb.restore();
+                continue;
+            }
+        }
         if let Some(paint) = to_bg_paint(bg, rect, resources, blend_mode, style.opacity) {
             dlb.save();
             dlb.draw_rect(rect, &paint);
@@ -61,6 +72,20 @@ pub fn render_rect(
 
     // Draw the rectangle's strokes (if any).
     for stroke in &style.stroke.strokes {
+        if let Background::Image { key, .. } = stroke {
+            if let Some(vector_image) = resources.get_vector_image(key) {
+                let b_outer =
+                    get_outer_border(rect, &style.stroke.stroke_weight, &style.stroke.stroke_align);
+                let b_inner =
+                    get_inner_border(rect, &style.stroke.stroke_weight, &style.stroke.stroke_align);
+                dlb.save();
+                dlb.clip_rect(&b_outer, ImpellerClipOperation::kImpellerClipOperationIntersect);
+                dlb.clip_rect(&b_inner, ImpellerClipOperation::kImpellerClipOperationDifference);
+                draw_vector_background(dlb, resources, rect, &vector_image, style.opacity);
+                dlb.restore();
+                continue;
+            }
+        }
         if let Some(mut paint) =
             to_stroke_paint(&style.stroke, stroke, rect, resources, blend_mode, style.opacity)
         {

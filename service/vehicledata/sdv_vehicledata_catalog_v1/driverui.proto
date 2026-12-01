@@ -18,7 +18,7 @@ option java_multiple_files = true;
 option java_package = "com.google.displaysafety.harry";
 option java_outer_classname = "HarryProto";
 
-package com.sdv.google.display_safety;
+package com.google.sdv.display_safety;
 
 // Heartbeat request.
 message HeartbeatRequest {
@@ -84,6 +84,13 @@ message DocumentUpdatedResponse {
   Status status = 1;
 }
 
+message Color {
+  uint32 r = 1;
+  uint32 g = 2;
+  uint32 b = 3;
+  uint32 a = 4;
+}
+
 // Request for Harry to change used design tokens.
 message DesignTokenUpdateRequest {
 
@@ -92,6 +99,9 @@ message DesignTokenUpdateRequest {
 
   // Variable Mode (e.g. Light / Dark Mode)
   string variable_mode = 2;
+
+  // Color tokens map.
+  map<string, Color> color_tokens = 3;
 }
 
 // Response to DesignTokenUpdateRequest.
@@ -146,6 +156,7 @@ message HarryResponse {
 message ChangeVariantRequest {
   string node_id = 1;
   string variant_spec = 2;
+  string animation_name = 3;
 }
 
 message ChangeVariantResponse {

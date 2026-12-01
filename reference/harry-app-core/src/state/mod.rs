@@ -24,7 +24,6 @@ pub mod app_state;
 pub mod side_effects;
 
 /// Defines the state of the ego car.
-#[cfg(feature = "ego-car")]
 pub mod ego_car;
 /// Locally-defined themes.
 pub mod themes;

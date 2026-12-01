@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-use har_platform_api::vehicle_data::{vehicle_data_new, VehicleData, VehicleDataType};
 use std::f32::consts::PI;
 
 //use crate::{car_ui::CarVizObjectType, hooks::use_animation_timer, ComponentInstance, ToolkitView};
@@ -81,9 +80,9 @@ fn set_speed(speed: Speed, time_elapsed: f32, vehicle_state: &mut VehicleState) 
 
 const OPEN_DOOR_DUR: f32 = 2.0;
 const DRIVE_RAIL_ON: f32 = OPEN_DOOR_DUR + 3.0;
-const BULB_CHECK_DUR: f32 = 1.5;
+const BULB_CHECK_DUR: f32 = 5.0;
 const START_REVERSING: f32 = 10.0;
-const REVERSING_DUR: f32 = 10.0;
+const REVERSING_DUR: f32 = 5.0;
 const PASSENGER_FASTENED: f32 = 12.0;
 const START_DRIVING: f32 = START_REVERSING + REVERSING_DUR;
 const SPEED_LIMIT_KNOWN: f32 = START_DRIVING + 1.0;
@@ -103,6 +102,38 @@ const LANE_CHANGE_EXPAND_DUR: f32 = 1.5; // expand the lane highlight to the adj
 const LANE_CHANGE_WAIT: f32 = 6.0; // wait for the truck to move on.
 const LANE_CHANGE_DUR: f32 = 12.0;
 
+/// Calculate simulated engine RPM based on speed and gear
+fn compute_simulated_rpm(speed: f32, gear: ShiftState) -> u32 {
+    match gear {
+        ShiftState::P | ShiftState::N => {
+            // When parked, idle at 800 RPM
+            800
+        }
+        ShiftState::R => {
+            // Reversing: linear ramp from 800 to 2200 RPM
+            (800.0 + speed * 400.0) as u32
+        }
+        ShiftState::D => {
+            // Driving: simulate gear shifts based on speed!
+            let speed_mph = speed;
+            if speed_mph < 15.0 {
+                // 1st Gear: 800 -> 3050 RPM
+                (800.0 + speed_mph * 150.0) as u32
+            } else if speed_mph < 30.0 {
+                // 2nd Gear: 1000 -> 2800 RPM
+                (1000.0 + (speed_mph - 15.0) * 120.0) as u32
+            } else if speed_mph < 45.0 {
+                // 3rd Gear: 1200 -> 2550 RPM
+                (1200.0 + (speed_mph - 30.0) * 90.0) as u32
+            } else {
+                // 4th Gear: 1500 -> 3250 RPM
+                (1500.0 + (speed_mph - 45.0) * 50.0) as u32
+            }
+        }
+        _ => 800,
+    }
+}
+
 /// Run through a demo routine that performs a sample drive by manipulating VehicleData.
 pub fn get_vehicle_state(
     uptime: f32,
@@ -119,7 +150,7 @@ pub fn get_vehicle_state(
     //vehicle_state.drive_unit_power_state = DriveUnitPowerState::Off;
     vehicle_state.shift_state = ShiftState::P;
     vehicle_state.state_of_charge = 75.0;
-    vehicle_state.range = Distance::Kilometers(315.0);
+    vehicle_state.range = Distance::Kilometers(315.0 - (time * 0.1));
     vehicle_state.vehicle_speed = Speed::Mph(0.0);
     vehicle_state.road_scene.road_lanes.line_offset = 0.0;
     vehicle_state.display_settings.range_units = RangeUnits::Distance;
@@ -201,7 +232,11 @@ pub fn get_vehicle_state(
     }
 
     if time > SPEED_LIMIT_KNOWN {
-        vehicle_state.speed_limit = SpeedLimit::US(Speed::Mph(65.0));
+        if (time % 20.0) < 10.0 {
+            vehicle_state.speed_limit = SpeedLimit::US(Speed::Mph(65.0));
+        } else {
+            vehicle_state.speed_limit = SpeedLimit::US(Speed::Mph(80.0));
+        }
     }
 
     let passing_car_amount_fn = |t| ((t - 18.0) % 11.0) / 11.0;
@@ -492,6 +527,9 @@ pub fn get_vehicle_state(
             heading: rad2deg(carpool_marker_heading),
         });
     }
+
+    vehicle_state.engine_rpm =
+        compute_simulated_rpm(vehicle_state.vehicle_speed.as_mph(), vehicle_state.shift_state);
 
     vehicle_state
 }

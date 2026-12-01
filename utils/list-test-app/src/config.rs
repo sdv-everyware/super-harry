@@ -55,7 +55,8 @@ pub fn get_display_config() -> Vec<Display> {
         root_node_id: "root/display_1".to_string(),
         display_params: {
             let mut display_params = HashMap::new();
-            display_params.insert("interface_id".to_string(), 1.to_string());
+            display_params.insert("connector_interface".to_string(), "Virtual".to_string());
+            display_params.insert("interface_id".to_string(), "1".to_string());
             display_params.insert("use_exact_size".to_string(), false.to_string());
             display_params.insert("use_preferred_mode".to_string(), false.to_string());
             display_params.insert("color_format".to_string(), ColorFormat::ABGR8888.to_string());

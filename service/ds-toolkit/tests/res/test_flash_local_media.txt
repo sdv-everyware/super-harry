@@ -1,2 +1,2 @@
-Using default build path: /top/out/target/product/sdv_har_arm64 for SDV_MEDIA to flash on 1.2.3.4
-Executing: /top/vendor/google/auto/qnx-tooling/flash/flash_new.py --ip 1.2.3.4 --config sdv_8255/sdv-media-har-dual.json --android /top/out/target/product/sdv_har_arm64 --kernel /top/out/target/product/sdv_har_arm64/kernel --ramdisk --unzip /tmp/aaos-build --purge-var-log --no-backup --host-trace
+Using default build path: /top/out/target/product/aosp_cf_arm64_sdv_media for SDV_MEDIA to flash on 1.2.3.4
+Executing: /top/vendor/google/auto/qnx-tooling/flash/flash.py --ip 1.2.3.4 --config sdv_8255/sdv-media-har-dual.json --android /top/out/target/product/aosp_cf_arm64_sdv_media --kernel /top/out/target/product/aosp_cf_arm64_sdv_media/kernel --ramdisk --purge-var-log --no-backup

@@ -15,7 +15,7 @@
  */
 
 use crate::common::GrpcProxyServerToken;
-use com_sdv_google_display_safety_driver_ui_service_rpc as driverui_rpc;
+use com_google_sdv_display_safety_driver_ui_service_rpc as driverui_rpc;
 use futures_util::FutureExt;
 use futures_util::TryFutureExt;
 use grpcio::ChannelBuilder;
@@ -236,9 +236,17 @@ impl driverui_rpc::Interface for DriverUiSdvRpcProxy {
         _caller_id: sdv::comms::id::ServiceFqin,
         request: &catalog::DesignTokenUpdateRequest,
     ) -> sdv::status::SdvResult<catalog::DesignTokenUpdateResponse> {
+        let color_tokens = request
+            .color_tokens
+            .iter()
+            .map(|(k, v)| {
+                (k.clone(), Color { r: v.r, g: v.g, b: v.b, a: v.a, ..Default::default() })
+            })
+            .collect();
         match self.rpc_client.design_token_update(&DesignTokenUpdateRequest {
             theme: request.theme.clone(),
             variable_mode: request.variable_mode.clone(),
+            color_tokens,
             ..Default::default()
         }) {
             Ok(_response) => Ok(catalog::DesignTokenUpdateResponse { ..Default::default() }),
@@ -272,9 +280,14 @@ impl driverui_rpc::Interface for DriverUiSdvRpcProxy {
         _caller_id: sdv::comms::id::ServiceFqin,
         request: &catalog::ChangeVariantRequest,
     ) -> sdv::status::SdvResult<catalog::ChangeVariantResponse> {
+        info!(
+            "Received ChangeVariant for node: {}, variant: {:?}, animation: {:?}",
+            request.node_id, request.variant_spec, request.animation_name
+        );
         match self.rpc_client.change_variant(&ChangeVariantRequest {
             node_id: request.node_id.clone(),
             variant_spec: request.variant_spec.clone(),
+            animation_name: request.animation_name.clone(),
             ..Default::default()
         }) {
             Ok(_response) => Ok(catalog::ChangeVariantResponse {

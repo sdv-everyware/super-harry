@@ -13,12 +13,12 @@
 # limitations under the License.
 
 # Defines file types within the APEX.
-(/.*)?                                                  u:object_r:vendor_file:s0
-/bin/harry                                              u:object_r:vendor_harplatform_exec:s0
+(/.*)?                                                  u:object_r:system_file:s0
+/bin/harry                                              u:object_r:harplatform_exec:s0
 #TODO b/455691754 toolchain binaries should ultimately reside elsewhere than this APEX.
-/bin/har_design_compiler                                u:object_r:vendor_harplatform_exec:s0
-/bin/har_safety_monitor                                 u:object_r:vendor_harplatform_exec:s0
-/bin/ffmpeg                                             u:object_r:vendor_harplatform_exec:s0
-/lib(64)?(/.*)?                                         u:object_r:vendor_harplatform_lib_file:s0
-/etc/com.google.display_safety.har.init_data_folder.sh  u:object_r:vendor_harplatform_exec:s0
-/etc/com.google.display_safety.har.init.rc              u:object_r:vendor_configs_file:s0
+/bin/har_design_compiler                                u:object_r:harplatform_exec:s0
+/bin/har_safety_monitor                                 u:object_r:harplatform_exec:s0
+/bin/ffmpeg                                             u:object_r:harplatform_exec:s0
+/lib(64)?(/.*)?                                         u:object_r:harplatform_lib_file:s0
+/bin/com.google.sdv.display_safety.har.init_data_folder_apex.sh  u:object_r:harplatform_exec:s0
+/etc/com.google.sdv.display_safety.har.init.rc              u:object_r:system_file:s0

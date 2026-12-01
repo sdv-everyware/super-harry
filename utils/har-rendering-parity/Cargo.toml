@@ -19,13 +19,27 @@ edition = "2021"
 build = "build.rs"
 
 [[bin]]
-name = "rendering-parity-debugger"
-path = "src/debugger/rendering-parity-debugger.rs"
+name = "debugger"
+path = "src/debugger/debugger.rs"
+
+[[bin]]
+name = "test_data_sync"
+path = "src/test_data_sync.rs"
+
+[[bin]]
+name = "har-rendering-parity"
+path = "src/main.rs"
 
 [[test]]
-name = "rendering-parity-tests"
-path = "tests/run_all_tests.rs"
+name = "parity_tests"
+path = "tests/parity_tests.rs"
 required-features = ["headless"]
+
+[[test]]
+name = "svg_parity_tests"
+path = "tests/svg_parity_tests.rs"
+required-features = ["headless"]
+
 
 [features]
 default = []
@@ -36,14 +50,18 @@ headless = ["dep:har-looper-headless", "har-looper-headless/headless", "impeller
 [dependencies]
 clap = { workspace = true, features = ["derive", "env"]}
 chrono = { workspace = true }
+libc = "0.2"
 customizations = { workspace = true }
 display_list = { workspace = true }
-figma_import = { workspace = true }
-glutin = { workspace = true, default-features = false, features = ["x11", "wayland", "egl"] }
-glutin-winit = { workspace = true, features = ["x11", "wayland", "egl"], default-features = false }
+dc_figma_import = { workspace = true }
+dc_bundle = { workspace = true }
+glutin = { version = "0.32.0", default-features = false, features = ["x11", "wayland", "egl"] }
+glutin-winit = { version = "0.5.0", features = ["x11", "wayland", "egl"], default-features = false }
 har-platform-api = { workspace = true }
 har-platform-linux = { workspace = true }
+har-types = { workspace = true }
 harry = { workspace = true }
+
 harry-animation = { workspace = true }
 har-ui-model-derive = { workspace = true }
 image = { workspace = true , default-features = false, features = ["png"] }
@@ -55,9 +73,17 @@ serde_json = { workspace = true }
 simple_logger = { workspace = true }
 squoosh = { workspace = true }
 ureq = { workspace = true }
-winit = { workspace = true, default-features = false, features = ["x11", "wayland", "mint"] }
+winit = { version = "0.30.0", default-features = false, features = ["x11", "wayland", "mint"] }
 harry-app-platform-specific = { workspace = true, optional = true }
 har-looper-headless = { workspace = true, optional = true }
+image-compare = "0.5.0"
+resvg = "0.43.0"
+tiny-skia = "0.11.4"
+tempfile = { workspace = true }
+har-svg = { workspace = true }
+har-graphics-types = { workspace = true }
+
+
 
 # html report generation
 tera = { workspace = true }
@@ -65,8 +91,9 @@ tera = { workspace = true }
 [build-dependencies]
 serde_json = { workspace = true }
 url = { workspace = true }
-# Note: figma_import is required to make sure content is checked out before build script runs.
-figma_import = { workspace = true }
+# Note: dc_figma_import is required to make sure content is checked out before build script runs.
+dc_figma_import = { workspace = true }
 
 [dev-dependencies]
 once_cell = { workspace = true }
+tempfile = { workspace = true }

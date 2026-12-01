@@ -18,8 +18,8 @@ use crate::error::Error;
 use crate::renderer::utils::squoosh_rect_2_impeller;
 use display_list::DisplayListAppearance;
 use har_platform_api::graphics::FontInfo;
+use har_platform_api::looper::TextMeasurement;
 use impeller::TypographyContext;
-use squoosh::drawable::bounds::Size;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -95,11 +95,11 @@ impl EntryMeasuringContext {
         Ok(fonts.clone())
     }
 
-    /// Measures the expected rendered area for a given DisplayListAppearance.
+    /// Measures the expected rendered area and baseline depth for a given DisplayListAppearance.
     pub fn measure_appearance(
         &self,
         appearance: &DisplayListAppearance,
-    ) -> Result<Option<Size>, Error> {
+    ) -> Result<Option<TextMeasurement>, Error> {
         match appearance {
             DisplayListAppearance::Text { text, style, area } => {
                 log::trace!("Measuring text '{}':", text);
@@ -120,7 +120,7 @@ impl EntryMeasuringContext {
                     self.typography_context.lock().map_err(|e| Error::Msg(format!("{:?}", e)))?;
                 Ok(crate::renderer::text::measure_styled_text(
                     &context,
-                    text,
+                    text.as_ref(),
                     style,
                     &squoosh_rect_2_impeller(area),
                 ))
@@ -133,18 +133,17 @@ impl EntryMeasuringContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use har_platform_api::graphics::FontInfo;
+
+    const TEST_FONT_DATA: &[u8] = include_bytes!(
+        "../../../../../\
+        service/harry-prebuilt/data/assets/common/localization/fonts/inter_regular.otf"
+    );
 
     #[test]
     fn test_entry_measuring_context_new() {
-        // This test attempts to create a new context.
-        // If TypographyContext::new() relies on libraries not present in the test environment,
-        // this test might fail or crash.
-        // However, we need to try it to know.
+        // Tests whether it's possible to create a TypographyContext on this platform.
         let context = EntryMeasuringContext::new();
-        // We expect it to succeed or fail with a Result, but here it returns Result<Self, Error>.
-        // Wait, TypographyContext::new() in the code seems to return the instance directly,
-        // wrapped in Mutex/Arc.
-        // Let's assert it is Ok.
         assert!(context.is_ok());
     }
 
@@ -164,7 +163,90 @@ mod tests {
             rect: Rect::new(0.0, 0.0, 10.0, 10.0),
             style: Default::default(),
         };
-        // Rect appearance should return None as it doesn't need text measurement
+
+        // Rect appearance should return None as it doesn't need text measurement.
         assert!(context.measure_appearance(&appearance).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_measure_appearance_text() {
+        use display_list::DisplayListAppearance;
+        use squoosh::drawable::bounds::Rect;
+        let mut context = EntryMeasuringContext::new().unwrap();
+
+        let font_info = FontInfo { family: "Inter".to_string(), weight: 400, size_points: 24 };
+        // SAFETY: TEST_FONT_DATA contains valid OpenType font data embedded at
+        // compile time via include_bytes!.
+        unsafe {
+            context.load_font(vec![font_info], TEST_FONT_DATA).unwrap();
+        }
+
+        let style = squoosh::drawable::style::Style {
+            opacity: 1.0,
+            font_size: 24.0,
+            font_family: Some("Inter".to_string()),
+            ..Default::default()
+        };
+
+        let appearance = DisplayListAppearance::Text {
+            text: "Hello, World!".into(),
+            style,
+            area: Rect::new(0.0, 0.0, 500.0, 100.0),
+        };
+
+        let measurement = context.measure_appearance(&appearance).unwrap();
+        assert!(measurement.is_some());
+        let measurement = measurement.unwrap();
+
+        assert!(measurement.size.width > 0.0);
+        assert!(measurement.size.height > 0.0);
+        assert!(measurement.baseline > 0.0);
+    }
+
+    #[test]
+    fn test_measure_appearance_styled_text() {
+        use display_list::DisplayListAppearance;
+        use display_list::StyledTextRunRef;
+        use squoosh::drawable::bounds::Rect;
+        use squoosh::drawable::style::Background;
+        use squoosh::drawable::text::{FontStyle, LineHeight, TextDecoration, TextStyle};
+        let mut context = EntryMeasuringContext::new().unwrap();
+
+        let font_info = FontInfo { family: "Inter".to_string(), weight: 400, size_points: 24 };
+        // SAFETY: TEST_FONT_DATA contains valid OpenType font data embedded at
+        // compile time via include_bytes!.
+        unsafe {
+            context.load_font(vec![font_info], TEST_FONT_DATA).unwrap();
+        }
+
+        let text_style = TextStyle {
+            text_color: Background::None,
+            font_size: 24.0,
+            font_family: Some("Inter".to_string()),
+            font_weight: 400.0,
+            font_style: FontStyle::Normal,
+            letter_spacing: 0.0,
+            line_height: LineHeight::Percent(1.0),
+            text_decoration: TextDecoration::None,
+        };
+
+        let style = squoosh::drawable::style::Style { opacity: 1.0, ..Default::default() };
+
+        let appearance = DisplayListAppearance::StyledText {
+            text: std::borrow::Cow::Owned(vec![
+                StyledTextRunRef { text: "Hello ".into(), style: text_style.clone() },
+                StyledTextRunRef { text: "World!".into(), style: text_style },
+            ]),
+            style,
+            area: Rect::new(0.0, 0.0, 500.0, 100.0),
+        };
+
+        let measurement = context.measure_appearance(&appearance).unwrap();
+        assert!(measurement.is_some());
+        let measurement = measurement.unwrap();
+
+        assert!(measurement.size.width > 0.0);
+        assert!(measurement.size.height > 0.0);
+        assert!(measurement.baseline > 0.0);
     }
 }

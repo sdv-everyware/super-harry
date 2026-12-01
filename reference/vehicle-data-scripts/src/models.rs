@@ -820,6 +820,7 @@ pub struct VehicleState {
     pub road_scene: RoadScene,
     pub blindspots: Blindspots,
     pub clock_time: ClockTime,
+    pub engine_rpm: u32,
 }
 impl Default for VehicleState {
     fn default() -> VehicleState {
@@ -857,6 +858,7 @@ impl Default for VehicleState {
             road_scene: RoadScene::default(),
             blindspots: Blindspots::default(),
             clock_time: ClockTime::default(),
+            engine_rpm: 0,
         }
     }
 }

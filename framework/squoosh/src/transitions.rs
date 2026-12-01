@@ -14,10 +14,11 @@
  * limitations under the License.
  */
 
-use crate::drawable::bounds::Size;
+use crate::drawable::bounds::{Rect, Size};
 use crate::drawable::shape::Shape;
 use crate::drawable::style::Background;
 use crate::drawable::style::Stroke;
+use crate::interpolator::view_params_interpolator::ViewParamsInterpolator;
 use crate::transform::DecomposedMatrix2D;
 use crate::view_params::SquooshViewParams;
 use crate::SquooshAnimation;
@@ -32,9 +33,16 @@ pub fn create_transition_animation(
     from_layout_params: SquooshViewParams,
     to_layout_params: SquooshViewParams,
     animation_spec: AnimationSpec,
+    node_name: String,
 ) -> SquooshAnimation {
     let start_time = animation_spec.calculate_start_time(now);
-    let mut animation = AnimatedValue::with_interpolator(from_layout_params, Default::default());
+
+    let mut interpolator = ViewParamsInterpolator::default();
+    if let Some(lookup) = &animation_spec.custom_timeline {
+        interpolator.node_timelines = lookup.get_for_node(&node_name);
+    }
+
+    let mut animation = AnimatedValue::with_interpolator(from_layout_params, interpolator);
     animation.animate_to(start_time, to_layout_params, animation_spec.animation);
     animation
 }
@@ -47,6 +55,8 @@ pub struct FadeInAnimationParams<'a> {
     pub animation_spec: AnimationSpec,
     /// The target opacity value for the fade-in (typically 1.0).
     pub target_opacity: f32,
+    /// Optional target bounds to apply at the end of the animation.
+    pub target_bounds: Option<Rect>,
     /// Optional target background(s) to apply at the end of the animation.
     pub target_background: Option<&'a Vec<Background>>,
     /// Optional target stroke style to apply at the end of the animation.
@@ -57,29 +67,49 @@ pub struct FadeInAnimationParams<'a> {
     pub target_size: Option<&'a Size>,
     /// Optional target transform to apply at the end of the animation.
     pub target_transform: Option<&'a DecomposedMatrix2D>,
+
+    /// The name of the node this animation applies to.
+    pub node_name: String,
 }
 
-/// Creates a fade-in animation, primarily animating the opacity from 0.0 to a target value.
-/// Other visual properties can also be set to their target state at the end of the animation.
+/// Creates a fade-in animation for a view, starting from 0 opacity.
 pub fn create_fade_in_animation(params: FadeInAnimationParams) -> SquooshAnimation {
-    // Fade in always start from zero opacity.
+    let mut interpolator = ViewParamsInterpolator::default();
+    let mut start_opacity = 0f32;
+    let mut has_bounds_timeline = false;
+    if let Some(lookup) = &params.animation_spec.custom_timeline {
+        let node_tl = lookup.get_for_node(&params.node_name);
+        if let Some(ref tl) = node_tl {
+            if tl.get(&dc_squoosh_animation::AnimatableProperty::Opacity).is_none() {
+                start_opacity = params.target_opacity;
+            }
+            has_bounds_timeline = tl.get(&dc_squoosh_animation::AnimatableProperty::X).is_some()
+                || tl.get(&dc_squoosh_animation::AnimatableProperty::Y).is_some()
+                || tl.get(&dc_squoosh_animation::AnimatableProperty::Width).is_some()
+                || tl.get(&dc_squoosh_animation::AnimatableProperty::Height).is_some();
+        }
+        interpolator.node_timelines = node_tl;
+    }
+
+    let bounds_param = if has_bounds_timeline { params.target_bounds } else { None };
+
     let mut animation = AnimatedValue::with_interpolator(
         SquooshViewParams::new(
-            None,
-            None,
-            None,
-            Some(0f32),
+            bounds_param,
+            params.target_size.cloned(),
+            params.target_transform.cloned(),
+            Some(start_opacity),
             params.target_background.cloned(),
             params.target_stroke.cloned(),
             params.target_shape.cloned(),
         ),
-        Default::default(),
+        interpolator,
     );
     let start_time = params.animation_spec.calculate_start_time(params.now);
     animation.animate_to(
         start_time,
         SquooshViewParams::new(
-            None,
+            bounds_param,
             params.target_size.cloned(),
             params.target_transform.cloned(),
             Some(params.target_opacity),
@@ -98,7 +128,7 @@ mod tests {
     use crate::view_params::SquooshViewParams;
     use customizations::AnimationSpec;
     use harry_animation::animations::Animations;
-    use harry_animation::api::RepeatType;
+    use harry_animation::api::{Animator, RepeatType};
     use harry_animation::smooth_animation::{Easing, SmoothAnimation};
     use std::time::{Duration, Instant};
 
@@ -118,10 +148,16 @@ mod tests {
             initial_delay: Some(Duration::from_millis(0)),
             animation: animation_impl,
             interrupt_type: None,
+            custom_timeline: None,
         };
 
-        let _animation =
-            create_transition_animation(now, from_params.clone(), to_params.clone(), spec);
+        let _animation = create_transition_animation(
+            now,
+            from_params.clone(),
+            to_params.clone(),
+            spec,
+            "test_node".to_string(),
+        );
     }
 
     #[test]
@@ -133,20 +169,68 @@ mod tests {
             Easing::linear(),
         ));
 
-        let spec =
-            AnimationSpec { initial_delay: None, animation: animation_impl, interrupt_type: None };
+        let spec = AnimationSpec {
+            initial_delay: None,
+            animation: animation_impl,
+            interrupt_type: None,
+            custom_timeline: None,
+        };
 
         let params = FadeInAnimationParams {
             now,
             animation_spec: spec,
             target_opacity: 1.0,
+            target_bounds: None,
             target_background: None,
             target_stroke: None,
             target_shape: None,
             target_size: None,
             target_transform: None,
+
+            node_name: "test_node".to_string(),
         };
 
         let _animation = create_fade_in_animation(params);
+    }
+
+    #[test]
+    fn test_create_fade_in_animation_bounds() {
+        let now = Instant::now();
+        let animation_impl = Animations::Smooth(SmoothAnimation::new(
+            Duration::from_millis(200),
+            RepeatType::NoRepeat,
+            Easing::linear(),
+        ));
+
+        let spec = AnimationSpec {
+            initial_delay: None,
+            animation: animation_impl,
+            interrupt_type: None,
+            custom_timeline: None,
+        };
+
+        let params = FadeInAnimationParams {
+            now,
+            animation_spec: spec,
+            target_opacity: 1.0,
+            target_bounds: Some(Rect::new(0.0, 0.0, 100.0, 100.0)),
+            target_background: None,
+            target_stroke: None,
+            target_shape: None,
+            target_size: None,
+            target_transform: None,
+            node_name: "test_node".to_string(),
+        };
+
+        let mut animation = create_fade_in_animation(params);
+        assert!(
+            animation.get_value().bounds().is_none(),
+            "Without custom bounds timeline, start bounds should not be frozen"
+        );
+        animation.stop_animation(harry_animation::api::StopType::Complete);
+        assert!(
+            animation.get_value().bounds().is_none(),
+            "Without custom bounds timeline, end bounds should not be frozen"
+        );
     }
 }

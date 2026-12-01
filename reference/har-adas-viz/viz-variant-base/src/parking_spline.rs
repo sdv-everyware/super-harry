@@ -52,10 +52,13 @@ pub struct ParkingSpline {
     rear_sensors: Vec<Mat4>,
     current_front_sensor_values: Vec<f32>,
     current_rear_sensor_values: Vec<f32>,
+    front_snap_states: Vec<f32>,
+    rear_snap_states: Vec<f32>,
     pub(crate) geometry: RenderGeometry,
     shader: model::Shader,
     front_center: Vec2,
     rear_center: Vec2,
+    pulse_time: f32,
 }
 
 impl PartialEq for ParkingSpline {
@@ -64,6 +67,8 @@ impl PartialEq for ParkingSpline {
             && self.rear_sensors == other.rear_sensors
             && self.current_front_sensor_values == other.current_front_sensor_values
             && self.current_rear_sensor_values == other.current_rear_sensor_values
+            && self.front_snap_states == other.front_snap_states
+            && self.rear_snap_states == other.rear_snap_states
     }
 }
 
@@ -226,8 +231,18 @@ impl ParkingSpline {
         // Create the shader and geometry object for the spline.
         let v_shader = include_str!("shaders/parking_spline.vert");
         let f_shader = include_str!("shaders/parking_spline.frag");
-        let uniforms: Vec<model::Uniform> =
-            vec![model::Uniform::ModelMatrix, model::Uniform::ViewProjectionMatrix];
+        let uniforms: Vec<model::Uniform> = vec![
+            model::Uniform::ModelMatrix,
+            model::Uniform::ViewProjectionMatrix,
+            model::Uniform::UniformVec2("u_FrontPulseCenter".into(), [0.0, 0.0]),
+            model::Uniform::UniformFloat("u_FrontPulseRadius".into(), 0.0),
+            model::Uniform::UniformVec2("u_RearPulseCenter".into(), [0.0, 0.0]),
+            model::Uniform::UniformFloat("u_RearPulseRadius".into(), 0.0),
+            model::Uniform::UniformFloat("u_PulseBackDist".into(), 0.1),
+            model::Uniform::UniformFloat("u_PulseFrontDist".into(), 0.2),
+            model::Uniform::UniformFloat("u_PulsePeak".into(), 1.5),
+            model::Uniform::UniformFloat("u_PulseDip".into(), 0.2),
+        ];
         let mut s = DefaultHasher::new();
         v_shader.hash(&mut s);
         f_shader.hash(&mut s);
@@ -241,15 +256,21 @@ impl ParkingSpline {
             double_sided: true,
         };
         let geometry = renderer.load_geometry(&[], &[], &[], &[]);
+        let front_snap_states = vec![0.0; front_sensors.len().saturating_sub(1)];
+        let rear_snap_states = vec![0.0; rear_sensors.len().saturating_sub(1)];
+
         ParkingSpline {
             front_sensors,
             rear_sensors,
             current_front_sensor_values: Vec::new(),
             current_rear_sensor_values: Vec::new(),
+            front_snap_states,
+            rear_snap_states,
             geometry,
             shader,
             front_center,
             rear_center,
+            pulse_time: 0.0,
         }
     }
 
@@ -265,20 +286,21 @@ impl ParkingSpline {
         renderer: &mut Renderer,
         front_distances: &[f32],
         rear_distances: &[f32],
+        dt: f32,
     ) {
-        if *front_distances == self.current_front_sensor_values
-            && *rear_distances == self.current_rear_sensor_values
-        {
-            return;
-        }
+        self.pulse_time += dt;
         self.current_front_sensor_values = front_distances.to_vec();
         self.current_rear_sensor_values = rear_distances.to_vec();
 
-        struct SensorData {
-            center: Vec2,
-        }
-        let front_sensor_data = SensorData { center: self.front_center };
-        let rear_sensor_data = SensorData { center: self.rear_center };
+        let pulse_back_dist = 0.4;
+        let pulse_front_dist = 0.3;
+        let pulse_peak = 2.9;
+        let pulse_dip = 0.7;
+
+        let snap_threshold = 0.5;
+        let snap_join_speed = 20.0;
+        let snap_break_speed = 5.0;
+        let snap_opacity_power = 0.25;
 
         let mut geometry_vertices = Vec::new();
         let mut geometry_indices = Vec::new();
@@ -324,22 +346,26 @@ impl ParkingSpline {
         fn line_width(distance: f32, d_max: f32) -> f32 {
             let min_width = 0.03;
             let max_width = 0.12;
-            let threshold = 1.0; // Distance below which it hits max width
             if distance >= d_max {
                 min_width
-            } else if distance <= threshold {
-                max_width
             } else {
-                min_width
-                    + (max_width - min_width)
-                        * (1.0 - (distance - threshold) / (d_max - threshold).max(0.001))
+                // Smoothly interpolate from min_width at d_max to max_width at 0.0
+                let t = (d_max - distance) / d_max.max(0.001);
+                let t = t.clamp(0.0, 1.0);
+                min_width + (max_width - min_width) * t
             }
         }
 
-        for (sensors, distances, sensor_data) in &[
-            (&self.front_sensors, front_distances, front_sensor_data),
-            (&self.rear_sensors, rear_distances, rear_sensor_data),
-        ] {
+        let mut zones = [
+            (&self.front_sensors, front_distances, &mut self.front_snap_states, self.front_center),
+            (&self.rear_sensors, rear_distances, &mut self.rear_snap_states, self.rear_center),
+        ];
+
+        let mut r_pulses = [0.0, 0.0];
+        let pulse_period = 2.0; // seconds
+        let normalized_pulse_time = (self.pulse_time % pulse_period) / pulse_period;
+
+        for (z_idx, (sensors, distances, snap_states, center)) in zones.iter_mut().enumerate() {
             if sensors.len() < 2 || distances.is_empty() {
                 continue;
             }
@@ -370,13 +396,22 @@ impl ParkingSpline {
             }
 
             let mut r_circle = 0.0_f32;
+            let mut r_sensors_min = f32::MAX;
             for i in 0..sensors.len() {
                 let p_limit = origins[i] + dirs[i] * BUBBLE_MAX_DIST;
-                let r = (p_limit - sensor_data.center).length();
+                let r = (p_limit - *center).length();
                 if r > r_circle {
                     r_circle = r;
                 }
+                let r_s = (origins[i] - *center).length();
+                if r_s < r_sensors_min {
+                    r_sensors_min = r_s;
+                }
             }
+
+            let r_start = r_sensors_min - 2.0 * pulse_front_dist;
+            let r_end = r_circle + pulse_back_dist;
+            r_pulses[z_idx] = r_start + normalized_pulse_time * (r_end - r_start);
 
             let mut base_angles = vec![];
             let mut dmaxs = vec![];
@@ -384,11 +419,10 @@ impl ParkingSpline {
             let mut pys = vec![];
 
             for i in 0..sensors.len() {
-                let d_max = ray_circle_intersect(origins[i], dirs[i], sensor_data.center, r_circle)
+                let d_max = ray_circle_intersect(origins[i], dirs[i], *center, r_circle)
                     .unwrap_or(BUBBLE_MAX_DIST);
                 let limit_p = origins[i] + dirs[i] * d_max;
-                let mut theta =
-                    (limit_p.y - sensor_data.center.y).atan2(limit_p.x - sensor_data.center.x);
+                let mut theta = (limit_p.y - center.y).atan2(limit_p.x - center.x);
 
                 if i > 0 {
                     let prev = base_angles[i - 1];
@@ -409,6 +443,23 @@ impl ParkingSpline {
                 pys.push(dirs[i].y * push_in_mag);
             }
 
+            // Update snap states using intrusion difference
+            for i in 0..sensors.len() - 1 {
+                let dist_i = raw_ds[i];
+                let dist_next = raw_ds[i + 1];
+                let dmax_i = dmaxs[i];
+                let dmax_next = dmaxs[i + 1];
+
+                let intrusion_i = (dmax_i - dist_i).max(0.0);
+                let intrusion_next = (dmax_next - dist_next).max(0.0);
+
+                let target =
+                    if (intrusion_i - intrusion_next).abs() > snap_threshold { 1.0 } else { 0.0 };
+
+                let speed = if target == 0.0 { snap_join_speed } else { snap_break_speed };
+                snap_states[i] += (target - snap_states[i]) * (dt * speed).min(1.0);
+            }
+
             let n = sensors.len();
             let ts: Vec<f32> = (0..n).map(|i| i as f32).collect();
 
@@ -423,12 +474,31 @@ impl ParkingSpline {
                 dist: f32,
                 d_max: f32,
                 theta: f32,
+                opacity: f32,
             }
 
-            let steps_per_segment = 20;
+            let steps_per_segment = 40;
             let num_samples = (n - 1) * steps_per_segment + 1;
             let mut curve_points = Vec::with_capacity(num_samples);
 
+            let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let interp_and_snap = |t: f32,
+                                   x0: f32,
+                                   x1: f32,
+                                   y0: f32,
+                                   y1: f32,
+                                   m0: f32,
+                                   m1: f32,
+                                   y0_s: f32,
+                                   y1_s: f32,
+                                   m0_s: f32,
+                                   m1_s: f32,
+                                   snap: f32|
+             -> f32 {
+                let val_n = hermite_interp(t, x0, x1, y0, y1, m0, m1);
+                let val_s = hermite_interp(t, x0, x1, y0_s, y1_s, m0_s, m1_s);
+                val_n + (val_s - val_n) * snap
+            };
             for i in 0..num_samples {
                 let t_val = (i as f32) / (steps_per_segment as f32);
                 let mut idx = t_val.floor() as usize;
@@ -436,7 +506,66 @@ impl ParkingSpline {
                     idx = n - 2;
                 }
 
-                let theta = hermite_interp(
+                let snap = snap_states[idx];
+                let t_rel = t_val - ts[idx]; // 0.0 to 1.0
+
+                let mut opacity_multiplier = 1.0;
+
+                // Fade absolute ends
+                let end_fade_range = 0.5; // 0.5 segments
+                if t_val < end_fade_range {
+                    let f = t_val / end_fade_range;
+                    opacity_multiplier *= f.powf(1.5);
+                } else if t_val > (n as f32 - 1.0 - end_fade_range) {
+                    let f = (n as f32 - 1.0 - t_val) / end_fade_range;
+                    opacity_multiplier *= f.powf(1.5);
+                }
+
+                let snap_opacity = snap.powf(snap_opacity_power);
+                if t_rel < 0.5 {
+                    let f = t_rel / 0.5;
+                    opacity_multiplier *= lerp(1.0, (1.0 - f).powf(1.5), snap_opacity);
+                } else {
+                    let f = (t_rel - 0.5) / 0.5;
+                    opacity_multiplier *= lerp(1.0, f.powf(1.5), snap_opacity);
+                }
+
+                let (y0_s_theta, y1_s_theta, m0_s_theta, m1_s_theta) = if t_rel < 0.5 {
+                    (base_angles[idx], base_angles[idx] + m_theta[idx], m_theta[idx], m_theta[idx])
+                } else {
+                    (
+                        base_angles[idx + 1] - m_theta[idx + 1],
+                        base_angles[idx + 1],
+                        m_theta[idx + 1],
+                        m_theta[idx + 1],
+                    )
+                };
+
+                let (y0_s_px, y1_s_px, m0_s_px, m1_s_px) = if t_rel < 0.5 {
+                    (pxs[idx], pxs[idx], m_px[idx], 0.0)
+                } else {
+                    (pxs[idx + 1], pxs[idx + 1], 0.0, m_px[idx + 1])
+                };
+
+                let (y0_s_py, y1_s_py, m0_s_py, m1_s_py) = if t_rel < 0.5 {
+                    (pys[idx], pys[idx], m_py[idx], 0.0)
+                } else {
+                    (pys[idx + 1], pys[idx + 1], 0.0, m_py[idx + 1])
+                };
+
+                let (y0_s_d, y1_s_d, m0_s_d, m1_s_d) = if t_rel < 0.5 {
+                    (raw_ds[idx], raw_ds[idx], m_d[idx], 0.0)
+                } else {
+                    (raw_ds[idx + 1], raw_ds[idx + 1], 0.0, m_d[idx + 1])
+                };
+
+                let (y0_s_dmax, y1_s_dmax, m0_s_dmax, m1_s_dmax) = if t_rel < 0.5 {
+                    (dmaxs[idx], dmaxs[idx], m_dmax[idx], 0.0)
+                } else {
+                    (dmaxs[idx + 1], dmaxs[idx + 1], 0.0, m_dmax[idx + 1])
+                };
+
+                let theta = interp_and_snap(
                     t_val,
                     ts[idx],
                     ts[idx + 1],
@@ -444,8 +573,13 @@ impl ParkingSpline {
                     base_angles[idx + 1],
                     m_theta[idx],
                     m_theta[idx + 1],
+                    y0_s_theta,
+                    y1_s_theta,
+                    m0_s_theta,
+                    m1_s_theta,
+                    snap,
                 );
-                let px = hermite_interp(
+                let px = interp_and_snap(
                     t_val,
                     ts[idx],
                     ts[idx + 1],
@@ -453,8 +587,13 @@ impl ParkingSpline {
                     pxs[idx + 1],
                     m_px[idx],
                     m_px[idx + 1],
+                    y0_s_px,
+                    y1_s_px,
+                    m0_s_px,
+                    m1_s_px,
+                    snap,
                 );
-                let py = hermite_interp(
+                let py = interp_and_snap(
                     t_val,
                     ts[idx],
                     ts[idx + 1],
@@ -462,8 +601,13 @@ impl ParkingSpline {
                     pys[idx + 1],
                     m_py[idx],
                     m_py[idx + 1],
+                    y0_s_py,
+                    y1_s_py,
+                    m0_s_py,
+                    m1_s_py,
+                    snap,
                 );
-                let d = hermite_interp(
+                let d = interp_and_snap(
                     t_val,
                     ts[idx],
                     ts[idx + 1],
@@ -471,8 +615,13 @@ impl ParkingSpline {
                     raw_ds[idx + 1],
                     m_d[idx],
                     m_d[idx + 1],
+                    y0_s_d,
+                    y1_s_d,
+                    m0_s_d,
+                    m1_s_d,
+                    snap,
                 );
-                let dmax = hermite_interp(
+                let dmax = interp_and_snap(
                     t_val,
                     ts[idx],
                     ts[idx + 1],
@@ -480,19 +629,46 @@ impl ParkingSpline {
                     dmaxs[idx + 1],
                     m_dmax[idx],
                     m_dmax[idx + 1],
+                    y0_s_dmax,
+                    y1_s_dmax,
+                    m0_s_dmax,
+                    m1_s_dmax,
+                    snap,
                 );
 
-                let base_p =
-                    sensor_data.center + Vec2::new(r_circle * theta.cos(), r_circle * theta.sin());
+                let base_p = *center + Vec2::new(r_circle * theta.cos(), r_circle * theta.sin());
                 let p = base_p - Vec2::new(px, py);
 
-                curve_points.push(PointData { p, dist: d, d_max: dmax, theta });
+                curve_points.push(PointData {
+                    p,
+                    dist: d,
+                    d_max: dmax,
+                    theta,
+                    opacity: opacity_multiplier,
+                });
             }
 
             let mut tangents = Vec::with_capacity(curve_points.len());
             for i in 0..curve_points.len() {
-                let prev = if i == 0 { 0 } else { i - 1 };
-                let next = if i == curve_points.len() - 1 { i } else { i + 1 };
+                let t_val = (i as f32) / (steps_per_segment as f32);
+                let seg_idx = t_val.floor() as usize;
+                let t_rel = t_val - (seg_idx as f32);
+                let snap = if seg_idx < n - 1 { snap_states[seg_idx] } else { 0.0 };
+
+                let mut prev = if i == 0 { 0 } else { i - 1 };
+                let mut next = if i == curve_points.len() - 1 { i } else { i + 1 };
+
+                // If we are at the break point, don't look across it.
+                if snap > 0.01 {
+                    // Sample at 0.5 (break point) is used by the Right side.
+                    // Sample at 0.5 - 1/steps (just before break) is the end of Left side.
+                    if t_rel == 0.5 {
+                        prev = i;
+                    } else if (i + 1) % steps_per_segment == steps_per_segment / 2 + 1 {
+                        next = i;
+                    }
+                }
+
                 let mut tangent = curve_points[next].p - curve_points[prev].p;
                 if tangent.length() > 1e-4 {
                     tangent = tangent.normalize();
@@ -504,21 +680,26 @@ impl ParkingSpline {
 
             // Fill geometry
             for (idx, pd) in curve_points.iter().enumerate() {
-                let p_outer = sensor_data.center
-                    + Vec2::new(r_circle * pd.theta.cos(), r_circle * pd.theta.sin());
+                let p_outer =
+                    *center + Vec2::new(r_circle * pd.theta.cos(), r_circle * pd.theta.sin());
 
                 let clamped_dist = pd.dist.min(pd.d_max);
+
+                let c1 = spline_color(pd.dist, fill_opacity(clamped_dist, pd.d_max) * pd.opacity);
+                let c2 = spline_color(pd.dist, 0.0);
 
                 let v_inner = model::Vertex {
                     position: [pd.p.x, 0.0, -pd.p.y],
                     normal: [0.0, 1.0, 0.0],
-                    color_0: spline_color(pd.dist, fill_opacity(clamped_dist, pd.d_max)),
+                    color_0: c1,
+                    tex_coord_0: [1.0, 0.0],
                     ..model::Vertex::default()
                 };
                 let v_outer = model::Vertex {
                     position: [p_outer.x, 0.0, -p_outer.y],
                     normal: [0.0, 1.0, 0.0],
-                    color_0: spline_color(pd.dist, 0.0),
+                    color_0: c2,
+                    tex_coord_0: [1.0, 0.0],
                     ..model::Vertex::default()
                 };
 
@@ -527,14 +708,22 @@ impl ParkingSpline {
                 geometry_vertices.push(v_outer);
 
                 if idx > 0 {
-                    geometry_indices.extend_from_slice(&[
-                        v_idx - 2,
-                        v_idx - 1,
-                        v_idx,
-                        v_idx,
-                        v_idx - 1,
-                        v_idx + 1,
-                    ]);
+                    let snap = snap_states[(idx - 1) / steps_per_segment];
+                    let t_rel = ((idx - 1) % steps_per_segment) as f32 / (steps_per_segment as f32);
+                    let crossing_break = snap > 0.01
+                        && t_rel < 0.5
+                        && ((idx % steps_per_segment) as f32 / (steps_per_segment as f32)) >= 0.5;
+
+                    if !crossing_break {
+                        geometry_indices.extend_from_slice(&[
+                            v_idx - 2,
+                            v_idx - 1,
+                            v_idx,
+                            v_idx,
+                            v_idx - 1,
+                            v_idx + 1,
+                        ]);
+                    }
                 }
             }
 
@@ -548,18 +737,20 @@ impl ParkingSpline {
                 let p_left = pd.p + normal * (width / 2.0);
                 let p_right = pd.p - normal * (width / 2.0);
 
-                let color = spline_color(pd.dist, 1.0);
+                let color = spline_color(pd.dist, 1.0 * pd.opacity.powi(2));
 
                 let v_left = model::Vertex {
                     position: [p_left.x, 0.001, -p_left.y],
                     normal: [0.0, 1.0, 0.0],
                     color_0: color,
+                    tex_coord_0: [0.0, 0.0],
                     ..model::Vertex::default()
                 };
                 let v_right = model::Vertex {
                     position: [p_right.x, 0.001, -p_right.y],
                     normal: [0.0, 1.0, 0.0],
                     color_0: color,
+                    tex_coord_0: [0.0, 0.0],
                     ..model::Vertex::default()
                 };
 
@@ -568,17 +759,44 @@ impl ParkingSpline {
                 geometry_vertices.push(v_right);
 
                 if idx > 0 {
-                    geometry_indices.extend_from_slice(&[
-                        v_idx - 2,
-                        v_idx - 1,
-                        v_idx,
-                        v_idx,
-                        v_idx - 1,
-                        v_idx + 1,
-                    ]);
+                    let snap = snap_states[(idx - 1) / steps_per_segment];
+                    let t_rel = ((idx - 1) % steps_per_segment) as f32 / (steps_per_segment as f32);
+                    let crossing_break = snap > 0.01
+                        && t_rel < 0.5
+                        && ((idx % steps_per_segment) as f32 / (steps_per_segment as f32)) >= 0.5;
+
+                    if !crossing_break {
+                        geometry_indices.extend_from_slice(&[
+                            v_idx - 2,
+                            v_idx - 1,
+                            v_idx,
+                            v_idx,
+                            v_idx - 1,
+                            v_idx + 1,
+                        ]);
+                    }
                 }
             }
         }
+
+        self.shader.uniforms = std::borrow::Cow::Owned(vec![
+            model::Uniform::ModelMatrix,
+            model::Uniform::ViewProjectionMatrix,
+            model::Uniform::UniformVec2(
+                "u_FrontPulseCenter".into(),
+                [self.front_center.x, -self.front_center.y],
+            ),
+            model::Uniform::UniformFloat("u_FrontPulseRadius".into(), r_pulses[0]),
+            model::Uniform::UniformVec2(
+                "u_RearPulseCenter".into(),
+                [self.rear_center.x, -self.rear_center.y],
+            ),
+            model::Uniform::UniformFloat("u_RearPulseRadius".into(), r_pulses[1]),
+            model::Uniform::UniformFloat("u_PulseBackDist".into(), pulse_back_dist),
+            model::Uniform::UniformFloat("u_PulseFrontDist".into(), pulse_front_dist),
+            model::Uniform::UniformFloat("u_PulsePeak".into(), pulse_peak),
+            model::Uniform::UniformFloat("u_PulseDip".into(), pulse_dip),
+        ]);
         renderer.update_geometry(
             &mut self.geometry,
             &geometry_vertices,

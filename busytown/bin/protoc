@@ -1,0 +1,19 @@
+#!/bin/bash
+
+# Wrapper to forward protoc calls to the compiled aprotoc Soong host binary.
+# Respects potential custom OUT_DIR overrides set by the Buildbot.
+
+# Find the ROOT_DIR (4 levels up from the scripts' parent folder)
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)
+ROOT_DIR=$(cd -- "${SCRIPT_DIR}/../../../.." &> /dev/null && pwd)
+
+OUT_DIR_PATH="${SOONG_OUT_DIR:-${ROOT_DIR}/out}"
+
+if [ -f "${OUT_DIR_PATH}/soong/host/linux-x86/bin/aprotoc" ]; then
+  exec "${OUT_DIR_PATH}/soong/host/linux-x86/bin/aprotoc" "$@"
+elif [ -f "${OUT_DIR_PATH}/host/linux-x86/bin/aprotoc" ]; then
+  exec "${OUT_DIR_PATH}/host/linux-x86/bin/aprotoc" "$@"
+else
+  echo "aprotoc not found under ${OUT_DIR_PATH}. Attempting system call..." >&2
+  exec aprotoc "$@"
+fi

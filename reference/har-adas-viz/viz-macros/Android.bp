@@ -1,0 +1,42 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_defaults {
+    name: "libviz_macros_defaults",
+    crate_name: "viz_macros",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    srcs: ["src/lib.rs"],
+    edition: "2024",
+    rustlibs: [
+        "libproc_macro2",
+        "libquote",
+        "libsyn",
+    ],
+}
+
+rust_proc_macro {
+    name: "libviz_macros",
+    defaults: ["libviz_macros_defaults"],
+    min_sdk_version: "29",
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}
+
+rust_test_host {
+    name: "viz_macros_tests",
+    crate_name: "viz_macros_helpers",
+    srcs: ["src/helpers.rs"],
+    edition: "2024",
+    test_suites: ["display-safety-unit-tests"],
+    auto_gen_config: true,
+    target: {
+        linux_musl: {
+            enabled: false,
+        },
+    },
+}

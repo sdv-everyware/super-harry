@@ -14,128 +14,112 @@
  * limitations under the License.
  */
 
+//! Test log utility for Harry.
+
 use har_platform_api::vehicle_data::VehicleDataType;
 use harry_control_api::vehicle_data::{
     CurrentGearTopic, Gear, PublishVehicleDataRequest, Telltale, VehicleSpeedTopic,
 };
+use harry_test_log::TestHarnessLogger;
 use std::fmt::{Debug, Display};
 
-const DEFAULT_TAG: &str = "CI_TEST_INFO";
-
 /// Logs events using a stable format that can be used during testing.
-#[derive(Copy, Clone, Debug)]
-pub struct TestLog;
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TestLog {
+    logger: TestHarnessLogger,
+}
 
-/// A basic implementation to log events we expect in tests.
 impl TestLog {
+    /// Creates a new TestLog instance and configures whether test event logging is active.
+    pub fn new(enabled: bool) -> Self {
+        Self { logger: TestHarnessLogger::new(enabled) }
+    }
+
+    /// Returns whether test event logging is currently active.
+    pub fn is_enabled(&self) -> bool {
+        self.logger.is_enabled()
+    }
+
     /// Call when the application state was changed due to an action.
-    pub fn info(state_name: &String, value: &impl Debug, message: &(impl Display + ?Sized)) {
-        log::info!("{}: {state_name:?}={value:?}; {}", DEFAULT_TAG, message);
+    pub fn info(&self, state_name: &str, value: &impl Debug, message: &(impl Display + ?Sized)) {
+        self.logger.info(state_name, value, message);
     }
 
     /// Prints a log after processing a vehicle data fragment.
-    pub fn on_vehicle_data_processed(data: &VehicleDataType) {
-        Self::info(data.get_name(), &data.get_value(), "processed");
+    pub fn on_vehicle_data_processed(&self, data: &VehicleDataType) {
+        self.info(data.get_name(), &data.get_value(), "processed");
     }
 
     /// Prints a log after receiving an error from processing a vehicle data fragment.
-    pub fn on_vehicle_data_processing_error(data: &VehicleDataType, message: &impl Display) {
-        Self::info(data.get_name(), &data.get_value(), message);
+    pub fn on_vehicle_data_processing_error(&self, data: &VehicleDataType, message: &impl Display) {
+        self.info(data.get_name(), &data.get_value(), message);
     }
 
     /// Logs the result of processing a vehicle data event.
     pub fn on_vehicle_data_process_result<U: Display + Sized>(
+        &self,
         data: &VehicleDataType,
         result: Result<(), U>,
     ) {
         match result {
-            Ok(_) => TestLog::on_vehicle_data_processed(data),
-            Err(err) => TestLog::on_vehicle_data_processing_error(data, &err),
+            Ok(_) => self.on_vehicle_data_processed(data),
+            Err(err) => self.on_vehicle_data_processing_error(data, &err),
         }
     }
 
     /// Logs the processing of a `PublishVehicleDataRequest`.
-    ///
-    /// This function matches on the type of vehicle data request and logs the
-    /// relevant information for testing purposes.
-    pub fn vehicle_data_processed(data: &PublishVehicleDataRequest) {
+    pub fn vehicle_data_processed(&self, data: &PublishVehicleDataRequest) {
         match data {
             PublishVehicleDataRequest::VehicleSpeed(vehicle_speed) => match vehicle_speed.topic {
                 VehicleSpeedTopic::VehicleSpeed => {
-                    TestLog::info(
-                        &"vehicle_speed".to_string(),
-                        &vehicle_speed.speed.precise_speed,
-                        &"processed",
-                    );
+                    self.info("vehicle_speed", &vehicle_speed.speed.precise_speed, "processed");
                 }
                 VehicleSpeedTopic::MaxSpeed => {
-                    TestLog::info(
-                        &"max_speed".to_string(),
-                        &(vehicle_speed.speed.speed as i32),
-                        &"processed",
-                    );
+                    self.info("max_speed", &(vehicle_speed.speed.speed as i32), "processed");
                 }
                 VehicleSpeedTopic::Speedlimit => {
-                    TestLog::info(
-                        &"speed_limit".to_string(),
-                        &(vehicle_speed.speed.speed as i32),
-                        &"processed",
-                    );
+                    self.info("speed_limit", &(vehicle_speed.speed.speed as i32), "processed");
                 }
             },
             PublishVehicleDataRequest::TelltaleStatus(telltale_status) => {
                 let value = telltale_status.status.alert;
                 match telltale_status.topic {
-                    Telltale::OilPressure => {
-                        TestLog::info(&"oil_pressure".to_string(), &value, &"processed")
-                    }
+                    Telltale::OilPressure => self.info("oil_pressure", &value, "processed"),
                     Telltale::EngineTemp => {}  // Not used
                     Telltale::CheckEngine => {} // Not used
-                    Telltale::ChargingFailure => {
-                        TestLog::info(&"charging_failure".to_string(), &value, &"processed")
-                    }
-                    Telltale::SeatbeltDriver => {
-                        TestLog::info(&"seatbelt_driver".to_string(), &value, &"processed")
-                    }
+                    Telltale::ChargingFailure => self.info("charging_failure", &value, "processed"),
+                    Telltale::SeatbeltDriver => self.info("seatbelt_driver", &value, "processed"),
                     Telltale::SeatbeltPassenger => {
-                        TestLog::info(&"seatbelt_passenger".to_string(), &value, &"processed")
+                        self.info("seatbelt_passenger", &value, "processed")
                     }
                     Telltale::LowTirePressure => {
-                        TestLog::info(&"low_tire_pressure".to_string(), &value, &"processed")
+                        self.info("low_tire_pressure", &value, "processed")
                     }
-                    Telltale::Airbag => TestLog::info(&"airbag".to_string(), &value, &"processed"),
-                    Telltale::Abs => TestLog::info(&"abs".to_string(), &value, &"processed"),
-                    Telltale::Brake => TestLog::info(&"brake".to_string(), &value, &"processed"),
-                    Telltale::Traction => {
-                        TestLog::info(&"traction".to_string(), &value, &"processed")
-                    }
-                    Telltale::FogLights => {
-                        TestLog::info(&"fog_lights".to_string(), &value, &"processed")
-                    }
-                    Telltale::ParkLights => {
-                        TestLog::info(&"park_lights".to_string(), &value, &"processed")
-                    }
-                    Telltale::Hibeam => TestLog::info(&"hibeam".to_string(), &value, &"processed"),
-                    Telltale::Lowbeam => {
-                        TestLog::info(&"lowbeam".to_string(), &value, &"processed")
-                    }
-                    Telltale::TurnSignalLeft => {
-                        TestLog::info(&"turn_signal_left".to_string(), &value, &"processed")
-                    }
+                    Telltale::Airbag => self.info("airbag", &value, "processed"),
+                    Telltale::Abs => self.info("abs", &value, "processed"),
+                    Telltale::Brake => self.info("brake", &value, "processed"),
+                    Telltale::Traction => self.info("traction", &value, "processed"),
+                    Telltale::FogLights => self.info("fog_lights", &value, "processed"),
+                    Telltale::ParkLights => self.info("park_lights", &value, "processed"),
+                    Telltale::Hibeam => self.info("hibeam", &value, "processed"),
+                    Telltale::Lowbeam => self.info("lowbeam", &value, "processed"),
+                    Telltale::TurnSignalLeft => self.info("turn_signal_left", &value, "processed"),
                     Telltale::TurnSignalRight => {
-                        TestLog::info(&"turn_signal_right".to_string(), &value, &"processed")
+                        self.info("turn_signal_right", &value, "processed")
                     }
-                    Telltale::Adas => TestLog::info(&"adas".to_string(), &value, &"processed"),
+                    Telltale::Adas => self.info("adas", &value, "processed"),
                     Telltale::MaxSpeedDisplayed => {
-                        TestLog::info(&"max_speed_displayed".to_string(), &value, &"processed")
+                        self.info("max_speed_displayed", &value, "processed")
                     }
                     Telltale::SpeedLimitDisplayed => {
-                        TestLog::info(&"speed_limit_displayed".to_string(), &value, &"processed")
+                        self.info("speed_limit_displayed", &value, "processed")
                     }
                     Telltale::EmergencyLight => {
-                        TestLog::info(&"turn_signal_left".to_string(), &value, &"processed");
-                        TestLog::info(&"turn_signal_right".to_string(), &value, &"processed");
+                        self.info("turn_signal_left", &value, "processed");
+                        self.info("turn_signal_right", &value, "processed");
                     }
+                    Telltale::OpenDoors => self.info("open_doors", &value, "processed"),
+                    Telltale::OpenTrunk => self.info("open_trunk", &value, "processed"),
                 }
             }
             PublishVehicleDataRequest::CurrentGear(current_gear) => match current_gear.topic {
@@ -145,17 +129,31 @@ impl TestLog {
                         Gear::R => "R",
                         Gear::N => "N",
                         Gear::D => "D",
-                    }
-                    .to_string();
-                    TestLog::info(&"vehicle_gear".to_string(), &gear_str, &"processed");
+                    };
+                    self.info("vehicle_gear", &gear_str, "processed");
                 }
             },
             PublishVehicleDataRequest::TirePressure(tire_pressure) => {
                 log::warn!("TirePressure update not handled: {tire_pressure:?}")
             }
             PublishVehicleDataRequest::EngineRpm(engine_rpm) => {
-                TestLog::info(&"engine_rpm".to_string(), &engine_rpm.rpm.rpm, &"processed");
+                self.info("engine_rpm", &engine_rpm.rpm.rpm, "processed");
+            }
+            PublishVehicleDataRequest::RangeRemaining(range_remaining) => {
+                self.info("range-remaining", &range_remaining.status.remaining_range, "processed");
+            }
+            PublishVehicleDataRequest::AdasObjects(_)
+            | PublishVehicleDataRequest::AdasSplines(_)
+            | PublishVehicleDataRequest::AdasLaneSurfaces(_)
+            | PublishVehicleDataRequest::AdasSystemState(_)
+            | PublishVehicleDataRequest::AdasParkingSensors(_) => {
+                // Silently ignored to prevent logcat spam at 60fps.
             }
         }
+    }
+
+    /// Emits a debug log if test event logging is active.
+    pub fn debug(&self, msg: &str) {
+        self.logger.debug(msg);
     }
 }

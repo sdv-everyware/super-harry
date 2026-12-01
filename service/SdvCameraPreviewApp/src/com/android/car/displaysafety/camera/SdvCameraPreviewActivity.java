@@ -46,24 +46,21 @@ import androidx.annotation.GuardedBy;
 import androidx.annotation.NonNull;
 
 import com.android.car.internal.evs.CarEvsGLSurfaceView;
-import com.android.car.internal.evs.GLES20CarEvsBufferRenderer;
+
 import com.google.displaysafety.harry.DriverUIServiceGrpc;
-import com.google.displaysafety.harry.HeartbeatResponse;
 import com.google.displaysafety.harry.HeartbeatRequest;
+import com.google.displaysafety.harry.HeartbeatResponse;
 
 import io.grpc.ManagedChannel;
 
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-
-import java.lang.reflect.Method;
 
 public class SdvCameraPreviewActivity extends Activity
         implements CarEvsGLSurfaceView.BufferCallback {
@@ -107,10 +104,10 @@ public class SdvCameraPreviewActivity extends Activity
     };
 
     private static final String IDENTITY_KEY = "SDVCAMERAPREVIEWAPP-AA05\0\0\0\0\0\0\0\0";
-    private static final String SDV_PACKAGE_NAME = "com.sdv.google.display_safety";
+    private static final String SDV_PACKAGE_NAME = "com.google.sdv.display_safety";
     private static final String SDV_SERVICE_NAME = "HarSdvServiceBundle";
     private static final String SDV_CLIENT_NAME = TAG;
-    private static final String SDV_INSTANCE_NAME = "com-sdv-google-display-safety-driver-ui-service";
+    private static final String SDV_INSTANCE_NAME = "com-google-sdv-display-safety-driver-ui-service";
 
     private static String streamStateToString(int state) {
         switch (state) {
@@ -149,8 +146,6 @@ public class SdvCameraPreviewActivity extends Activity
     /** Display manager to monitor the display's state */
     private DisplayManager mDisplayManager;
 
-    /** Current display state */
-    private int mDisplayState = Display.STATE_OFF;
 
     /** Tells whether or not a video stream is running */
     @GuardedBy("mLock")
@@ -216,7 +211,6 @@ public class SdvCameraPreviewActivity extends Activity
             }
             int state = decideViewVisibility();
             synchronized (mLock) {
-                mDisplayState = state;
                 handleVideoStreamLocked(state == Display.STATE_ON ?
                         STREAM_STATE_VISIBLE : STREAM_STATE_INVISIBLE);
             }
@@ -294,10 +288,7 @@ public class SdvCameraPreviewActivity extends Activity
         setShowWhenLocked(true);
         mDisplayManager = getSystemService(DisplayManager.class);
         mDisplayManager.registerDisplayListener(mDisplayListener, null);
-        int state = decideViewVisibility();
-        synchronized (mLock) {
-            mDisplayState = state;
-        }
+        decideViewVisibility();
 
         Car.createCar(getApplicationContext(), /* handler = */ null,
                 Car.CAR_WAIT_TIMEOUT_WAIT_FOREVER, mCarServiceLifecycleListener);

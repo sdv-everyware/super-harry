@@ -61,7 +61,7 @@ rust_binary {
         "//apex_available:platform",
         "//apex_available:anyapex",
     ],
-    vendor_available: true,
+    product_available: true,
     min_sdk_version: "29",
     prefer_rlib: true,
     ld_flags: ["-Wl,--no-as-needed"],

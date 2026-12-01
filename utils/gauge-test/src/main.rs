@@ -81,12 +81,13 @@ fn main() {
             Easing::linear(),
         )),
     );
+
     let reducer = init_reducer(
         &displays,
         state,
         ui_model,
         side_effects_tx,
-        actions_tx,
+        actions_tx.clone(),
         actions_rx,
         Some(default_animation),
     );
@@ -96,7 +97,7 @@ fn main() {
     let (looper_tx, looper_rx) = channel();
     let document_loader = LocalDiskFigmaLoader::new(args.data_path.clone());
 
-    let mut looper = create_looper(displays);
+    let mut looper = create_looper(displays, actions_tx.clone());
 
     let (cancellation_tx, cancellation_rx) = channel();
 
@@ -175,7 +176,10 @@ fn main() {
     reducer_thread_handle.join().expect("Error reported on the reducer thread.");
 }
 
-fn create_looper(displays: Vec<Display>) -> impl Looper<ResourceManager> {
+fn create_looper<ActionType: 'static + Send>(
+    displays: Vec<Display>,
+    actions_tx: Sender<Actions<ActionType>>,
+) -> impl Looper<ResourceManager> {
     let looper_options: Vec<LooperOptions> = displays
         .iter()
         .map(|display| LooperOptions {
@@ -192,8 +196,12 @@ fn create_looper(displays: Vec<Display>) -> impl Looper<ResourceManager> {
     let mut looper_options = looper_options.into_iter();
     let first_options =
         looper_options.next().expect("At least one display needs to be configured.");
-    let mut looper = harry_app_platform_specific::create_looper(first_options, ResourceManager)
-        .expect("Cannot initialize renderer");
+    let mut looper = harry_app_platform_specific::create_looper(
+        first_options,
+        ResourceManager,
+        harry::reducer::create_on_frame_complete_listener(actions_tx),
+    )
+    .expect("Cannot initialize renderer");
     // Add any additional configured displays.
     looper_options.for_each(|options| {
         let id = options.display_id;
@@ -219,8 +227,9 @@ fn init_reducer(
     HarLayoutHelperManager,
 > {
     let display_ids: Vec<DisplayId> = displays.iter().map(|display| display.id).collect();
-    let layout_helper_manager =
+    let mut layout_helper_manager =
         HarLayoutHelperManager::new().expect("Failed to create layout helper");
+    resource_loader::ResourceManager::initialize_layout_helper(&mut layout_helper_manager).unwrap();
     DefaultReducer::new(
         app_state,
         ui_model,
@@ -231,5 +240,6 @@ fn init_reducer(
         default_animation_spec,
         None,
         Some(layout_helper_manager),
+        2, // render_ahead_budget
     )
 }

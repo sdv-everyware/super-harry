@@ -20,13 +20,11 @@
 //! can be used to handle vehicle data requests.
 
 use crate::driver_ui_service::DriverUiServiceImpl;
-use crate::legacy_vehicle_data_service::LegacyVehicleDataService;
 use harry_control_api::driver_ui::MAX_DOCUMENT_SIZE;
 use harry_control_api::server::{DataService, ServiceStatus, ServiceToken};
 use harry_control_api::DataCallback;
-use harry_vehicle_data_grpc::com_sdv_google_display_safety_grpc::sdv_vehicle_data_grpc_server::SdvVehicleDataGrpcServer;
+use harry_vehicle_data_grpc::com_google_sdv_display_safety_grpc::sdv_vehicle_data_grpc_server::SdvVehicleDataGrpcServer;
 use harry_vehicle_data_grpc::driverui::driver_ui_service_server::DriverUiServiceServer;
-use harry_vehicle_data_grpc::legacy_vehicledata::vehicle_data_service_server::VehicleDataServiceServer;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -37,7 +35,6 @@ use vehicle_data_service::VehicleDataService;
 
 pub mod client;
 mod driver_ui_service;
-mod legacy_vehicle_data_service;
 mod vehicle_data_service;
 
 /// A [`DataService`] that uses tonic to provide a gRPC server for vehicle data.
@@ -74,21 +71,6 @@ impl TonicVehicleDataServer {
         server
     }
 
-    /// Creates the legacy vehicle data service that will be served by the server.
-    ///
-    /// # Arguments
-    ///
-    /// * `callback` - The callback that will be used to handle vehicle data requests.
-    fn create_legacy_vehicle_data_service<
-        DataCallbackType: DataCallback + Send + Sync + 'static,
-    >(
-        callback: DataCallbackType,
-    ) -> VehicleDataServiceServer<LegacyVehicleDataService<DataCallbackType>> {
-        let service = LegacyVehicleDataService::new(Arc::new(Mutex::new(callback)));
-        let server = VehicleDataServiceServer::new(service);
-        server
-    }
-
     // Creates the driver UI service that will be served by the server.
     fn create_driver_ui_service<DataCallbackType: DataCallback + Send + Sync + 'static>(
         callback: DataCallbackType,
@@ -117,14 +99,11 @@ impl<DataCallbackType: DataCallback + Clone + Send + Sync + 'static> DataService
             let rt = Runtime::new().unwrap();
             rt.block_on(async {
                 let vehicle_data_service = Self::create_vehicle_data_service(callback.clone());
-                let legacy_vehicle_data_service =
-                    Self::create_legacy_vehicle_data_service(callback.clone());
                 let driver_ui_service = Self::create_driver_ui_service(callback);
 
                 let servers = self.listening_ports.into_iter().map(move |addr| {
                     Server::builder()
                         .add_service(vehicle_data_service.clone())
-                        .add_service(legacy_vehicle_data_service.clone())
                         .add_service(driver_ui_service.clone())
                         .serve(addr)
                 });

@@ -35,8 +35,6 @@ const STRING_TAG: &str = "string";
 const TEXT_TAG: &str = "text";
 
 pub fn parse_xml<R: BufRead>(reader: &mut Reader<R>) -> Result<Resources, Error> {
-    reader.trim_text(true);
-
     let mut buf = Vec::new();
     let mut resources = Resources::default();
     let mut current_element: Option<HashMap<String, String>> = None;
@@ -46,9 +44,9 @@ pub fn parse_xml<R: BufRead>(reader: &mut Reader<R>) -> Result<Resources, Error>
     let mut plurals_item_array = Vec::new();
 
     loop {
-        match reader.read_event(&mut buf) {
+        match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
-                let tag_name = e.name().as_ref().to_vec();
+                let tag_name = e.name().0.to_vec();
                 let tag_name_str = String::from_utf8(tag_name).unwrap();
                 current_tag = Some(tag_name_str.clone());
 
@@ -70,8 +68,8 @@ pub fn parse_xml<R: BufRead>(reader: &mut Reader<R>) -> Result<Resources, Error>
                     // Copy element attributes
                     for attr in e.attributes() {
                         let attr = attr.unwrap();
-                        let key = String::from_utf8(attr.key.to_vec()).unwrap();
-                        let value = attr.unescape_and_decode_value(reader).unwrap();
+                        let key = String::from_utf8(attr.key.0.to_vec()).unwrap();
+                        let value = attr.unescape_value().unwrap().into_owned();
                         current_element.as_mut().unwrap().insert(key, value);
                     }
                 } else if plural_parent {
@@ -80,8 +78,8 @@ pub fn parse_xml<R: BufRead>(reader: &mut Reader<R>) -> Result<Resources, Error>
                     // Copy element attributes
                     for attr in e.attributes() {
                         let attr = attr.unwrap();
-                        let key = String::from_utf8(attr.key.to_vec()).unwrap();
-                        let value = attr.unescape_and_decode_value(reader).unwrap();
+                        let key = String::from_utf8(attr.key.0.to_vec()).unwrap();
+                        let value = attr.unescape_value().unwrap().into_owned();
                         quantity_element.as_mut().unwrap().insert(key, value);
                     }
 
@@ -104,7 +102,8 @@ pub fn parse_xml<R: BufRead>(reader: &mut Reader<R>) -> Result<Resources, Error>
                 if let (Some(element), Some(tag)) = (&mut current_element, &current_tag) {
                     //println!("Element: {:#?}  Tag: {} ", element, tag);
 
-                    let text = e.unescape_and_decode(reader).unwrap();
+                    let text_raw = reader.decoder().decode(&e).unwrap();
+                    let text = quick_xml::escape::unescape(&text_raw).unwrap().into_owned();
 
                     if tag == ITEM_TAG {
                         if plural_parent {
@@ -128,7 +127,7 @@ pub fn parse_xml<R: BufRead>(reader: &mut Reader<R>) -> Result<Resources, Error>
                 buf.clear();
             }
             Ok(Event::End(ref e)) => {
-                let tag_name = e.name().as_ref().to_vec();
+                let tag_name = e.name().0.to_vec();
                 let tag_name_str = String::from_utf8(tag_name).unwrap();
 
                 if tag_name_str == STRING_TAG {

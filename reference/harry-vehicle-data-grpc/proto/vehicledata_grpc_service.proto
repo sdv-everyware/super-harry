@@ -14,7 +14,7 @@
 
 syntax = "proto3";
 
-package com.sdv.google.display_safety.grpc;
+package com.google.sdv.display_safety.grpc;
 
 import "vehicledata.proto";
 import "vehicle_tire.proto";
@@ -34,27 +34,53 @@ message PublishVehicleDataResponse {
 
 message PublishVehicleSpeedRequest {
     string topic = 1;
-    com.sdv.google.display_safety.VehicleSpeed speed = 2;
+    com.google.sdv.display_safety.VehicleSpeed speed = 2;
 }
 
 message PublishTelltaleStatusRequest {
     string topic = 1;
-    com.sdv.google.display_safety.TellTaleStatus status = 2;
+    com.google.sdv.display_safety.TellTaleStatus status = 2;
 }
 
 message PublishCurrentGearRequest {
     string topic = 1;
-    com.sdv.google.display_safety.CurrentGear gear = 2;
+    com.google.sdv.display_safety.CurrentGear gear = 2;
 }
 
 message PublishTirePressureRequest {
     string topic = 1;
-    com.sdv.google.display_safety.TirePressure pressure = 2;
+    com.google.sdv.display_safety.TirePressure pressure = 2;
+}
+
+// Request to publish the remaining range of the vehicle.
+message PublishRangeRemainingRequest {
+    string topic = 1;
+    com.google.sdv.display_safety.RangeRemaining status = 2;
 }
 
 message PublishEngineRpmRequest {
     string topic = 1;
-    com.sdv.google.display_safety.EngineRpm rpm = 2;
+    com.google.sdv.display_safety.EngineRpm rpm = 2;
+}
+
+message PublishAdasObjectsRequest {
+    repeated com.google.sdv.display_safety.AdasObject objects = 1;
+}
+
+message PublishAdasSplinesRequest {
+    repeated com.google.sdv.display_safety.AdasSpline splines = 1;
+}
+
+message PublishAdasLaneSurfacesRequest {
+    repeated com.google.sdv.display_safety.AdasLaneSurface surfaces = 1;
+}
+
+message PublishAdasSystemStateRequest {
+    com.google.sdv.display_safety.AdasSystemState state = 1;
+}
+
+message PublishAdasParkingSensorsRequest {
+    com.google.sdv.display_safety.AdasParkingSensors sensors = 1;
 }
 
 service SdvVehicleDataGrpc {
@@ -68,4 +94,16 @@ service SdvVehicleDataGrpc {
   rpc PublishTirePressure(PublishTirePressureRequest) returns (PublishVehicleDataResponse) {}
   // Publishes an engine RPM update.
   rpc PublishEngineRpm(PublishEngineRpmRequest) returns (PublishVehicleDataResponse) {}
+  // Publishes a remaining range update.
+  rpc PublishRangeRemaining(PublishRangeRemainingRequest) returns (PublishVehicleDataResponse) {}
+  // Publishes an update to objects detected by ADAS.
+  rpc PublishAdasObjects(PublishAdasObjectsRequest) returns (PublishVehicleDataResponse) {}
+  // Publishes an update to lane lines detected by ADAS.
+  rpc PublishAdasSplines(PublishAdasSplinesRequest) returns (PublishVehicleDataResponse) {}
+  // Publishes an update to lane surfaces detected by ADAS.
+  rpc PublishAdasLaneSurfaces(PublishAdasLaneSurfacesRequest) returns (PublishVehicleDataResponse) {}
+  // Publishes an update to the ADAS system state.
+  rpc PublishAdasSystemState(PublishAdasSystemStateRequest) returns (PublishVehicleDataResponse) {}
+  // Publishes an update to the ADAS parking sensors.
+  rpc PublishAdasParkingSensors(PublishAdasParkingSensorsRequest) returns (PublishVehicleDataResponse) {}
 }

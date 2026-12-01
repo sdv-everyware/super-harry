@@ -37,7 +37,7 @@ download_figma_doc() {
         HTTP_PROXY_ARG="--http-proxy=${HTTP_PROXY}"
     fi
     echo -n "  doc_id=${FIGMA_DOC_ID}"
-    if [ $FIGMA_DOC_VERSION_ID != null ]; then
+    if [ "$FIGMA_DOC_VERSION_ID" != null ] && [ -n "$FIGMA_DOC_VERSION_ID" ]; then
         echo -n "  version_id=${FIGMA_DOC_VERSION_ID}"
         OUTPUT_BINARY_FIGMA_FILE="${OUTPUT_BINARY_FIGMA_FILE}_${FIGMA_DOC_VERSION_ID}"
         VERSION_ARG="--version-id=$FIGMA_DOC_VERSION_ID"
@@ -68,7 +68,8 @@ download_figma_cluster_doc() {
     local FIGMA_DOC_ID=$1
     local OUTPUT_BINARY_FIGMA_PATH=$2
     local FIGMA_DOC_VERSION_ID=$3
-    local OUTPUT_BINARY_FIGMA_FILE="${OUTPUT_BINARY_FIGMA_PATH}/${FIGMA_DOC_ID}"
+    local FIGMA_DOC_NAME=${4:-$FIGMA_DOC_ID}
+    local OUTPUT_BINARY_FIGMA_FILE="${OUTPUT_BINARY_FIGMA_PATH}/${FIGMA_DOC_NAME}"
     local HTTP_PROXY_ARG=""
     local VERSION_ARG=""
     if [[ ! -z "${HTTP_PROXY}" ]]; then
@@ -76,7 +77,7 @@ download_figma_cluster_doc() {
     fi
 
     echo -n "  doc_id=${FIGMA_DOC_ID}"
-    if [ $FIGMA_DOC_VERSION_ID != null ]; then
+    if [ "$FIGMA_DOC_VERSION_ID" != null ] && [ -n "$FIGMA_DOC_VERSION_ID" ]; then
         echo -n "  version_id=${FIGMA_DOC_VERSION_ID}"
         OUTPUT_BINARY_FIGMA_FILE="${OUTPUT_BINARY_FIGMA_FILE}_${FIGMA_DOC_VERSION_ID}"
         VERSION_ARG="--version-id=$FIGMA_DOC_VERSION_ID"
@@ -95,6 +96,12 @@ download_figma_cluster_doc() {
         ${HTTP_PROXY_ARG} \
         --nodes="#Stage" \
         --nodes="#HAR-stage" \
+        --nodes="#HAR-stage-display-ivi" \
+        --nodes="#HAR-UI-display-ivi" \
+        --nodes="#HAR-UI-Wrapper" \
+        --nodes="Homologation UI" \
+        --nodes="Homologation/ UI" \
+        --nodes="Homologation\ UI" \
         --nodes="#android-stage" \
         --nodes="#telltale/abs" \
         --nodes="#telltale/airbag" \
@@ -145,13 +152,16 @@ read_json_file_and_download() {
     jq -c '.figma_docs | .[]' $INPUT_JSON_IDS_PATH | while read i; do
         IDX=$((IDX + 1))
         local FIGMA_DOC_ID=$(echo ${i} | jq -r -c '.doc_id')
+        local FIGMA_DOC_NAME=$(echo ${i} | jq -r -c 'if has("name") then .name else .doc_id end')
         local FIGMA_DOC_VERSION_ID
-        if [ $(echo ${i} | jq -r -c 'has("version_id")') ]; then
+        if [ $(echo ${i} | jq -r -c 'has("version_id")') == "true" ]; then
             FIGMA_DOC_VERSION_ID=$(echo ${i} | jq -r -c '.version_id')
+        else
+            FIGMA_DOC_VERSION_ID="null"
         fi
         error_if_blank "doc_or_branch_id" $FIGMA_DOC_ID
-        echo -e "\\nStarting download #${IDX}"
-        download_figma_cluster_doc ${FIGMA_DOC_ID} ${OUTPUT_BINARY_FIGMA_PATH} ${FIGMA_DOC_VERSION_ID}
+        echo -e "\\nStarting download #${IDX} (${FIGMA_DOC_NAME})"
+        download_figma_cluster_doc ${FIGMA_DOC_ID} ${OUTPUT_BINARY_FIGMA_PATH} ${FIGMA_DOC_VERSION_ID} ${FIGMA_DOC_NAME}
     done
 }
 
@@ -232,7 +242,7 @@ help | usage)
     elif [ -z "$2" ]; then
         print_help
     else
-        download_figma_cluster_doc "$1" "$2" "$3"
+        download_figma_cluster_doc "$1" "$2" "$3" "$1"
     fi
     ;;
 

@@ -22,14 +22,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "proto/vehicledata_grpc_service.proto",
             "../../service/vehicledata/sdv_vehicledata_catalog_v1/vehicle_tire.proto",
             "../../service/vehicledata/sdv_vehicledata_catalog_v1/driverui.proto",
-            // TODO(b/449229272): Remove this service.
-            "proto/legacy_vehicledata.proto",
             "proto/debug.proto",
         ],
         &[
+            ".",
             "../../service/vehicledata/sdv_vehicledata_catalog_v1",
             "proto",
             "../../../../../system/software_defined_vehicle/vsidl/language/src/protos",
+            "../../../../../external/protobuf/src",
         ],
     )?;
     Ok(())

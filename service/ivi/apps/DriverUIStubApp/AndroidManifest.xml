@@ -21,6 +21,7 @@
     coreApp="true"
     android:process="com.android.car.driverui.process"
     android:sharedUserId="android.uid.cluster"
+    android:sharedUserMaxSdkVersion="37"
     package="com.android.car.driverui">
 
   <!-- EV readouts -->

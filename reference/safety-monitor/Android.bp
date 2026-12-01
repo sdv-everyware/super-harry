@@ -48,6 +48,7 @@ rust_binary {
         "libhar_tflite_inference_algorithm",
         "libhar_cv",
         "libhar_correlation_filter_algorithm",
+        "libdisplay_safety_flags_rust",
     ],
 
     defaults: [
@@ -74,17 +75,12 @@ rust_binary {
         "--cfg 'cv'",
     ],
 
-    apex_available: [
-        "//apex_available:platform",
-        "//apex_available:anyapex",
-    ],
-
     static_libs: [
         "libclang_rt.ubsan_minimal",
     ],
 
     min_sdk_version: "29",
-    vendor_available: true,
+    product_specific: true,
     prefer_rlib: true,
 }
 
@@ -120,6 +116,7 @@ rust_test {
         "libhar_tflite_inference_algorithm",
         "libhar_cv",
         "libhar_correlation_filter_algorithm",
+        "libdisplay_safety_flags_rust",
     ],
 
     defaults: [
@@ -129,6 +126,7 @@ rust_test {
     test_suites: [
         "display-safety-unit-tests",
     ],
+    require_root: true,
 
     shared_libs: [
         "liblog",
@@ -150,12 +148,8 @@ rust_test {
         "--cfg 'cv'",
     ],
 
-    apex_available: [
-        "//apex_available:platform",
-        "//apex_available:anyapex",
-    ],
     min_sdk_version: "29",
-    vendor_available: true,
+    product_available: true,
     prefer_rlib: true,
     arch: {
         riscv64: {

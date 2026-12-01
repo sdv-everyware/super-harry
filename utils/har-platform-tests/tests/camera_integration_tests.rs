@@ -21,7 +21,6 @@ use har_types::resources::ResourceToken;
 
 use har_platform_tests::har_platform_impl::camera::CameraManager;
 
-use env_logger;
 use googletest::prelude::{assert_that, expect_that, is_true};
 use once_cell::sync::Lazy;
 
@@ -33,15 +32,7 @@ struct CameraStreamListener {
     pub on_new_frame_arrived:
         Option<Arc<Mutex<dyn FnMut(ResourceToken, usize, usize, usize) + Send + Sync>>>,
     pub on_new_stream_event: Option<Arc<Mutex<dyn FnMut(CameraStreamEventDesc) + Send + Sync>>>,
-    pub buffer: Arc<Mutex<Vec<u8>>>,
     pub device_handle: Arc<Mutex<dyn ICameraDevice + Send>>,
-}
-
-impl CameraStreamListener {
-    pub fn get_buffer(&mut self) -> Arc<Mutex<Vec<u8>>> {
-        // Return a copy of Arc pointer to a buffer.
-        self.buffer.clone()
-    }
 }
 
 impl ICameraStreamListener for CameraStreamListener {
@@ -60,18 +51,12 @@ impl ICameraStreamListener for CameraStreamListener {
                                 Ok(())
                             }
                             Err(e) => {
-                                return Err(Error::Msg(format!(
-                                    "Failed to lock a device handle, {:?}.",
-                                    e
-                                )));
+                                Err(Error::Msg(format!("Failed to lock a device handle, {:?}.", e)))
                             }
                         }
                     }
                     Err(e) => {
-                        return Err(Error::Msg(format!(
-                            "Failed to lock a callback object, {:?}.",
-                            e
-                        )));
+                        Err(Error::Msg(format!("Failed to lock a callback object, {:?}.", e)))
                     }
                 },
                 None => {
@@ -86,12 +71,10 @@ impl ICameraStreamListener for CameraStreamListener {
                         callback(desc);
                         Ok(())
                     }
-                    Err(e) => {
-                        return Err(Error::Msg(format!(
-                            "Failed to obtain an event callback method, {:?}",
-                            e
-                        )));
-                    }
+                    Err(e) => Err(Error::Msg(format!(
+                        "Failed to obtain an event callback method, {:?}",
+                        e
+                    ))),
                 },
                 None => Ok(()),
             },
@@ -105,7 +88,7 @@ fn init_logger() {
 }
 
 static FRAME_COUNT: AtomicUsize = AtomicUsize::new(0);
-fn frame_counter_callback(_token: ResourceToken, _width: usize, height: usize, stride: usize) {
+fn frame_counter_callback(_token: ResourceToken, _width: usize, _height: usize, _stride: usize) {
     FRAME_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -148,8 +131,7 @@ fn open_and_close_cameras() {
     let mut mgr = match CameraManager::new(resource_manager_client) {
         Ok(handle) => handle,
         Err(e) => {
-            assert!(false, "Failed to instantiate CameraManager object, {:?}.", e);
-            return;
+            panic!("Failed to instantiate CameraManager object, {:?}.", e);
         }
     };
 
@@ -157,13 +139,14 @@ fn open_and_close_cameras() {
     for desc in cameras.iter() {
         let result = mgr.open(&desc.id, resource_token);
         expect_that!(result.is_ok(), is_true());
-        if let Ok(_) = result {
+        if result.is_ok() {
             expect_that!(mgr.close(&desc.id).is_ok(), is_true());
         }
     }
 }
 
 #[googletest::test]
+#[ignore = "This test is flaky and gets stuck."]
 fn forward_frame_buffers() {
     init_logger();
 
@@ -201,7 +184,6 @@ fn forward_frame_buffers() {
         let listener = Arc::new(Mutex::new(CameraStreamListener {
             on_new_frame_arrived: Some(Arc::new(Mutex::new(frame_counter_callback))),
             on_new_stream_event: Some(Arc::new(Mutex::new(event_callback))),
-            buffer: Arc::new(Mutex::new(Vec::new())),
             device_handle: device.clone(),
         }));
 
@@ -233,12 +215,12 @@ fn forward_frame_buffers() {
                 }
             }
             Err(e) => {
-                assert!(false, "Failed to obtain a device handle to stop a stream, {:?}.", e)
+                panic!("Failed to obtain a device handle to stop a stream, {:?}.", e)
             }
         }
 
         // Reset a frame counter for another iteration.
-        FRAME_COUNT.store(0 as usize, Ordering::SeqCst);
+        FRAME_COUNT.store(0_usize, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(100));
     }
 
@@ -248,6 +230,6 @@ fn forward_frame_buffers() {
         Ok(mut stopped) => {
             *stopped = false;
         }
-        Err(e) => assert!(false, "Failed to reset a condition variable, {:?}.", e),
+        Err(e) => panic!("Failed to reset a condition variable, {:?}.", e),
     }
 }

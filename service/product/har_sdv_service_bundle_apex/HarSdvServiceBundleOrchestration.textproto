@@ -1,4 +1,4 @@
-# proto-file: system/software_defined_vehicle/core_services/orchestration/src/distributed_config/protos/service_bundle_config.proto
+# proto-file: system/software_defined_vehicle/orchestration/distributed_config/src/protos/service_bundle_config.proto
 # proto-message: ServiceBundleConfig
 # Copyright 2025 The Android Open Source Project
 #
@@ -16,7 +16,7 @@
 
 instance: "instance-1"
 service_bundle_name: "HarSdvServiceBundle"
-package_name: "com.sdv.google.display_safety"
+package_name: "com.google.sdv.display_safety"
 
 state {
   instances_states {

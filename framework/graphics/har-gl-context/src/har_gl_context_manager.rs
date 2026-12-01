@@ -50,12 +50,20 @@ impl HarGlContextManager {
             HarGlContextId::DirectRendering(drm_context_id) => {
                 self.factory.create_direct_rendering_context(drm_context_id)?
             }
-            HarGlContextId::Pbuffer(pbuffer_context_id) => {
-                self.factory.create_pbuffer_context(pbuffer_context_id)?
+            HarGlContextId::Surfaceless(surfaceless_context_id) => {
+                self.factory.create_surfaceless_context(surfaceless_context_id)?
+            }
+            HarGlContextId::Window(window_context_id) => {
+                self.factory.create_window_context(window_context_id)?
             }
         };
         self.contexts.insert(context_id.clone(), context);
         Ok(())
+    }
+
+    /// Clears all instantiated contexts, destroying them explicitly.
+    pub fn clear(&mut self) {
+        self.contexts.clear();
     }
 }
 
@@ -66,7 +74,7 @@ mod tests {
     use crate::har_gl_context_factory::MockDefaultHarGlContextFactory;
     use crate::har_gl_error::HarGlError;
     use crate::har_gl_metrics::HarGlStats;
-    use har_platform_api::graphics::{GLContext, GLContextError, HarPbufferSurfaceContextId};
+    use har_platform_api::graphics::{GLContext, GLContextError, HarSurfacelessContextId};
     use mockall::mock;
     use std::ptr::addr_of_mut;
     use std::sync::Arc;
@@ -90,8 +98,8 @@ mod tests {
     }
 
     #[test]
-    fn instantiates_pbuffer_context() {
-        let context_id: HarGlContextId = HarGlContextId::Pbuffer(HarPbufferSurfaceContextId {
+    fn instantiates_surfaceless_context() {
+        let context_id: HarGlContextId = HarGlContextId::Surfaceless(HarSurfacelessContextId {
             unique_id: Some(String::from("whatever-unique-id")),
             width: 1024,
             height: 768,
@@ -99,7 +107,7 @@ mod tests {
 
         let mut factory = MockDefaultHarGlContextFactory::new();
         factory
-            .expect_create_pbuffer_context()
+            .expect_create_surfaceless_context()
             .returning(|_| Ok(Box::new(MockHarGlContext::new())));
 
         let mut manager = HarGlContextManager::new(Arc::new(factory));
@@ -110,7 +118,7 @@ mod tests {
 
     #[test]
     fn returns_existing_instances_for_initialized_contexts() {
-        let context_id: HarGlContextId = HarGlContextId::Pbuffer(HarPbufferSurfaceContextId {
+        let context_id: HarGlContextId = HarGlContextId::Surfaceless(HarSurfacelessContextId {
             unique_id: Some(String::from("unique-id-1")),
             width: 100,
             height: 60,
@@ -118,7 +126,7 @@ mod tests {
 
         let mut factory = MockDefaultHarGlContextFactory::new();
         factory
-            .expect_create_pbuffer_context()
+            .expect_create_surfaceless_context()
             .times(1)
             .returning(|_| Ok(Box::new(MockHarGlContext::new())));
 
@@ -135,12 +143,12 @@ mod tests {
 
     #[test]
     fn supports_storing_and_returning_multiple_distinct_contexts() {
-        let pbuf_id_1: HarGlContextId = HarGlContextId::Pbuffer(HarPbufferSurfaceContextId {
+        let surf_id_1: HarGlContextId = HarGlContextId::Surfaceless(HarSurfacelessContextId {
             unique_id: Some(String::from("unique-id-1")),
             width: 100,
             height: 60,
         });
-        let pbuf_id_2: HarGlContextId = HarGlContextId::Pbuffer(HarPbufferSurfaceContextId {
+        let surf_id_2: HarGlContextId = HarGlContextId::Surfaceless(HarSurfacelessContextId {
             unique_id: Some(String::from("unique-id-2")),
             width: 100,
             height: 60,
@@ -148,23 +156,23 @@ mod tests {
 
         let mut factory = MockDefaultHarGlContextFactory::new();
         factory
-            .expect_create_pbuffer_context()
+            .expect_create_surfaceless_context()
             .times(2)
             .returning(|_| Ok(Box::new(MockHarGlContext::new())));
 
         let mut manager = HarGlContextManager::new(Arc::new(factory));
 
-        let pbuf_1 = manager.get_context(&pbuf_id_1).unwrap();
-        let ptr1 = addr_of_mut!(*pbuf_1);
-        let pbuf_2 = manager.get_context(&pbuf_id_2).unwrap();
-        let ptr2 = addr_of_mut!(*pbuf_2);
+        let surf_1 = manager.get_context(&surf_id_1).unwrap();
+        let ptr1 = addr_of_mut!(*surf_1);
+        let surf_2 = manager.get_context(&surf_id_2).unwrap();
+        let ptr2 = addr_of_mut!(*surf_2);
 
         assert_ne!(ptr1, ptr2);
 
-        let pbuf_1_again = manager.get_context(&pbuf_id_1).unwrap();
-        let ptr1_again = addr_of_mut!(*pbuf_1_again);
-        let pbuf_2_again = manager.get_context(&pbuf_id_2).unwrap();
-        let ptr2_again = addr_of_mut!(*pbuf_2_again);
+        let surf_1_again = manager.get_context(&surf_id_1).unwrap();
+        let ptr1_again = addr_of_mut!(*surf_1_again);
+        let surf_2_again = manager.get_context(&surf_id_2).unwrap();
+        let ptr2_again = addr_of_mut!(*surf_2_again);
 
         assert_eq!(ptr1, ptr1_again);
         assert_eq!(ptr2, ptr2_again);

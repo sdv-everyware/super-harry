@@ -37,6 +37,7 @@ use crate::render_customizations::{
     DisplayState, ListCustomization, NodePositionOverride, NodeSizeOverride, RenderCustomization,
     RenderCustomizations,
 };
+use har_types::animation::AnimationName;
 use har_types::resources::ResourceToken;
 use harry_animation::animations::Animations;
 use harry_animation::api::{StopType, UpdateRequest};
@@ -49,9 +50,18 @@ use std::time::{Duration, Instant};
 /// to customize the document model.
 /// The module should be used by the document model.
 pub mod default_customizers;
+pub use default_customizers::{AnimationControl, AnimationControlCustomizer};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 /// The `DesignDocument` trait needs to be able to use `RenderCustomizations`, so we expose it here.
 pub mod render_customizations;
+
+/// A read-only interface to query active customizations.
+pub trait CustomizationProvider: Send + Sync + Debug {
+    /// Returns the customization for the given node keyword, if any exists.
+    fn get(&self, keyword: &str) -> Option<&dyn Customized>;
+}
 
 /// The document model needs to implement this trait.
 pub trait DesignDocument {
@@ -79,6 +89,127 @@ pub enum UpdatePolicy {
     // TODO(b/358425207): Split this into NextFrame(that waits until the next frame is expected)
     // and Immediate(immediately start an update)
     NextFrame,
+}
+
+/// Contains the metadata for a single field of a DesignDocument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DocumentNodeMetadata {
+    /// The name of the field in the Rust struct.
+    pub field_name: &'static str,
+    /// The ID of the Figma node.
+    pub node_id: &'static str,
+    /// Whether the node is interactive.
+    pub interactive: bool,
+    /// The name of the component in Figma, if applicable.
+    pub component_name: Option<&'static str>,
+    /// The list of required variants for this component, if applicable.
+    pub variants: Option<&'static [&'static str]>,
+}
+
+/// Provides access to component metadata.
+pub trait ComponentMetadata {
+    /// Returns the component name in Figma.
+    fn component_name() -> &'static str;
+    /// Returns the list of required variants.
+    fn variants() -> &'static [&'static str];
+}
+
+/// Provides access to design document metadata.
+pub trait DesignDocumentMetadata {
+    /// Returns the metadata for the design document.
+    fn metadata() -> Vec<DocumentNodeMetadata>;
+}
+
+/// A single variant string (e.g., "#state=Initialization").
+pub type Variant = String;
+
+/// A set of variants that must be applied together.
+pub type VariantSet = Vec<Variant>;
+
+/// A list of alternative valid variant sets.
+pub type ExpectedVariantSets = Vec<VariantSet>;
+
+/// Provides access to expected variants for a type.
+pub trait GetExpectedVariants {
+    /// Returns all expected variant sets.
+    fn get_expected_variants() -> ExpectedVariantSets;
+}
+
+/// Fallback trait for autoref specialization.
+pub trait GetExpectedVariantsFallback {
+    /// Returns empty list by default.
+    fn __get_expected_variants(&self) -> ExpectedVariantSets {
+        vec![]
+    }
+}
+
+impl<T> GetExpectedVariantsFallback for &T {}
+
+/// Specialized trait for autoref specialization.
+pub trait GetExpectedVariantsSpecialized {
+    /// Returns expected variants.
+    fn __get_expected_variants(&self) -> ExpectedVariantSets;
+}
+
+impl<T: GetExpectedVariants> GetExpectedVariantsSpecialized for T {
+    fn __get_expected_variants(&self) -> ExpectedVariantSets {
+        T::get_expected_variants()
+    }
+}
+
+impl<T: GetExpectedVariants> GetExpectedVariants for Option<T> {
+    fn get_expected_variants() -> ExpectedVariantSets {
+        T::get_expected_variants()
+    }
+}
+
+/// Computes the cross product of a list of lists of lists.
+pub fn cross_product(inputs: Vec<ExpectedVariantSets>) -> ExpectedVariantSets {
+    if inputs.is_empty() {
+        return vec![];
+    }
+    let mut result = inputs[0].clone();
+    for next_list in inputs.iter().skip(1) {
+        let mut new_result = Vec::new();
+        for r in &result {
+            for n in next_list {
+                let mut combined = r.clone();
+                combined.extend(n.clone());
+                new_result.push(combined);
+            }
+        }
+        result = new_result;
+    }
+    result
+}
+
+/// Provides access to required variants for a type.
+pub trait RequiredVariants {
+    /// Returns the list of required variants.
+    fn required_variants() -> &'static [&'static str];
+}
+
+/// Wrapper for specialization.
+pub struct MetadataWrap<T>(pub T);
+
+/// Low priority trait for types that do not have variants.
+pub trait LowPriorityVariants {
+    /// Returns empty list of variants.
+    fn get_variants(&self) -> &'static [&'static str] {
+        &[]
+    }
+}
+impl<T> LowPriorityVariants for MetadataWrap<T> {}
+
+/// High priority trait for types that have variants.
+pub trait HighPriorityVariants {
+    /// Returns the list of required variants.
+    fn get_variants(&self) -> &'static [&'static str];
+}
+impl<T: RequiredVariants> HighPriorityVariants for &MetadataWrap<T> {
+    fn get_variants(&self) -> &'static [&'static str] {
+        T::required_variants()
+    }
 }
 
 /// Formats the input (VALUE_TYPE) to an output (DISPLAYED_TYPE) while still having access to the
@@ -151,7 +282,7 @@ pub trait Customized {
     /// Returns the list customization if any.
     fn get_list_customization(&self) -> Option<&ListCustomization>;
     /// Returns the debug outline color if any.
-    fn get_debug_outline(&self) -> Option<har_types::Color>;
+    fn get_debug_outline(&self) -> Option<har_graphics_types::Color>;
 }
 
 /// Helper implementation so we can use Option<&Customized> as it was a non-optional Customized instance.
@@ -210,7 +341,7 @@ impl<T: Customized> Customized for Option<&T> {
         self.as_ref().and_then(|it| it.get_list_customization())
     }
 
-    fn get_debug_outline(&self) -> Option<har_types::Color> {
+    fn get_debug_outline(&self) -> Option<har_graphics_types::Color> {
         self.as_ref().and_then(|it| it.get_debug_outline())
     }
 }
@@ -266,7 +397,7 @@ impl From<UpdateRequest> for UpdatePolicy {
 }
 
 /// A structure that represents an image source
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ImageContentData {
     /// The buffer containing image data
     pub id: ResourceToken,
@@ -300,7 +431,7 @@ impl Debug for ImageContentData {
 /// A structure that represents an image externally rendered
 /// in application specific code (i.e. not by the current
 /// HAR renderer).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExternalImageContent {
     /// An identifier to help storing and retrieving this image
     /// during rendering.
@@ -316,12 +447,93 @@ impl ExternalImageContent {
 }
 
 /// Contains configuration for an animation.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AnimationOverride {
     /// Disables the animation on the current node.
     DisableAnimation,
     /// Overrides the animation with a custom one.
     Custom(AnimationSpec),
+    /// A matrix of transitions.
+    Matrix(AnimationMatrix),
+    /// Plays the underlying Figma animation by name.
+    PlayNamed(AnimationName),
+}
+
+/// Contains customized configuration for a transition inside a Matrix.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TransitionSpec {
+    /// The variant to transition from.
+    pub source_variant: String,
+    /// The variant to transition to.
+    pub target_variant: String,
+    /// The name of the animation block inside the design component.
+    pub animation_name: AnimationName,
+    /// The specification of the animation.
+    pub animation_spec: AnimationSpec,
+}
+
+/// A collection of transitions between variants.
+#[derive(Clone, Debug)]
+pub struct AnimationMatrix {
+    /// List of transitions in this matrix.
+    pub transitions: Vec<TransitionSpec>,
+
+    /// O(1) pre-indexed HashMap of transitions, evaluated lazily per-document.
+    index: Arc<OnceLock<HashMap<String, AnimationSpec>>>,
+}
+
+impl PartialEq for AnimationMatrix {
+    fn eq(&self, other: &Self) -> bool {
+        self.transitions == other.transitions
+    }
+}
+impl Eq for AnimationMatrix {}
+
+impl std::hash::Hash for AnimationMatrix {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.transitions.hash(state);
+    }
+}
+
+impl AnimationMatrix {
+    /// Creates a new `AnimationMatrix` from a list of transition specifications.
+    pub fn new(transitions: Vec<TransitionSpec>) -> Self {
+        Self { transitions, index: Arc::new(OnceLock::new()) }
+    }
+
+    /// Eagerly builds and returns the O(1) variant transition lookup index.
+    pub fn get_index(&self) -> &HashMap<String, AnimationSpec> {
+        self.index.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.transitions.len() * 4);
+            for t in &self.transitions {
+                let from_t = if t.source_variant.is_empty() { "*" } else { &t.source_variant };
+                let to_t = &t.target_variant;
+                let anim_name_sanitized = t
+                    .animation_name
+                    .as_ref()
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or(t.animation_name.as_ref());
+                let anim_t =
+                    if anim_name_sanitized.is_empty() { "Default" } else { anim_name_sanitized };
+
+                let norm_from = from_t.rsplit('=').next().unwrap_or(from_t);
+                let norm_to = to_t.rsplit('=').next().unwrap_or(to_t);
+
+                let norm_key = format!("{}\x1f{}\x1f{}", norm_from, norm_to, anim_t);
+                let _ = map.insert(norm_key, t.animation_spec.clone());
+
+                let exact_key = format!("{}\x1f{}\x1f{}", from_t, to_t, anim_t);
+                let _ = map.insert(exact_key, t.animation_spec.clone());
+            }
+            map
+        })
+    }
+
+    /// Eagerly builds the O(1) variant transition lookup index to avoid lazy allocation churn.
+    pub fn build_index(&self) {
+        let _ = self.get_index();
+    }
 }
 
 /// Contains customized configuration for an animation.
@@ -333,6 +545,24 @@ pub struct AnimationSpec {
     pub animation: Animations,
     /// Optional field.
     pub interrupt_type: Option<StopType>,
+    /// Raw custom timeline data extracted from Figma or overrides.
+    /// This allows frame-by-frame interpolation to override the default timing function.
+    pub custom_timeline: Option<Arc<dc_squoosh_animation::PropertyLookup>>,
+}
+
+impl Eq for AnimationSpec {}
+
+impl std::hash::Hash for AnimationSpec {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.initial_delay.hash(state);
+        self.animation.hash(state);
+        self.interrupt_type.hash(state);
+        if let Some(ref ct) = self.custom_timeline {
+            Arc::as_ptr(ct).hash(state);
+        } else {
+            0.hash(state);
+        }
+    }
 }
 
 impl AnimationOverride {
@@ -343,27 +573,31 @@ impl AnimationOverride {
         Self::Custom(AnimationSpec::new(initial_delay, animation))
     }
 
-    /// Adjusts the animation's timing by inheriting the delay from a parent specification.
+    /// Adjusts the animation's timing and behavior by inheriting properties from a parent
+    /// specification.
     ///
     /// This is used to ensure that a child animation starts at the same relative offset
-    /// as its parent, creating a cohesive propagation effect. If the current animation
-    /// is a "fresh" spec (local or default), this method applies the parent's existing
-    /// `initial_delay`.
+    /// as its parent, creating a cohesive propagation effect. Additionally, it ensures
+    /// that custom Figma timelines defined on a parent component are propagated down to
+    /// its children unless the child explicitly defined its own.
     ///
     /// # Behavior
-    /// * If `self` is `Custom` and `parent` is `Custom`, the parent's `initial_delay` is added
-    ///   to this animation's current `initial_delay`. If `self` has no `initial_delay`,
-    ///   the parent's delay becomes the new `initial_delay`.
-    ///   `self` is returned unmodified.
+    /// * **Delay Inheritance**: If `self` is `Custom` and `parent` is `Custom`, the parent's
+    ///   `initial_delay` is added to this animation's existing delay (if any).
+    /// * **Timeline Inheritance**: If `self` is `Custom` and has no `custom_timeline`, it will
+    ///   inherit the `custom_timeline` from a `Custom` or `Timelines` parent override.
     ///
     /// # Arguments
-    /// * `parent` - The optional parent override to inherit the delay from.
-    pub fn with_parent_delay(mut self, parent: Option<&AnimationOverride>) -> Self {
+    /// * `parent` - The optional parent override to inherit the delay and timelines from.
+    pub fn inherit_from_parent(mut self, parent: Option<&AnimationOverride>) -> Self {
         if let (AnimationOverride::Custom(ref mut spec), Some(AnimationOverride::Custom(p_spec))) =
             (&mut self, parent)
         {
             if let Some(delay) = p_spec.initial_delay {
                 spec.delay(delay);
+            }
+            if spec.custom_timeline.is_none() {
+                spec.custom_timeline = p_spec.custom_timeline.clone();
             }
         }
         self
@@ -372,7 +606,7 @@ impl AnimationOverride {
 impl AnimationSpec {
     /// Creates a new animation spec.
     pub fn new(initial_delay: Option<Duration>, animation: Animations) -> Self {
-        Self { initial_delay, animation, interrupt_type: None }
+        Self { initial_delay, animation, interrupt_type: None, custom_timeline: None }
     }
 
     /// Applies the initial delay to the given instant.
@@ -555,7 +789,7 @@ mod animation_override_tests {
         // Child starts with no delay
         let child = AnimationOverride::Custom(create_spec(None));
 
-        let result = child.with_parent_delay(Some(&parent));
+        let result = child.inherit_from_parent(Some(&parent));
 
         if let AnimationOverride::Custom(spec) = result {
             assert_eq!(spec.initial_delay, Some(parent_delay));
@@ -571,7 +805,7 @@ mod animation_override_tests {
         let child_delay = Duration::from_millis(100);
         let child = AnimationOverride::Custom(create_spec(Some(child_delay)));
 
-        let result = child.with_parent_delay(Some(&parent));
+        let result = child.inherit_from_parent(Some(&parent));
 
         if let AnimationOverride::Custom(spec) = result {
             // Should keep its original delay because parent had None
@@ -584,7 +818,7 @@ mod animation_override_tests {
         let parent = AnimationOverride::DisableAnimation;
         let child = AnimationOverride::Custom(create_spec(None));
 
-        let result = child.with_parent_delay(Some(&parent));
+        let result = child.inherit_from_parent(Some(&parent));
 
         // Result should be identical to the original child
         assert!(matches!(result, AnimationOverride::Custom(_)));
@@ -598,7 +832,7 @@ mod animation_override_tests {
         let child_delay = Duration::from_millis(100);
         let child = AnimationOverride::Custom(create_spec(Some(child_delay)));
 
-        let result = child.with_parent_delay(Some(&parent));
+        let result = child.inherit_from_parent(Some(&parent));
 
         if let AnimationOverride::Custom(spec) = result {
             assert_eq!(spec.initial_delay, Some(parent_delay + child_delay));
@@ -759,6 +993,24 @@ mod tests {
         assert_eq!(customizations, expected);
         assert_eq!(model.get_root_node(1), Some("foo_bar".to_string()));
         assert_eq!(model.get_root_node(2), None);
+    }
+
+    #[test]
+    fn test_metadata() {
+        assert_eq!(Model::NODE_ID_TEXT, "node1");
+        assert_eq!(Model::NODE_ID_VISIBILITY, "node2");
+        assert_eq!(Model::NODE_ID_MY_TYPE, "node3");
+        assert_eq!(Model::NODE_ID_VARIANT_ENUM, "node4");
+
+        let metadata = Model::metadata();
+        assert_eq!(metadata.len(), 8);
+        assert_eq!(metadata[0].field_name, "text");
+        assert_eq!(metadata[0].node_id, "node1");
+        assert!(!metadata[0].interactive);
+
+        assert_eq!(metadata[6].field_name, "_interactive_only");
+        assert_eq!(metadata[6].node_id, "node8");
+        assert!(metadata[6].interactive);
     }
 
     #[test]

@@ -30,18 +30,21 @@ impl InteractionHelper {
         Self { nodes }
     }
 
-    /// Creates a new instance using a display list.
-    pub fn from_display_list(dl: &[DisplayListEntry]) -> Self {
+    /// Creates a new `InteractionHelper` from the interactive nodes in a display list.
+    pub fn from_display_list(dl: &[DisplayListEntry<'_>]) -> Self {
         InteractionHelper::new(
             dl.iter()
                 .rev()
                 .filter(|dl| dl.interactive && dl.name.is_some())
                 // TODO: Consider moving away from bounds alone and do better hit testing that
                 // also considers the view shape.
+                // SAFETY: The preceding filter guarantees dl.name is Some.
                 .map(|dl| {
-                    // Safe expect: dl is filtered by name.is_some().
                     (
-                        dl.name.clone().expect("Interactive nodes must have a name"),
+                        dl.name
+                            .as_ref()
+                            .expect("Interactive node in display list must have a valid name")
+                            .to_string(),
                         dl.absolute_bounds,
                     )
                 })
@@ -138,21 +141,21 @@ mod tests {
         };
         let dl = vec![
             DisplayListEntry {
-                name: Some("node1".to_string()),
+                name: Some("node1".into()),
                 bounds: Rect { x: 10.0, y: 10.0, width: 100.0, height: 100.0 },
                 absolute_bounds: Rect { x: 10.0, y: 10.0, width: 100.0, height: 100.0 },
                 interactive: true,
                 appearance: appearance.clone(),
             },
             DisplayListEntry {
-                name: Some("node2".to_string()),
+                name: Some("node2".into()),
                 bounds: Rect { x: 0.0, y: 0.0, width: 10.0, height: 10.0 },
                 absolute_bounds: Rect { x: 0.0, y: 0.0, width: 10.0, height: 10.0 },
                 interactive: false,
                 appearance: appearance.clone(),
             },
             DisplayListEntry {
-                name: Some("node3".to_string()),
+                name: Some("node3".into()),
                 bounds: Rect { x: 50.0, y: 50.0, width: 100.0, height: 100.0 },
                 absolute_bounds: Rect { x: 50.0, y: 50.0, width: 100.0, height: 100.0 },
                 interactive: true,
@@ -174,14 +177,14 @@ mod tests {
         };
         let dl = vec![
             DisplayListEntry {
-                name: Some("node1".to_string()),
+                name: Some("node1".into()),
                 bounds: Rect { x: 10.0, y: 10.0, width: 100.0, height: 100.0 },
                 absolute_bounds: Rect { x: 10.0, y: 10.0, width: 100.0, height: 100.0 },
                 interactive: true,
                 appearance: appearance.clone(),
             },
             DisplayListEntry {
-                name: Some("node2".to_string()),
+                name: Some("node2".into()),
                 bounds: Rect { x: 10.0, y: 10.0, width: 100.0, height: 100.0 },
                 absolute_bounds: Rect { x: 10.0, y: 10.0, width: 100.0, height: 100.0 },
                 interactive: true,

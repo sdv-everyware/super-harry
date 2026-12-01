@@ -1,0 +1,7 @@
+{
+  "base_config_path": "common/config/base-config.json",
+  "camera_config_file_path": "sdv/config/harry-camera-config-android.json",
+  "chimes_config_file_path": "sdv/config/harry-chimes-config.json",
+  "locales_path": "common/localization/locales",
+  "fonts_path": "common/localization/fonts"
+}

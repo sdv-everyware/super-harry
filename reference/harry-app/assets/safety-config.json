@@ -1,9 +1,9 @@
 {
-  "document_id": "CuF1b1eAIukB6YszX6B5OZ",
+  "document_id": "cluster_main.dcf",
   "documents" : [
     {
-      "root_node_id" : "#Stage",
-      "display_id" : 1,
+      "root_node_id": "#HAR-stage",
+      "display_id": 2,
       "states" : {
         "abs": "#telltale/abs",
         "airbag": "#telltale/airbag",
@@ -21,8 +21,8 @@
   ,
   "displays": [
     {
-      "document_id": "CuF1b1eAIukB6YszX6B5OZ",
-      "id": 1,
+      "document_id": "cluster_main.dcf",
+      "id": 2,
       "width": 1920,
       "height": 720
     }

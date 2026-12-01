@@ -26,16 +26,15 @@ use har_gl_context::HarGlContextManager;
 use har_platform_api::error::Error;
 use har_platform_api::graphics::DisplayRotation;
 use har_platform_api::graphics::GlContextFactory;
-use har_platform_api::graphics::HarPbufferSurfaceContextId;
+use har_platform_api::graphics::HarSurfacelessContextId;
 use har_platform_api::graphics::{GLContext, GLContextError};
 use har_platform_api::graphics::{Renderer, TakeScreenshot};
 use har_platform_api::looper::observer::{RenderObserver, SimpleRenderObserver};
-use har_platform_api::looper::ExternalRendererMessage;
-use har_platform_api::looper::ViewDescriptor;
-use har_platform_api::looper::{load_resources_from_doc, UiEventListener};
-use har_platform_api::looper::{DisplayId, Looper, LooperMessage, LooperOptions, RendererHelper};
-use har_platform_api::looper::{ExternalRenderer, ExternalScene, HarGlDisplay};
-use har_platform_api::looper::{Screenshot, TickOutput};
+use har_platform_api::looper::{
+    load_resources_from_doc, DisplayId, ExternalRenderer, ExternalRendererMessage, ExternalScene,
+    HarGlDisplay, Looper, LooperMessage, LooperOptions, RenderToken, RendererHelper, Screenshot,
+    TickOutput, UiEventListener, ViewDescriptor, ViewDescriptors,
+};
 use impeller_renderer::ImpellerRenderer;
 use log::{error, info, warn};
 use std::cell::RefCell;
@@ -117,6 +116,8 @@ pub struct LooperImpl<FactoryType: RendererHelper> {
     /// Optional observer for render events.
     pub observer: Option<SimpleRenderObserver>,
     external_context_to_display_ids: HashMap<String, Vec<DisplayId>>,
+    last_view_descriptors: Option<ViewDescriptors>,
+    render_complete_callback: Box<dyn Fn(RenderToken) + 'static>,
 }
 
 // DisplayContext only enforces the Renderer trait.
@@ -177,7 +178,9 @@ impl DisplayContext {
         // Reduce the display list to a list of external image tags.
         let external_images: HashMap<String, _> = (view.display_list.iter())
             .filter_map(|e| match &e.appearance {
-                DisplayListAppearance::ExternalImage { tag, rect, .. } => Some((tag.clone(), rect)),
+                DisplayListAppearance::ExternalImage { tag, rect, .. } => {
+                    Some((tag.to_string(), rect))
+                }
                 _ => None,
             })
             .collect();
@@ -232,7 +235,11 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
     /// * `options`: The main looper args
     /// * `renderer_factory`: To create a renderer the looper can use
     /// * `looper_rx`: The receive channel to control the looper
-    fn new(options: LooperOptions, renderer_factory: FactoryType) -> Result<Self, Error> {
+    fn new<FrameCallbackType: Fn(RenderToken) + 'static>(
+        options: LooperOptions,
+        renderer_factory: FactoryType,
+        on_frame_complete_callback: FrameCallbackType,
+    ) -> Result<Self, Error> {
         let factory = Arc::new(DefaultHarGlContextFactory::new());
         let manager = HarGlContextManager::new(factory.clone());
         let mut looper = LooperImpl {
@@ -243,6 +250,8 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             gl_context_factory: factory,
             gl_context_manager: Rc::new(RefCell::new(manager)),
             external_context_to_display_ids: HashMap::new(),
+            last_view_descriptors: None,
+            render_complete_callback: Box::new(on_frame_complete_callback),
         };
         looper.add_display(options)?;
 
@@ -339,6 +348,28 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                 }
                 Ok(TickOutput { screenshots: None })
             }
+            LooperMessage::Clear(display_ids) => {
+                for id in display_ids {
+                    if let Some(display_context) = self.display_contexts.get_mut(&id) {
+                        // SAFETY:
+                        // 1. The looper runs entirely on a single thread, ensuring no other
+                        //    thread is using this OpenGL context concurrently when calling
+                        //    `make_current`.
+                        // 2. We verify `make_current` succeeds (via `?`) before calling
+                        //    `clear`, ensuring the context is current on the calling thread
+                        //    when clearing.
+                        unsafe {
+                            display_context.make_current()?;
+                            display_context.renderer.clear()?;
+                        }
+                    }
+                }
+                if let Some(last) = self.last_view_descriptors.take() {
+                    let token = last.into_render_token();
+                    (self.render_complete_callback)(token);
+                }
+                Ok(TickOutput { screenshots: None })
+            }
             LooperMessage::ResourceManagerMessage(message) => {
                 log::trace!("Received ResourceManagerMessage {:?}", message);
                 for window_context in self.display_contexts.values_mut() {
@@ -362,8 +393,10 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                     matches!(looper_message, LooperMessage::DisplayListAndCamera { .. });
                 let (view_descriptors, doc, image_keys) = match looper_message {
                     LooperMessage::DocumentAndDisplayList(doc, dl, image_keys) => {
-                        (dl, Some(doc), Some(image_keys))
+                        (Some(dl), Some(doc), Some(image_keys))
                     }
+                    LooperMessage::DisplayListAndCamera(dl) => (Some(dl), None, None),
+                    LooperMessage::DisplayList(dl) => (Some(dl), None, None),
                     _ => {
                         let (dl, doc) = looper_message.extract_view_descriptor();
                         (dl, doc, None)
@@ -371,92 +404,125 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                 };
                 let mut tick_output = TickOutput::default();
 
-                for view_descriptor in view_descriptors.iter() {
-                    let display_context =
-                        self.display_contexts.get_mut(&view_descriptor.display_id);
-                    if let Some(display_context) = display_context {
-                        if doc.is_some() || new_image_available {
-                            // SAFETY: This context is private and only used by the looper thread,
-                            // so it's safe to make its GL context current.
-                            unsafe {
-                                display_context.make_current()?;
-                            }
+                if let Some(views) = view_descriptors {
+                    let render_result = (|| -> Result<(), Error> {
+                        for view_descriptor in views.views() {
+                            let display_context =
+                                self.display_contexts.get_mut(&view_descriptor.display_id);
+                            if let Some(display_context) = display_context {
+                                if doc.is_some() || new_image_available {
+                                    // SAFETY: This context is private and only used by the
+                                    // looper thread, so it's safe to make its GL context
+                                    // current.
+                                    unsafe {
+                                        display_context.make_current()?;
+                                    }
 
-                            if let (Some(doc), Some(image_keys)) =
-                                (doc.as_ref(), image_keys.as_ref())
-                            {
-                                let keys = image_keys.get(&view_descriptor.display_id).cloned();
-                                if keys.is_some() {
-                                    log::info!(
-                                        "Loading {} images for display {}",
-                                        keys.as_ref().map_or(0, |k| k.len()),
-                                        view_descriptor.display_id
+                                    if let (Some(doc), Some(image_keys)) =
+                                        (doc.as_ref(), image_keys.as_ref())
+                                    {
+                                        let keys =
+                                            image_keys.get(&view_descriptor.display_id).cloned();
+                                        self.renderer_factory
+                                            .clear_fonts(&mut *display_context.renderer)?;
+                                        display_context
+                                            .renderer
+                                            .load_images(doc, keys)
+                                            .expect("Cannot load images from the document");
+                                        if let Err(e) = self
+                                            .renderer_factory
+                                            .load_deferred_fonts(&mut *display_context.renderer)
+                                        {
+                                            log::error!("Failed to load deferred fonts: {:?}", e);
+                                        }
+                                    } else if let Some(ref doc) = doc {
+                                        log::info!("Got new document, but image_key missing!");
+                                        self.renderer_factory
+                                            .clear_fonts(&mut *display_context.renderer)?;
+                                        load_resources_from_doc(
+                                            &mut *display_context.renderer,
+                                            doc,
+                                        )
+                                        .expect("Cannot load images from the document.");
+                                        if let Err(e) = self
+                                            .renderer_factory
+                                            .load_deferred_fonts(&mut *display_context.renderer)
+                                        {
+                                            log::error!("Failed to load deferred fonts: {:?}", e);
+                                        }
+                                    }
+
+                                    // See if we need to load an updated image into the renderer.
+                                    if new_image_available {
+                                        // SAFETY: We just make the context current above,
+                                        // so it's safe to load images.
+                                        unsafe {
+                                            display_context.renderer.load_additional_images(
+                                                &view_descriptor.display_list,
+                                            )?;
+                                        }
+                                    }
+                                }
+
+                                // Update visibility of external renderers based on the
+                                // contents of the new display list.
+                                display_context.update_ext_scene_visibility(view_descriptor);
+
+                                for renderer in display_context.external_renderers.values() {
+                                    renderer
+                                        .message_port
+                                        .send(ExternalRendererMessage::RenderStart)
+                                        .expect("Failed to send message to external renderer");
+                                }
+
+                                // SAFETY: Rendering requires the GL context to be current. We have
+                                // made the context current earlier in this same code block, on the
+                                // same thread, and have not yielded control. Therefore, the
+                                // context is guaranteed to be current here.
+                                unsafe {
+                                    // Render the display list
+                                    display_context.render(
+                                        view_descriptor.display_id,
+                                        &view_descriptor.display_list,
+                                        &self.observer,
                                     );
                                 }
-                                display_context
-                                    .renderer
-                                    .load_images(doc, keys)
-                                    .expect("Cannot load images from the document");
-                            } else if let Some(ref doc) = doc {
-                                log::info!("Got new document, but image_key missing!");
-                                load_resources_from_doc(&mut *display_context.renderer, doc)
-                                    .expect("Cannot load images from the document.");
-                            }
 
-                            // See if we need to load an updated image into the renderer.
-                            if new_image_available {
-                                // SAFETY: We just make the context current above, so it's safe
-                                // to load images.
-                                unsafe {
-                                    display_context
-                                        .renderer
-                                        .load_additional_images(&view_descriptor.display_list)?;
+                                for renderer in display_context.external_renderers.values() {
+                                    renderer
+                                        .message_port
+                                        .send(ExternalRendererMessage::SwapComplete)
+                                        .expect("Failed to send message to external renderer");
+                                }
+
+                                // This will only be exercised if screenshots are enabled for the
+                                // looper. This is only the case for
+                                // headless, tooling and debug code.
+                                if let Ok(screenshot) = display_context.renderer.screenshot() {
+                                    tick_output.add_screenshot(Screenshot {
+                                        display_id: view_descriptor.display_id,
+                                        width: screenshot.width as u32,
+                                        height: screenshot.height as u32,
+                                        data: screenshot.bytes,
+                                    });
                                 }
                             }
                         }
+                        Ok(())
+                    })();
 
-                        // Update visibility of external renderers based on the contents of the
-                        // new display list.
-                        display_context.update_ext_scene_visibility(view_descriptor);
-
-                        for renderer in display_context.external_renderers.values() {
-                            renderer
-                                .message_port
-                                .send(ExternalRendererMessage::RenderStart)
-                                .expect("Failed to send message to external renderer");
-                        }
-
-                        // SAFETY: Rendering requires the GL context to be current. We have
-                        // made the context current earlier in this same code block, on the
-                        // same thread, and have not yielded control. Therefore, the
-                        // context is guaranteed to be current here.
-                        unsafe {
-                            // Render the display list
-                            display_context.render(
-                                view_descriptor.display_id,
-                                &view_descriptor.display_list,
-                                &self.observer,
-                            );
-                        }
-
-                        for renderer in display_context.external_renderers.values() {
-                            renderer
-                                .message_port
-                                .send(ExternalRendererMessage::SwapComplete)
-                                .expect("Failed to send message to external renderer");
-                        }
-
-                        // This will only be exercised if screenshots are enabled for the looper.
-                        // This is only the case for headless, tooling and debug code.
-                        if let Ok(screenshot) = display_context.renderer.screenshot() {
-                            tick_output.add_screenshot(Screenshot {
-                                display_id: view_descriptor.display_id,
-                                width: screenshot.width as u32,
-                                height: screenshot.height as u32,
-                                data: screenshot.bytes,
-                            });
-                        }
+                    let previous = self.last_view_descriptors.replace(views);
+                    if let Some(prev) = previous {
+                        let token = prev.into_render_token();
+                        (self.render_complete_callback)(token);
                     }
+                    if let Some(spare) =
+                        self.last_view_descriptors.as_mut().and_then(|vd| vd.return_spare_tokens())
+                    {
+                        (self.render_complete_callback)(spare);
+                    }
+
+                    render_result?;
                 }
                 Ok(tick_output)
             }
@@ -468,7 +534,20 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
         for looper_message in looper_rx {
             if let LooperMessage::Exit = looper_message {
                 info!("Exit request received. Stopping the looper.");
+                if let Some(last) = self.last_view_descriptors.take() {
+                    let token = last.into_render_token();
+                    (self.render_complete_callback)(token);
+                }
                 return Ok(());
+            }
+            if let LooperMessage::AddDisplay(options, response_sender) = looper_message {
+                info!("AddDisplay request received. Initializing new display.");
+                let result = self.add_display(*options);
+                if let Err(ref e) = result {
+                    log::error!("Failed to add display: {:?}", e);
+                }
+                let _ = response_sender.send(result);
+                continue;
             }
             let _ = self.tick(looper_message)?;
         }
@@ -508,7 +587,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
         let scaled_width = (width as f32 * scale) as u32;
         let scaled_height = (height as f32 * scale) as u32;
 
-        let context_id = HarGlContextId::Pbuffer(HarPbufferSurfaceContextId {
+        let context_id = HarGlContextId::Surfaceless(HarSurfacelessContextId {
             unique_id: Some(display_id.to_string()),
             width: scaled_width,
             height: scaled_height,
@@ -685,7 +764,7 @@ mod tests {
             driverui_health_node_id: "#android/encoded-data".to_string(),
         };
         println!("instantiate_looper: calling LooperImpl::new()");
-        LooperImpl::new(options, helper)
+        LooperImpl::new(options, helper, |_| {})
     }
     // TODO: b/322809671 - Update CI docker to run tests.
     #[ignore]

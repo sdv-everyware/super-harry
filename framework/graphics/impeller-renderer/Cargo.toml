@@ -25,16 +25,19 @@ debug-background = []
 [dependencies]
 dc_bundle = { workspace = true }
 display_list = { workspace = true }
+display_safety_flags = { workspace = true }
 external-image = { workspace = true }
 gl = { workspace = true }
 har-platform-api = { workspace = true }
+har-graphics-types = { workspace = true }
 har-types = { workspace = true }
-image = { workspace = true , default-features = false, features = ["png"] }
+image = { workspace = true , default-features = false, features = ["png", "webp"] }
 impeller = { workspace = true }
 ktx-utils = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }
+static_assertions = { workspace = true }
 squoosh = { workspace = true }
 tracing = { workspace = true }

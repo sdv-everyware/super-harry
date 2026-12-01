@@ -33,7 +33,7 @@ declare_surfman!();
 fn main() {
     let connection = Connection::new().unwrap();
     let adapter = connection.create_hardware_adapter().unwrap();
-    let mut device = connection.create_device(&adapter).unwrap();
+    let device = connection.create_device(&adapter).unwrap();
 
     let context_attributes =
         ContextAttributes { version: GLVersion::new(3, 3), flags: ContextAttributeFlags::DEPTH };
@@ -97,18 +97,25 @@ fn main() {
         (fbo, color_tex)
     };
 
+    let base_path =
+        if std::path::Path::new("service/harry-prebuilt/data/assets/common/adas").exists() {
+            std::path::Path::new("service/harry-prebuilt/data/assets/common/adas")
+        } else {
+            std::path::Path::new("../../../service/harry-prebuilt/data/assets/common/adas")
+        };
+
     let mut renderer = Renderer::new(
         |symbol| device.get_proc_address(&context, symbol),
         io::BufReader::new(
-            File::open("resources/run/road_scene/field/ggx/specular.ktx2")
+            File::open(base_path.join("run/road_scene/field/ggx/specular.ktx2"))
                 .expect("Need specular.ktx2"),
         ),
         io::BufReader::new(
-            File::open("resources/run/road_scene/field/lambertian/diffuse.ktx2")
+            File::open(base_path.join("run/road_scene/field/lambertian/diffuse.ktx2"))
                 .expect("Need diffuse.ktx2"),
         ),
         io::BufReader::new(
-            File::open("resources/run/road_scene/lut_ggx.bin").expect("Need lut_ggx.bin"),
+            File::open(base_path.join("run/road_scene/lut_ggx.bin")).expect("Need lut_ggx.bin"),
         ),
     )
     .unwrap();

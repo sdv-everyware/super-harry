@@ -29,6 +29,7 @@ rust_defaults {
         "libhar_screencap",
         "libhar_correlation_filter_algorithm",
         "libhar_telltale_algorithm_interface",
+        "libhar_ransac",
     ],
     arch: {
         riscv64: {
@@ -36,7 +37,6 @@ rust_defaults {
         },
     },
     product_available: true,
-    vendor_available: true,
     min_sdk_version: "29",
     host_supported: true,
     visibility: [
@@ -78,5 +78,21 @@ rust_test {
     host_supported: true,
     rustlibs: [
         "libhar_cv",
+        "libenv_logger",
     ],
+}
+
+rust_test {
+    name: "har_cv_unit_test",
+    defaults: ["har_cv@rust_defaults"],
+    srcs: ["src/lib.rs"],
+    test_suites: [
+        "automotive-sdv-tests",
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
+    test_options: {
+        unit_test: true,
+    },
+    host_supported: true,
 }

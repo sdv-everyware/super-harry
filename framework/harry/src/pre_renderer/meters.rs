@@ -17,9 +17,8 @@
 use crate::path_measure::PathMeasure;
 use customizations::Customized;
 use display_list::DisplayListAppearance;
+use har_graphics_types::{PathElement, StrokeCap};
 use squoosh::drawable::bounds::Rect;
-use squoosh::drawable::shape::PathElement;
-use squoosh::drawable::shape::StrokeCap;
 use squoosh::drawable::shape::VectorPath;
 use squoosh::drawable::style::MeterData;
 use squoosh::drawable::style::Style;
@@ -37,12 +36,12 @@ use squoosh::drawable::transform::Transform;
 /// * `view_customization` - The customizations applied to the view, containing the meter value.
 /// * `stroke_cap` - The stroke cap style to use for the arc.
 /// * `inner_radius` - The inner radius of the arc (for donut shapes).
-pub fn maybe_get_arc_meter(
+pub fn maybe_get_arc_meter<'a>(
     style: &Style,
     view_customization: Option<&impl Customized>,
     stroke_cap: &StrokeCap,
     inner_radius: f32,
-) -> Option<DisplayListAppearance> {
+) -> Option<DisplayListAppearance<'a>> {
     let Some(meter_data) = &style.meter_data else {
         // No meter data defined for this view. Draw it normally.
         return None;
@@ -297,8 +296,8 @@ pub fn maybe_get_progress_vector(
 mod tests {
     use super::*;
     use crate::pre_renderer::test_utils::tests::MockCustomized;
+    use har_graphics_types::{PathCommand, WindingRule};
     use squoosh::drawable::bounds::Size;
-    use squoosh::drawable::shape::{PathCommand, WindingRule};
     use squoosh::drawable::style::{MeterData, Style};
 
     #[test]

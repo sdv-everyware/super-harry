@@ -33,7 +33,7 @@ rust_defaults {
         "//apex_available:platform",
         "//apex_available:anyapex",
     ],
-    vendor_available: true,
+    product_available: true,
     min_sdk_version: "29",
     arch: {
         riscv64: {

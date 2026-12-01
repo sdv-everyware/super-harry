@@ -19,7 +19,7 @@ use glutin::config::ConfigTemplateBuilder;
 use glutin::config::GlConfig;
 use glutin::context::ContextApi;
 use glutin::context::ContextAttributesBuilder;
-use glutin::context::NotCurrentGlContextSurfaceAccessor;
+use glutin::context::NotCurrentGlContext;
 use glutin::context::PossiblyCurrentContext;
 use glutin::display::GetGlDisplay;
 use glutin::display::GlDisplay;
@@ -28,10 +28,9 @@ use glutin::surface::WindowSurface;
 use glutin_winit::DisplayBuilder;
 use glutin_winit::GlWindow;
 use har_platform_api::error::Error;
-use raw_window_handle::HasRawWindowHandle;
 use winit::event_loop::EventLoop;
+use winit::raw_window_handle::HasWindowHandle;
 use winit::window::Window;
-use winit::window::WindowBuilder;
 
 /// Creates, and opens a new winit window, initializing GL contexts for it.
 /// Returns context and surface for rendering to created window
@@ -40,11 +39,11 @@ pub fn create_window_with_gl(
     width: u32,
     height: u32,
 ) -> Result<(Window, Surface<WindowSurface>, PossiblyCurrentContext), Error> {
-    let window_builder = WindowBuilder::new()
+    let window_attributes = Window::default_attributes()
         .with_inner_size(winit::dpi::PhysicalSize::new(width, height))
         .with_title("HAR Parity debugger");
 
-    let display_builder = DisplayBuilder::new().with_window_builder(Some(window_builder));
+    let display_builder = DisplayBuilder::new().with_window_attributes(Some(window_attributes));
 
     let (Some(window), gl_config) = display_builder
         .build(event_loop, ConfigTemplateBuilder::new(), choose_config)
@@ -55,7 +54,12 @@ pub fn create_window_with_gl(
         return Err(Error::from("Failed to set up winit/glutin window and display"));
     };
 
-    let attrs = window.build_surface_attributes(<_>::default());
+    let attrs = window
+        .build_surface_attributes(<_>::default())
+        .expect("Failed to build surface attributes");
+
+    // SAFETY: The window creation and build_surface_attributes calls above succeeded,
+    // so it's safe to use the RawWindowHandle in attrs to create a window surface.
     let gl_surface = unsafe {
         gl_config
             .display()
@@ -63,6 +67,8 @@ pub fn create_window_with_gl(
             .map_err(|err| Error::from(format!("Failed to create window GL surface: {:?}", err)))?
     };
 
+    // SAFETY: The window creation and build_surface_attributes calls above succeeded,
+    // so it's safe to use the RawWindowHandle in attrs to create an OpenGL ES context.
     let not_current_context = unsafe {
         gl_config
             .display()
@@ -70,7 +76,7 @@ pub fn create_window_with_gl(
                 &gl_config,
                 &ContextAttributesBuilder::new()
                     .with_context_api(ContextApi::Gles(None))
-                    .build(Some(window.raw_window_handle())),
+                    .build(window.window_handle().ok().map(|h| h.as_raw())),
             )
             .map_err(|err| Error::from(format!("Failed to create window GL context: {:?}", err)))?
     };

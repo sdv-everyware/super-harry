@@ -1,0 +1,61 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_defaults {
+    name: "libadas_renderer_defaults",
+    crate_name: "adas_renderer",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.1",
+    srcs: ["src/lib.rs"],
+    edition: "2018",
+    rustlibs: [
+        "libbincode",
+        "libbyteorder",
+        "libglam",
+        "libglow",
+        "librayon",
+        "libserde",
+        "libserde_bytes",
+        "libsmallvec",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    product_available: true,
+    min_sdk_version: "29",
+}
+
+rust_library {
+    name: "libadas_renderer",
+    defaults: ["libadas_renderer_defaults"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}
+
+rust_test {
+    name: "adas_renderer_tests",
+    defaults: ["libadas_renderer_defaults"],
+    test_suites: [
+        "display-safety-unit-tests",
+    ],
+    auto_gen_config: true,
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}

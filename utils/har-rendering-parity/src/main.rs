@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 The Android Open Source Project
+ * Copyright (C) 2026 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -32,21 +32,32 @@ mod design_compose_parity {
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct HarRenderingParityCmdLineOptions {
-    /// Path for saving generated images and test reports. If the directory does not exist, this application will return an error.
+    /// Path for saving generated images and test reports.
     #[arg(short, long, env = "ARTIFACTS_OUTPUT_DIR", required_unless_present_any = ["help", "version"])]
     output: Option<String>,
+
+    /// Sync layout and screenshots from Figma before rendering the report.
+    /// This requires a valid FIGMA_ACCESS_TOKEN environment variable.
+    #[arg(long, default_value_t = false)]
+    online: bool,
 }
+
 fn main() -> Result<(), Error> {
     SimpleLogger::new().with_level(LevelFilter::Info).env().init().unwrap();
 
-    let args = HarRenderingParityCmdLineOptions::parse(); // Parse command-line arguments using clap
+    let args = HarRenderingParityCmdLineOptions::parse();
 
-    let output_root = PathBuf::from(args.output.expect("ARTIFACTS_OUTPUT_DIR is required"));
-    let run_id = chrono::Local::now().to_rfc3339();
-    let output_dir = output_root.join(format!("rendering-parity-run-{}", run_id));
+    if args.online {
+        if std::env::var("FIGMA_ACCESS_TOKEN").is_err() {
+            return Err(Error::Msg(
+                "FIGMA_ACCESS_TOKEN must be defined to run in --online mode.".to_string(),
+            ));
+        }
+    }
 
-    // Carry the string paths over to the returned options as paths (if possible).
-    let args = RenderingParityRunnerArgs {
+    let output_dir = PathBuf::from(args.output.expect("ARTIFACTS_OUTPUT_DIR is required"));
+
+    let runner_args = RenderingParityRunnerArgs {
         design_compose_design_docs: PathBuf::from(
             design_compose_parity::DESIGN_COMPOSE_DOCUMENTS_DIR,
         ),
@@ -60,14 +71,36 @@ fn main() -> Result<(), Error> {
         design_compose_screenshots_out: output_dir.join("design_compose_screenshots"),
         figma_screenshots_out: output_dir.join("figma_screenshots"),
         report_dir: output_dir,
+        online: args.online,
     };
-    fs::create_dir_all(&args.design_docs_cache).expect("Failed to create design_docs dir");
-    fs::create_dir_all(&args.harry_screenshots_out)
+
+    fs::create_dir_all(&runner_args.design_docs_cache).expect("Failed to create design_docs dir");
+    fs::create_dir_all(&runner_args.harry_screenshots_out)
         .expect("Failed to create harry_screenshots dir");
-    fs::create_dir_all(&args.design_compose_screenshots_out)
+    fs::create_dir_all(&runner_args.design_compose_screenshots_out)
         .expect("Failed to create design_compose_screenshots dir");
-    fs::create_dir_all(&args.figma_screenshots_out)
+    fs::create_dir_all(&runner_args.figma_screenshots_out)
         .expect("Failed to create figma_screenshots dir");
 
-    run_tests(args)
+    let res = run_tests(runner_args);
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+
+    let exit_code = match res {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {:?}", e);
+            let _ = std::io::stderr().flush();
+            1
+        }
+    };
+
+    // Immediate exit is required to bypass a known NVIDIA driver crash
+    // in EGL exit handlers. Bypassing cleanup is safe here because this is a CLI
+    // tool at the end of its execution, and the OS will reclaim all resources.
+    // SAFETY: `_exit` is always sound to call.
+    unsafe {
+        libc::_exit(exit_code);
+    }
 }

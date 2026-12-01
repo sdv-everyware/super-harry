@@ -1,2 +1,0 @@
-# Defines the IP address of the HAR Safety Monitor.
-system_restricted_prop(product_harplatform_props)

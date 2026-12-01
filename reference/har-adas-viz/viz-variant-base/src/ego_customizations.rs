@@ -26,12 +26,49 @@ pub struct EgoCustomizations {
     pub(crate) body_state: BodyState,
     pub(crate) material_customizations: Vec<MaterialCustomization<'static>>,
     pub(crate) node_customizations: Vec<NodeCustomization<'static>>,
+    pub(crate) door_opening: [f32; 6], // [driver, passenger, rl, rr, front_trunk, rear_trunk]
 }
 
 impl EgoCustomizations {
     /// Constructs a new, default `EgoCustomizations`.
     pub fn new() -> EgoCustomizations {
         Self::default()
+    }
+
+    /// Checks if a door is open based on its animation factor.
+    pub fn is_door_open(&self, index: usize) -> bool {
+        self.door_opening[index] > 0.001
+    }
+
+    /// Returns the wheel steering angle in degrees.
+    pub fn get_wheel_steering_angle(&self) -> f32 {
+        self.wheel_steering_angle
+    }
+
+    /// Returns the custom body paint configuration if set.
+    pub fn get_body_paint(&self) -> Option<CarVizBodyPaint> {
+        self.body_paint
+    }
+
+    /// Returns the seatbelt warning state and status.
+    pub fn get_seatbelt_state(&self) -> (bool, SeatbeltState) {
+        self.seatbelt_state
+    }
+
+    /// Returns the vehicle exterior lights state.
+    pub fn get_light_state(&self) -> LightState {
+        self.light_state
+    }
+
+    /// Returns the vehicle body state (doors, trunk).
+    pub fn get_body_state(&self) -> BodyState {
+        self.body_state
+    }
+
+    /// Returns the continuous door opening factors array:
+    /// [driver, passenger, rl, rr, front_trunk, rear_trunk].
+    pub fn get_door_opening(&self) -> [f32; 6] {
+        self.door_opening
     }
 
     /// Sets the steering angle of the ego vehicle's wheels.
@@ -58,6 +95,11 @@ impl EgoCustomizations {
     /// Sets the physical state of the vehicle body, such as open doors or trunks.
     pub fn body_state(self, body_state: BodyState) -> Self {
         EgoCustomizations { body_state, ..self }
+    }
+
+    /// Sets the opening factor for doors and trunks (0.0 = closed, 1.0 = open).
+    pub fn door_opening(self, door_opening: [f32; 6]) -> Self {
+        EgoCustomizations { door_opening, ..self }
     }
 
     /// Applies arbitrary raw material and node customizations to the ego vehicle model.
@@ -158,34 +200,40 @@ impl EgoCustomizations {
         }
 
         // Apply the door states
-        if self.body_state.door_state_driver.is_open() {
+        if self.is_door_open(0) {
             node_customizations.push(NodeCustomization::transform(
                 "door_front_left",
-                glam::Mat4::from_rotation_y((-45.0_f32).to_radians()),
+                glam::Mat4::from_rotation_z((45.0 * self.door_opening[0]).to_radians()),
             ));
         }
-        if self.body_state.door_state_rl.is_open() {
+        if self.is_door_open(2) {
             node_customizations.push(NodeCustomization::transform(
                 "door_rear_left",
-                glam::Mat4::from_rotation_y((-45.0_f32).to_radians()),
+                glam::Mat4::from_rotation_z((45.0 * self.door_opening[2]).to_radians()),
             ));
         }
-        if self.body_state.door_state_passenger.is_open() {
+        if self.is_door_open(1) {
             node_customizations.push(NodeCustomization::transform(
                 "door_front_right",
-                glam::Mat4::from_rotation_y(45.0_f32.to_radians()),
+                glam::Mat4::from_rotation_z((45.0 * self.door_opening[1]).to_radians()),
             ));
         }
-        if self.body_state.door_state_rr.is_open() {
+        if self.is_door_open(3) {
             node_customizations.push(NodeCustomization::transform(
                 "door_rear_right",
-                glam::Mat4::from_rotation_y(45.0_f32.to_radians()),
+                glam::Mat4::from_rotation_z((45.0 * self.door_opening[3]).to_radians()),
             ));
         }
-        if self.body_state.door_state_rear_trunk.is_open() {
+        if self.is_door_open(5) {
             node_customizations.push(NodeCustomization::transform(
                 "rear_trunk",
-                glam::Mat4::from_rotation_x(60.0_f32.to_radians()),
+                glam::Mat4::from_rotation_x((60.0 * self.door_opening[5]).to_radians()),
+            ));
+        }
+        if self.is_door_open(4) {
+            node_customizations.push(NodeCustomization::transform(
+                "front_trunk",
+                glam::Mat4::from_rotation_x((-60.0 * self.door_opening[4]).to_radians()),
             ));
         }
 

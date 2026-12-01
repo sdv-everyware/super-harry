@@ -27,22 +27,20 @@ rust_defaults {
     edition: "2021",
     rustlibs: [
         "libglob",
-        "libhar_platform_api",
         "libhar_monitoring",
         "libhar_types",
+        "libhar_graphics_types",
         "liblog_rust",
         "librayon",
-        "libtinyalsa_audio",
+        "libbinder_rs",
+        "com.google.displaysafety.audio-V1-rust",
         "libtracing_subscriber",
         "libtracing",
         "libv4l2r",
-    ],
-    apex_available: [
-        "//apex_available:platform",
-        "//apex_available:anyapex",
+        "librustutils",
     ],
     features: ["sdv-sys"],
-    vendor_available: true,
+    product_available: true,
     min_sdk_version: "29",
     arch: {
         riscv64: {
@@ -60,6 +58,7 @@ rust_library {
     name: "libhar_platform_android",
     defaults: ["har_platform_android_defaults"],
     rustlibs: [
+        "libhar_platform_api",
         "libdisplay_list",
         "libexternal_image",
         "libimpeller_renderer",
@@ -81,7 +80,59 @@ rust_library {
 rust_library {
     name: "libhar_platform_android_headless",
     defaults: ["har_platform_android_defaults"],
+    rustlibs: ["libhar_platform_api"],
     features: ["headless"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+rust_library {
+    name: "libhar_platform_android_with_test_support",
+    defaults: ["har_platform_android_defaults"],
+    features: ["platform-test-support"],
+    rustlibs: [
+        "libhar_platform_api",
+        "libdisplay_list",
+        "libexternal_image",
+        "libimpeller_renderer",
+        "libhar_gl_context",
+        "libhar_types",
+    ],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//packages/services/display_safety/reference:__subpackages__",
+        "//packages/services/display_safety/utils:__subpackages__",
+        "//packages/services/display_safety/service:__subpackages__",
+    ],
+}
+
+rust_library {
+    name: "libhar_platform_android_headless_with_test_support",
+    defaults: ["har_platform_android_defaults"],
+    features: [
+        "platform-test-support",
+        "headless",
+    ],
+    rustlibs: [
+        "libhar_platform_api",
+        "libdisplay_list",
+        "libexternal_image",
+        "libimpeller_renderer",
+        "libhar_gl_context",
+        "libhar_types",
+    ],
     arch: {
         riscv64: {
             enabled: false,

@@ -18,16 +18,18 @@ use har_platform_api::error::Error;
 use har_platform_api::graphics::FontInfo;
 use har_platform_api::looper::LayoutHelper;
 use har_platform_api::looper::LayoutHelperManager;
+use har_platform_api::looper::TextMeasurement;
 use impeller_renderer::entry_measuring::EntryMeasuringContext;
-use squoosh::drawable::bounds::Size;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::atomic::AtomicU64;
 use std::sync::RwLock;
 
 /// Helper to provide updated LayoutHelper instances, which load all fonts loaded in HAR.
 pub struct HarLayoutHelperManager {
     all_fonts: RwLock<HashSet<FontInfo>>,
     font_data: RwLock<HashMap<FontInfo, &'static [u8]>>,
+    generation: AtomicU64,
 }
 
 impl HarLayoutHelperManager {
@@ -36,6 +38,7 @@ impl HarLayoutHelperManager {
         Ok(HarLayoutHelperManager {
             all_fonts: RwLock::new(HashSet::new()),
             font_data: RwLock::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         })
     }
 
@@ -63,6 +66,7 @@ impl LayoutHelperManager for HarLayoutHelperManager {
     fn new_layout_helper(&self) -> Result<impl LayoutHelper + Send + 'static, Error> {
         Ok(HarLayoutHelper {
             context: EntryMeasuringContext::new().map_err(|e| Error::Msg(format!("{:?}", e)))?,
+            loaded_generation: self.generation.load(std::sync::atomic::Ordering::SeqCst),
         })
     }
 
@@ -70,6 +74,11 @@ impl LayoutHelperManager for HarLayoutHelperManager {
         &self,
         layout_helper_instance: &mut impl LayoutHelper,
     ) -> Result<(), Error> {
+        let current_gen = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        if layout_helper_instance.loaded_generation() < current_gen {
+            layout_helper_instance.clear_fonts()?;
+            layout_helper_instance.set_loaded_generation(current_gen);
+        }
         let all_fonts_read_lock = self.all_fonts.read()?;
         let missing_fonts: Vec<FontInfo> = all_fonts_read_lock
             .difference(&layout_helper_instance.loaded_fonts()?)
@@ -92,11 +101,17 @@ impl LayoutHelperManager for HarLayoutHelperManager {
         }
         Ok(())
     }
+
+    fn clear_fonts(&self) -> Result<(), Error> {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 /// HAR Layout Helper using Impellers measuring context.
 pub struct HarLayoutHelper {
     context: EntryMeasuringContext,
+    loaded_generation: u64,
 }
 
 impl LayoutHelper for HarLayoutHelper {
@@ -110,14 +125,27 @@ impl LayoutHelper for HarLayoutHelper {
         Ok(())
     }
 
+    fn clear_fonts(&mut self) -> Result<(), Error> {
+        self.context = EntryMeasuringContext::new().map_err(|e| Error::Msg(format!("{:?}", e)))?;
+        Ok(())
+    }
+
     fn loaded_fonts(&self) -> Result<HashSet<FontInfo>, Error> {
         self.context.loaded_fonts().map_err(|e| Error::Msg(format!("{:?}", e)))
+    }
+
+    fn loaded_generation(&self) -> u64 {
+        self.loaded_generation
+    }
+
+    fn set_loaded_generation(&mut self, generation: u64) {
+        self.loaded_generation = generation;
     }
 
     fn measure_appearance(
         &self,
         appearance: &display_list::DisplayListAppearance,
-    ) -> Result<Option<Size>, Error> {
+    ) -> Result<Option<TextMeasurement>, Error> {
         self.context.measure_appearance(appearance).map_err(|e| Error::Msg(format!("{:?}", e)))
     }
 }

@@ -15,7 +15,6 @@
  */
 
 use std::env;
-use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -23,8 +22,8 @@ use std::time::Duration;
 use har_platform_api::error::Error;
 use log::info;
 
-use crate::runner::RenderingParityRunnerArgs;
 use crate::tests::ParityTest;
+use std::path::{Path, PathBuf};
 
 const MAX_RETRIES: u32 = 5;
 const INITIAL_BACKOFF_MS: u64 = 1000;
@@ -32,11 +31,25 @@ const INITIAL_BACKOFF_MS: u64 = 1000;
 /// Traverse all tests and collate nodes needed over all test docs.
 /// Then, if tests are not present in a given document, download
 /// a new serialized version.
-pub fn load_figma_doc(args: &RenderingParityRunnerArgs, test: &ParityTest) -> Result<(), Error> {
-    download_doc(test, &args.design_docs_cache.join(test.design_filename()))
+pub fn load_figma_doc(output_file: &Path, test: &ParityTest) -> Result<(), Error> {
+    if test.doc_id.ends_with(".dcf") {
+        let source_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../service/harry-prebuilt/data/assets/common/figma")
+            .join(test.doc_id);
+        if source_path.exists() {
+            std::fs::copy(&source_path, output_file)?;
+            return Ok(());
+        } else {
+            return Err(Error::Msg(format!(
+                "Local prebuilt DCF file not found: {:?}",
+                source_path
+            )));
+        }
+    }
+    download_doc(test, output_file)
 }
 
-fn download_doc(test: &ParityTest, output_file: &PathBuf) -> Result<(), Error> {
+fn download_doc(test: &ParityTest, output_file: &Path) -> Result<(), Error> {
     info!(
         "Downloading figma document: {}, node {} to file {}",
         &test.doc_id,
@@ -49,8 +62,9 @@ fn download_doc(test: &ParityTest, output_file: &PathBuf) -> Result<(), Error> {
 
     let mut retries = 0;
     loop {
-        // Note: Technically the figma_import fetch could be called directly, but since the arg fields are
-        // not marked as "pub" we currently have to wrap it with the fetch-figma-doc binary.
+        // Note: Technically the dc_figma_import fetch could be called directly,
+        // but since the arg fields are not marked as "pub" we currently have to
+        // wrap it with the fetch-figma-doc binary.
         let download_figma_output = Command::new("cargo")
             .arg("run")
             .arg("-p")

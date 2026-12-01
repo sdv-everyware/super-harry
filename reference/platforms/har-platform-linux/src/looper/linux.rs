@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 The Android Open Source Project
+ * Copyright (C) 2026 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,689 +14,771 @@
  * limitations under the License.
  */
 
-use display_list::DisplayList;
-use display_list::DisplayListAppearance;
-use display_list::DisplayListEntry;
-use external_image::ExternalImage;
-use glutin::config::ConfigTemplateBuilder;
-use glutin::context::{
-    ContextApi, ContextAttributes, ContextAttributesBuilder, PossiblyCurrentContext,
-};
-use glutin::display::{AsRawDisplay, GetGlDisplay};
-use glutin::prelude::*;
-use glutin::surface::{Surface, SurfaceAttributes, WindowSurface};
-use glutin_winit::{DisplayBuilder, GlWindow};
-use har_monitoring::fps_monitor::FpsMonitor;
+//! Protocol-agnostic looper implementation for Linux workstation environments.
+
+use crate::looper::wayland_backend::WaylandWindowBackend;
+use crate::looper::x11_backend::X11WindowBackend;
+use har_gl_context::DefaultHarGlContextFactory;
+use har_gl_context::{HarGlContextId, HarGlContextManager};
 use har_platform_api::error::Error;
-use har_platform_api::graphics::DisplayRotation;
-use har_platform_api::graphics::GLContext;
-use har_platform_api::graphics::GLContextError;
-use har_platform_api::graphics::GlContextFactory;
-use har_platform_api::graphics::Renderer;
+use har_platform_api::graphics::{
+    DisplayRotation, GLContext, GlContextFactory, HarGlSurface, HarWindowContextId, PlatformEvent,
+    Renderer, WindowBackend,
+};
 use har_platform_api::looper::observer::SimpleRenderObserver;
-use har_platform_api::looper::ExternalRendererMessage;
-use har_platform_api::looper::ExternalScene;
-use har_platform_api::looper::HarGlDisplay;
-use har_platform_api::looper::TickOutput;
-use har_platform_api::looper::ViewDescriptor;
-use har_platform_api::looper::{load_resources_from_doc, RedrawTarget, UiEventListener};
-use har_platform_api::looper::{DisplayId, Looper, LooperMessage, LooperOptions, RendererHelper};
-use har_platform_api::looper::{ExternalRenderer, UserInputDispatcher};
-use har_platform_api::user_input::key_code::KeyCode;
-use har_platform_api::user_input::KeyEvent;
-use har_platform_api::user_input::UserInputEvent;
-use har_platform_api::user_input::{KeyAction, RawUserInputEvent};
-use impeller_renderer::ImpellerRenderer;
-use log::{debug, error, info, trace, warn};
-use raw_window_handle::HasRawWindowHandle;
-use std::collections::HashMap;
-use std::ffi::CString;
-use std::num::NonZeroU32;
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
-use std::time::Instant;
-use winit::event::Event;
-use winit::event::Event::UserEvent;
-use winit::event::TouchPhase;
-use winit::event::VirtualKeyCode;
-use winit::event::WindowEvent;
-use winit::event::{ElementState, MouseButton};
-use winit::event_loop::EventLoopBuilder;
-use winit::event_loop::EventLoopProxy;
-use winit::event_loop::{ControlFlow, EventLoop};
-use winit::window::{Window, WindowBuilder, WindowId};
-
-use har_platform_api::user_input::RawInputEventType;
-
-fn parse_display_rotation(s: &str) -> Result<DisplayRotation, Error> {
-    match s {
-        "CW0" => Ok(DisplayRotation::CW0),
-        "CW90" => Ok(DisplayRotation::CW90),
-        "CW180" => Ok(DisplayRotation::CW180),
-        "CW270" => Ok(DisplayRotation::CW270),
-        _ => Err(Error::Msg(format!("Invalid DisplayRotation: {}", s))),
-    }
-}
-
+use har_platform_api::looper::{
+    DisplayId, ExternalRenderer, ExternalRendererMessage, ExternalScene, HarGlDisplay, Looper,
+    LooperMessage, LooperOptions, RenderToken, RendererHelper, TickOutput, UiEventListener,
+    UserInputDispatcher, ViewDescriptor, ViewDescriptors,
+};
 use har_platform_api::user_input::interactions::InteractionHelper;
-#[cfg(feature = "memory-profile")]
-use memory_stats::memory_stats;
+use har_platform_api::user_input::UserInputEvent;
+use impeller_renderer::ImpellerRenderer;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 
-#[cfg(not(target_os = "linux"))]
-panic!("This implementation only supports linux.");
-
-#[cfg(feature = "headless")]
-panic!("This implementation can't be use for headless builds as it creates windows.");
-
-// Number of times we attempt to create a GL context. Meant to handle Nvidia instability on some development platforms.
-const GL_RETRIES: i32 = 3;
-// Time to wait before GL retries.
-const GL_WAIT_INTERVAL: Duration = Duration::from_millis(300);
-// The FPS limit to avoid render too often.
-const FPS_LIMIT: u64 = 120;
-// The expected duration of a frame when rendering at the FPS limit.
-const TARGET_FRAME_DURATION: Duration = Duration::from_millis(1000u64 / FPS_LIMIT);
-
-/// Linux implementation of the main application looper.
-pub struct LooperImpl<FactoryType: RendererHelper> {
-    event_loop: EventLoop<LooperMessage>,
-    windows: HashMap<WindowId, WindowContext>,
-    display_to_window_id: HashMap<DisplayId, WindowId>,
-    renderer_factory: FactoryType,
-    event_handler: Option<Box<dyn UiEventListener>>,
-    /// Observer for render events.
-    pub observer: Option<SimpleRenderObserver>,
-    external_context_to_window_ids: HashMap<String, Vec<WindowId>>,
-    fps_monitor: FpsMonitor,
+struct ImpellerGLContext {
+    context_manager: Rc<RefCell<HarGlContextManager>>,
+    context_id: HarGlContextId,
 }
 
-struct WindowContext {
-    display_id: DisplayId,
-    window_context: ThreadsafeLinuxGLContext,
-    renderer: Box<dyn Renderer>,
-
-    /// External renderers registered to this window by context id.
-    external_renderers: HashMap<String, ExternalRenderer>,
-
-    /// External scenes registered to this window.
-    external_scenes: Vec<ExternalScene>,
-    interaction_helper: InteractionHelper,
-}
-
-impl WindowContext {
-    pub(crate) fn make_current(&self) {
-        let window_context = &self.window_context;
-        window_context.make_current();
+// SAFETY: See individual method documentation for implementation safety notes.
+unsafe impl GLContext for ImpellerGLContext {
+    // SAFETY: The returned pointer will either be a valid pointer to a static OpenGL
+    // library function, or null.
+    fn resolve_symbol(&self, name: &str) -> *const std::ffi::c_void {
+        har_gl_context::get_gl_proc_address(name) as *mut std::ffi::c_void
     }
 
+    unsafe fn make_current(&self) -> Result<(), har_platform_api::graphics::GLContextError> {
+        let mut manager = self.context_manager.borrow_mut();
+        let context = manager.get_context(&self.context_id).map_err(|err| {
+            har_platform_api::graphics::GLContextError::Other(format!(
+                "Failed to find context for make_current {:?}",
+                err
+            ))
+        })?;
+        // SAFETY: context is guaranteed to be valid.
+        unsafe { context.make_current() }.map_err(|err| {
+            har_platform_api::graphics::GLContextError::Other(format!(
+                "Unable to make GL context current {:?}",
+                err
+            ))
+        })?;
+        Ok(())
+    }
+
+    unsafe fn swap_buffers(&mut self) -> bool {
+        let mut manager = self.context_manager.borrow_mut();
+        let context = match manager.get_context(&self.context_id) {
+            Err(_) => {
+                return false;
+            }
+            Ok(c) => c,
+        };
+        // SAFETY: This is using a valid context with valid buffers.
+        unsafe { context.swap_buffers() }
+    }
+
+    // SAFETY: The context will be a HarWindowContext, which guarantees the validity
+    // of the Display pointer as long as the context itself is valid.
+    fn get_egl_display(&self) -> Option<HarGlDisplay> {
+        match self.context_manager.borrow_mut().get_context(&self.context_id) {
+            Ok(context) => context.get_egl_display(),
+            Err(_) => None,
+        }
+    }
+}
+
+/// Holds state for a single active native window.
+pub struct WindowContext {
+    /// The native window backend abstraction.
+    pub backend: Box<dyn WindowBackend>,
+    /// The unique context identifier for this window.
+    pub context_id: HarGlContextId,
+    /// The renderer instance.
+    pub renderer: Box<dyn Renderer>,
+    /// The display ID.
+    pub display_id: DisplayId,
+    /// Current width.
+    pub width: u32,
+    /// Current height.
+    pub height: u32,
+    /// Helper for resolving hit-tested interactive nodes.
+    pub interaction_helper: InteractionHelper,
+}
+
+/// Looper implementation for desktop Linux.
+#[allow(dead_code)]
+pub struct LooperImpl<FactoryType: RendererHelper> {
+    /// Initial looper and display configuration options.
+    options: LooperOptions,
+    /// Factory for loading resources and initializing renderers.
+    renderer_factory: FactoryType,
+    /// Active window contexts mapped by their unique display identifier.
+    windows: HashMap<DisplayId, WindowContext>,
+    /// Shared GL context factory for creating window-attached graphics contexts.
+    gl_context_factory: Arc<DefaultHarGlContextFactory>,
+    /// Manager for cached HarGlContexts.
+    gl_context_manager: Rc<RefCell<HarGlContextManager>>,
+    /// Listener for propagating user input and window lifecycle events to the reducer.
+    event_handler: Option<Box<dyn UiEventListener>>,
+    /// Observer for frame metadata.
+    pub observer: Option<SimpleRenderObserver>,
+    /// High-availability performance monitor tracking frame-rates and latency tokens.
+    fps_monitor: har_monitoring::fps_monitor::FpsMonitor,
+    /// Registered external renderers streaming secondary content (e.g., camera streams).
+    external_renderers: HashMap<String, ExternalRenderer>,
+    /// Cached descriptions of external composition scenes.
+    external_scenes: Vec<ExternalScene>,
+    /// Cached display lists ready for rendering per display window.
+    last_view_descriptors: Option<ViewDescriptors>,
+    render_complete_callback: Box<dyn Fn(RenderToken) + 'static>,
+}
+
+/// When the Wayland server doesn't support server-side window decorations, we need
+/// to add client-side decorations to the display list for the window. This function
+/// alters the given display list to include the client-side decorations.
+fn inject_csd_frame<'a>(
+    win_ctx: &WindowContext,
+    display_id: DisplayId,
+    display_list: &[display_list::DisplayListEntry<'a>],
+) -> Vec<display_list::DisplayListEntry<'a>> {
+    use display_list::{DisplayListAppearance, DisplayListEntry};
+    use har_graphics_types::Color;
+    use har_graphics_types::{PathCommand, PathElement, WindingRule};
+    use squoosh::drawable::bounds::Rect;
+    use squoosh::drawable::shape::VectorPath;
+    use squoosh::drawable::style::{Background, Stroke, StrokeAlign, StrokeWeight, Style};
+    use squoosh::drawable::transform::Transform;
+
+    let mut new_list = Vec::with_capacity(display_list.len() + 5);
+    let wayland = win_ctx.backend.as_any().downcast_ref::<WaylandWindowBackend>().unwrap();
+    let is_dark = wayland.csd_theme_is_dark();
+    let is_active = wayland.is_window_active();
+    let is_hovered = wayland.close_button_hovered();
+    let w = win_ctx.width as f32;
+
+    // Header rect
+    let bg_color = if is_dark {
+        if is_active {
+            Color::from((0.14, 0.14, 0.14, 1.0))
+        } else {
+            Color::from((0.18, 0.18, 0.18, 1.0))
+        }
+    } else if is_active {
+        Color::from((0.98, 0.98, 0.98, 1.0))
+    } else {
+        Color::from((0.92, 0.92, 0.92, 1.0))
+    };
+    let bg_style = Style {
+        opacity: 1.0,
+        background: vec![Background::Solid { color: bg_color, opacity: 1.0 }],
+        ..Default::default()
+    };
+
+    new_list.push(DisplayListEntry {
+        bounds: Rect::new(0.0, 0.0, w, 32.0),
+        absolute_bounds: Rect::new(0.0, 0.0, w, 32.0),
+        appearance: DisplayListAppearance::Rect {
+            style: bg_style,
+            rect: Rect::new(0.0, 0.0, w, 32.0),
+        },
+        name: Some("CSD_Header".into()),
+        interactive: false,
+    });
+
+    // Title text
+    let text_bg = Background::Solid {
+        color: if is_dark {
+            if is_active {
+                Color::from((1.0, 1.0, 1.0, 1.0))
+            } else {
+                Color::from((0.6, 0.6, 0.6, 1.0))
+            }
+        } else if is_active {
+            Color::from((0.0, 0.0, 0.0, 1.0))
+        } else {
+            Color::from((0.4, 0.4, 0.4, 1.0))
+        },
+        opacity: 1.0,
+    };
+    let text_style = Style {
+        opacity: 1.0,
+        font_size: 14.0,
+        font_weight: 700.0,
+        font_family: Some("Roboto".into()),
+        text_color: text_bg,
+        ..Default::default()
+    };
+
+    new_list.push(DisplayListEntry {
+        bounds: Rect::new(16.0, 4.0, w - 64.0, 24.0),
+        absolute_bounds: Rect::new(16.0, 4.0, w - 64.0, 24.0),
+        appearance: DisplayListAppearance::Text {
+            area: Rect::new(16.0, 4.0, w - 64.0, 24.0),
+            text: format!("HAR Display #{}", display_id).into(),
+            style: text_style,
+        },
+        name: Some("CSD_Title".into()),
+        interactive: false,
+    });
+
+    // Close button background (only visible when hovered)
+    let close_bg = if is_hovered {
+        if is_dark {
+            Color::from((0.25, 0.25, 0.25, 1.0))
+        } else {
+            Color::from((0.88, 0.88, 0.88, 1.0))
+        }
+    } else {
+        Color::from((0.0, 0.0, 0.0, 0.0))
+    };
+    let close_bg_style = Style {
+        opacity: 1.0,
+        background: vec![Background::Solid { color: close_bg, opacity: 1.0 }],
+        ..Default::default()
+    };
+
+    new_list.push(DisplayListEntry {
+        bounds: Rect::new(w - 32.0, 4.0, 24.0, 24.0),
+        absolute_bounds: Rect::new(w - 32.0, 4.0, 24.0, 24.0),
+        appearance: DisplayListAppearance::RoundedRect {
+            style: close_bg_style,
+            rect: Rect::new(w - 32.0, 4.0, 24.0, 24.0),
+            corner_radius: [12.0, 12.0, 12.0, 12.0],
+            corner_smoothing: 0.0,
+        },
+        name: Some("CSD_Close_BG".into()),
+        interactive: false,
+    });
+
+    // Close button X icon
+    let close_x_color = if is_hovered {
+        Color::from((1.0, 1.0, 1.0, 1.0))
+    } else if is_dark {
+        if is_active {
+            Color::from((1.0, 1.0, 1.0, 1.0))
+        } else {
+            Color::from((0.6, 0.6, 0.6, 1.0))
+        }
+    } else if is_active {
+        Color::from((0.0, 0.0, 0.0, 1.0))
+    } else {
+        Color::from((0.4, 0.4, 0.4, 1.0))
+    };
+    let stroke_commands = vec![
+        PathCommand::MoveTo { x: w - 24.0, y: 12.0 },
+        PathCommand::LineTo { x: w - 16.0, y: 20.0 },
+        PathCommand::MoveTo { x: w - 16.0, y: 12.0 },
+        PathCommand::LineTo { x: w - 24.0, y: 20.0 },
+    ];
+    let stroke_path = VectorPath::from(vec![PathElement {
+        commands: stroke_commands,
+        winding_rule: WindingRule::NonZero,
+    }]);
+    let close_x_style = Style {
+        opacity: 1.0,
+        stroke: Stroke {
+            stroke_align: StrokeAlign::Center,
+            stroke_weight: StrokeWeight::Uniform(1.5),
+            strokes: vec![Background::Solid { color: close_x_color, opacity: 1.0 }],
+        },
+        ..Default::default()
+    };
+
+    new_list.push(DisplayListEntry {
+        bounds: Rect::new(w - 28.0, 4.0, 16.0, 24.0),
+        absolute_bounds: Rect::new(w - 28.0, 4.0, 16.0, 24.0),
+        appearance: DisplayListAppearance::Path {
+            path: VectorPath::from(Vec::new()),
+            stroke: stroke_path,
+            style: close_x_style,
+        },
+        name: Some("CSD_Close_X".into()),
+        interactive: false,
+    });
+
+    // Push transform for content
+    new_list.push(DisplayListEntry {
+        bounds: Rect::new(0.0, 32.0, w, win_ctx.height as f32 - 32.0),
+        absolute_bounds: Rect::new(0.0, 32.0, w, win_ctx.height as f32 - 32.0),
+        appearance: DisplayListAppearance::PushTransform3D {
+            transform: Transform::make_translate(0.0, 32.0, 0.0),
+            level: 0,
+        },
+        name: Some("CSD_Push".into()),
+        interactive: false,
+    });
+
+    for entry in display_list {
+        new_list.push(entry.clone());
+    }
+
+    new_list.push(DisplayListEntry {
+        bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+        absolute_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+        appearance: DisplayListAppearance::PopTransform3D { level: 0 },
+        name: Some("CSD_Pop".into()),
+        interactive: false,
+    });
+
+    new_list
+}
+
+impl<FactoryType: RendererHelper + 'static> LooperImpl<FactoryType> {
+    fn handle_message(&mut self, msg: LooperMessage) -> Result<(), Error> {
+        match msg {
+            LooperMessage::DisplayList(views) => {
+                for v in views.views() {
+                    if let Some(win_ctx) = self.windows.get_mut(&v.display_id) {
+                        win_ctx.interaction_helper =
+                            InteractionHelper::from_display_list(&v.display_list);
+                    }
+                    self.update_ext_scene_visibility(v);
+                }
+                let previous = self.last_view_descriptors.replace(views);
+                if let Some(prev) = previous {
+                    let token = prev.into_render_token();
+                    (self.render_complete_callback)(token);
+                }
+                if let Some(spare) =
+                    self.last_view_descriptors.as_mut().and_then(|vd| vd.return_spare_tokens())
+                {
+                    (self.render_complete_callback)(spare);
+                }
+            }
+            LooperMessage::DocumentAndDisplayList(doc, views, image_keys) => {
+                for v in views.views() {
+                    if let Some(win_ctx) = self.windows.get_mut(&v.display_id) {
+                        // SAFETY: The window context exists and corresponds to a valid native
+                        // window surface, fulfilling the contract for activating the graphics
+                        // context on the current thread.
+                        unsafe {
+                            let _ = win_ctx.renderer.make_current();
+                        }
+                        let keys = image_keys.get(&v.display_id).cloned();
+                        let _ = win_ctx.renderer.load_images(&doc, keys);
+                        let _ = self.renderer_factory.load_deferred_fonts(&mut *win_ctx.renderer);
+                        win_ctx.interaction_helper =
+                            InteractionHelper::from_display_list(&v.display_list);
+                    }
+                    self.update_ext_scene_visibility(v);
+                }
+                let previous = self.last_view_descriptors.replace(views);
+                if let Some(prev) = previous {
+                    let token = prev.into_render_token();
+                    (self.render_complete_callback)(token);
+                }
+                if let Some(spare) =
+                    self.last_view_descriptors.as_mut().and_then(|vd| vd.return_spare_tokens())
+                {
+                    (self.render_complete_callback)(spare);
+                }
+            }
+            LooperMessage::DisplayListAndCamera(views) => {
+                for v in views.views() {
+                    if let Some(win_ctx) = self.windows.get_mut(&v.display_id) {
+                        win_ctx.interaction_helper =
+                            InteractionHelper::from_display_list(&v.display_list);
+                    }
+                    self.update_ext_scene_visibility(v);
+                }
+                let previous = self.last_view_descriptors.replace(views);
+                if let Some(prev) = previous {
+                    let token = prev.into_render_token();
+                    (self.render_complete_callback)(token);
+                }
+                if let Some(spare) =
+                    self.last_view_descriptors.as_mut().and_then(|vd| vd.return_spare_tokens())
+                {
+                    (self.render_complete_callback)(spare);
+                }
+            }
+            LooperMessage::RegisterExternalRenderer(displays, context_id, sender) => {
+                let ext = ExternalRenderer {
+                    displays,
+                    context_id: context_id.clone(),
+                    message_port: sender,
+                };
+                self.external_renderers.insert(context_id, ext);
+            }
+            LooperMessage::RegisterExternalScene(context_id, tag) => {
+                self.external_scenes.push(ExternalScene {
+                    context_id,
+                    tag,
+                    scene_visible: false,
+                    width: 0,
+                    height: 0,
+                });
+            }
+            LooperMessage::Render(_ctx_id, image, _force) => {
+                let arc_img: Arc<dyn external_image::ExternalImage> = image.into();
+                for win_ctx in self.windows.values_mut() {
+                    // SAFETY: The window context exists and corresponds to a valid native window
+                    // surface, fulfilling the contract for activating the graphics context on the
+                    // current thread.
+                    unsafe {
+                        let _ = win_ctx.renderer.make_current();
+                    }
+                    let _ = win_ctx.renderer.load_external_image(Arc::clone(&arc_img));
+                }
+            }
+            LooperMessage::RequestRedraw(_target) => {}
+            LooperMessage::UpdateDisplaySize(display_id, dpi, size) => {
+                let _ = self.update_size(display_id, dpi, size.width as u32, size.height as u32);
+            }
+            LooperMessage::DispatchUserInputEvent(ev) => {
+                if let Some(listener) = &mut self.event_handler {
+                    let _ = listener.handle_event(ev);
+                }
+            }
+            LooperMessage::Clear(display_ids) => {
+                for id in display_ids {
+                    if let Some(win_ctx) = self.windows.get_mut(&id) {
+                        // SAFETY:
+                        // 1. The looper runs entirely on a single thread, ensuring no other
+                        //    thread is using this OpenGL context concurrently when calling
+                        //    `make_current`.
+                        // 2. We verify `make_current` succeeds (via `Ok(_)`) before calling
+                        //    `clear`, ensuring the context is current on the calling thread
+                        //    when clearing.
+                        unsafe {
+                            match win_ctx.renderer.make_current() {
+                                Ok(_) => {
+                                    if let Err(e) = win_ctx.renderer.clear() {
+                                        log::error!("Failed to clear renderer: {:?}", e);
+                                    }
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to make display context current: {:?}", e);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(last) = self.last_view_descriptors.take() {
+                    let token = last.into_render_token();
+                    (self.render_complete_callback)(token);
+                }
+            }
+            LooperMessage::ResourceManagerMessage(rm_msg) => {
+                for win_ctx in self.windows.values_mut() {
+                    win_ctx.renderer.handle_resource_manager_message(rm_msg.clone());
+                }
+            }
+            LooperMessage::AddDisplay(opts, sender) => {
+                let res = self.add_display(*opts);
+                let _ = sender.send(res);
+            }
+            LooperMessage::Exit => {
+                if let Some(last) = self.last_view_descriptors.take() {
+                    let token = last.into_render_token();
+                    (self.render_complete_callback)(token);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates the visibility and layout bounds of registered external scenes based
+    /// on the display list.
     fn update_ext_scene_visibility(&mut self, view: &ViewDescriptor) {
-        // Reduce the display list to a list of external image tags.
-        let external_images = view
-            .display_list
-            .iter()
+        let external_images: HashMap<String, _> = (view.display_list.iter())
             .filter_map(|e| match &e.appearance {
-                DisplayListAppearance::ExternalImage { tag, rect, .. } => Some((tag.clone(), rect)),
+                display_list::DisplayListAppearance::ExternalImage { tag, rect, .. } => {
+                    Some((tag.to_string(), rect))
+                }
                 _ => None,
             })
-            .collect::<HashMap<String, _>>();
+            .collect();
 
-        // For each registered external renderer update their scene visibility based on
-        // whether their tag appears in the display list.
         for scene in &mut self.external_scenes {
-            let Some(renderer) = self.external_renderers.get(&scene.context_id) else {
-                log::warn!(
-                    "Failed to find external renderer {} for external scene {}",
-                    scene.context_id,
-                    scene.tag
-                );
-                continue;
-            };
-            if renderer.displays.contains(&view.display_id) {
-                if let Some(rect) = external_images.get(&scene.tag) {
-                    let width = rect.width.round() as u32;
-                    let height = rect.height.round() as u32;
-                    if !scene.scene_visible || scene.width != width || scene.height != height {
-                        scene.scene_visible = true;
-                        scene.width = width;
-                        scene.height = height;
-                        renderer
-                            .message_port
-                            .send(ExternalRendererMessage::SceneVisible(
-                                scene.tag.clone(),
-                                self.display_id,
-                                true,
-                                width,
-                                height,
-                            ))
-                            .expect("Failed to update external renderer");
-                    }
-                } else if scene.scene_visible {
-                    scene.scene_visible = false;
-                    renderer
-                        .message_port
-                        .send(ExternalRendererMessage::SceneVisible(
-                            scene.tag.clone(),
-                            self.display_id,
+            if let Some(renderer) = self.external_renderers.get(&scene.context_id) {
+                if renderer.displays.contains(&view.display_id) {
+                    if let Some(rect) = external_images.get(&scene.tag) {
+                        let width = rect.width.round() as u32;
+                        let height = rect.height.round() as u32;
+                        if !scene.scene_visible || scene.width != width || scene.height != height {
+                            scene.scene_visible = true;
+                            scene.width = width;
+                            scene.height = height;
+                            let _ =
+                                renderer.message_port.send(ExternalRendererMessage::SceneVisible(
+                                    scene.tag.to_string(),
+                                    view.display_id,
+                                    true,
+                                    width,
+                                    height,
+                                ));
+                        }
+                    } else if scene.scene_visible {
+                        scene.scene_visible = false;
+                        let _ = renderer.message_port.send(ExternalRendererMessage::SceneVisible(
+                            scene.tag.to_string(),
+                            view.display_id,
                             false,
                             0,
                             0,
-                        ))
-                        .expect("Failed to update external renderer");
+                        ));
+                    }
                 }
             }
         }
     }
 }
 
-impl WindowContext {
-    fn winit_window_id(&self) -> WindowId {
-        self.window_context.window_id()
-    }
-}
-
-/// A Winit based looper implementation for linux
+/// A Looper implementation for Linux.
 ///
 /// # Safety: See get_egl_display() for implementation safety notes.
 unsafe impl<FactoryType: 'static + RendererHelper> Looper<FactoryType> for LooperImpl<FactoryType> {
-    /// Starts the looper that will never return normally.
-    /// * `options`: The main looper args
-    /// * `renderer_factory`: To create a renderer the looper can use
-    /// * `looper_rx`: The receive channel to control the looper
-    fn new(
+    fn new<FrameCallbackType: Fn(RenderToken) + 'static>(
         options: LooperOptions,
         renderer_factory: FactoryType,
-    ) -> Result<LooperImpl<FactoryType>, Error> {
-        let event_loop = EventLoopBuilder::<LooperMessage>::with_user_event().build();
+        on_frame_complete_callback: FrameCallbackType,
+    ) -> Result<Self, Error> {
+        let factory = Arc::new(DefaultHarGlContextFactory::new());
+        let manager = HarGlContextManager::new(factory.clone());
         let mut looper = LooperImpl {
-            event_loop,
-            windows: HashMap::new(),
-            display_to_window_id: HashMap::new(),
+            options: options.clone(),
             renderer_factory,
+            windows: HashMap::new(),
+            gl_context_factory: factory,
+            gl_context_manager: Rc::new(RefCell::new(manager)),
             event_handler: None,
             observer: None,
-            external_context_to_window_ids: HashMap::new(),
-            fps_monitor: FpsMonitor::new("render"),
+            fps_monitor: har_monitoring::fps_monitor::FpsMonitor::new("render"),
+            external_renderers: HashMap::new(),
+            external_scenes: Vec::new(),
+            last_view_descriptors: None,
+            render_complete_callback: Box::new(on_frame_complete_callback),
         };
         looper.add_display(options)?;
-
         Ok(looper)
     }
 
-    // Run the looper synchronously for a single loop.
-    fn tick(&mut self, _looper_message: LooperMessage) -> Result<TickOutput, Error> {
-        Err(Error::from("Synchronous looper not implemented on Linux due to use of Winit. Please use the `harry-headless` feature."))
-    }
+    fn tick(&mut self, looper_message: LooperMessage) -> Result<TickOutput, Error> {
+        self.handle_message(looper_message)?;
 
-    fn start(self, looper_rx: Receiver<LooperMessage>) -> Result<(), Error> {
-        // We need a proxy to send winit-specific events. The application code does not know about winit.
-        let proxy: EventLoopProxy<LooperMessage> = self.event_loop.create_proxy();
+        let mut all_events = Vec::new();
+        for (display_id, win_ctx) in &mut self.windows {
+            let events = win_ctx.backend.poll_events();
+            for ev in events {
+                all_events.push((*display_id, ev));
+            }
+        }
 
-        // TODO: Join this thread after the main looper finished.
-        let _converter_thread_handle = thread::spawn(move || {
-            for dl in looper_rx {
-                if let Err(err) = proxy.send_event(dl) {
-                    error!("Error converting to UserEvent: {:?}", err);
-                    return;
+        for (display_id, ev) in all_events {
+            match ev {
+                PlatformEvent::CloseRequested => {
+                    log::info!("Window close requested for {:?}", display_id);
+                }
+                PlatformEvent::Resized { width, height } => {
+                    if let Some(win_ctx) = self.windows.get_mut(&display_id) {
+                        win_ctx.width = width;
+                        win_ctx.height = height;
+                        // SAFETY: The native window has been successfully resized and its context
+                        // made current on this thread, fulfilling the contract for setting the
+                        // renderer viewport dimensions.
+                        unsafe {
+                            let _ = win_ctx.renderer.make_current();
+                            win_ctx.renderer.set_size(
+                                width,
+                                height,
+                                win_ctx.renderer.get_current_dpi(),
+                            );
+                        }
+                    }
+                    if let Some(listener) = &mut self.event_handler {
+                        listener.handle_container_size_change(display_id, width, height);
+                    }
+                }
+                PlatformEvent::UserInput(mut raw) => {
+                    raw.display_id = display_id;
+                    if let Some(listener) = &mut self.event_handler {
+                        let node_ids = if let Some(win_ctx) = self.windows.get(&display_id) {
+                            win_ctx
+                                .interaction_helper
+                                .find_nodes_for_event(raw.x as u64, raw.y as u64)
+                        } else {
+                            Vec::new()
+                        };
+                        UserInputDispatcher::dispatch_raw_user_input(node_ids, raw, listener);
+                    }
+                }
+                PlatformEvent::Key(key) => {
+                    if let Some(listener) = &mut self.event_handler {
+                        let _ = listener.handle_event(UserInputEvent::KeyEvent(key));
+                    }
                 }
             }
-        });
-        let mut last_dl_for_window: HashMap<WindowId, DisplayList> = HashMap::new();
-        let mut window_redraw_request_count = HashMap::new();
-        let mut last_frame_time = Instant::now();
+        }
 
-        let mut mouse_x = 0f64;
-        let mut mouse_y = 0f64;
+        let output = TickOutput::default();
+        let mut token = self.fps_monitor.frame_start();
+        token.render_started();
 
-        // Destructure self into parts that can be moved independently.
-        let LooperImpl {
-            mut event_handler,
-            mut windows,
-            display_to_window_id,
-            mut external_context_to_window_ids,
-            event_loop,
-            mut fps_monitor,
-            ..
-        } = self;
-        let mut event_handler = event_handler.take();
+        for (display_id, win_ctx) in &mut self.windows {
+            if let Some(vd) = &self.last_view_descriptors {
+                if let Some(view) = vd.views().iter().find(|v| v.display_id == *display_id) {
+                    for ext in self.external_renderers.values() {
+                        let _ = ext.message_port.send(ExternalRendererMessage::RenderStart);
+                    }
 
-        event_loop.run(move |event, _, control_flow| {
-            // Request the looper to wait for a `requestRedraw` message to avoid continuous redraws.
-            *control_flow = ControlFlow::Wait;
-
-            match event {
-                Event::LoopDestroyed => *control_flow = ControlFlow::Exit,
-                Event::WindowEvent { ref event, window_id } => {
-                    let display_id = display_to_window_id
-                        .iter()
-                        .find(|(_, &value)| value == window_id)
-                        .map(|(&display_id, _)| display_id);
-                    if event == &winit::event::WindowEvent::CloseRequested {
-                        *control_flow = ControlFlow::Exit
-                    } else if let WindowEvent::KeyboardInput { input, .. } = event {
-                        if let Some(keycode) = input
-                            .virtual_keycode
-                            .and_then(|virtual_keycode| Self::winit_to_har_keycode(virtual_keycode))
+                    // SAFETY: The window context is current on the rendering thread and the display
+                    // list contains valid layout nodes, fulfilling the contract to render the frame.
+                    unsafe {
+                        let _ = win_ctx.renderer.make_current();
+                        let active = if let Some(wayland) =
+                            win_ctx.backend.as_any().downcast_ref::<WaylandWindowBackend>()
                         {
-                            if let Some(event_listener) = &mut event_handler {
-                                let key_event = KeyEvent {
-                                    code: keycode,
-                                    action: match input.state {
-                                        ElementState::Pressed => KeyAction::Press,
-                                        ElementState::Released => KeyAction::Release,
-                                    },
-                                };
-                                event_listener
-                                    .as_mut()
-                                    .handle_event(UserInputEvent::KeyEvent(key_event));
-                            }
-                        }
-                    } else if let WindowEvent::CursorMoved { position, .. } = event {
-                        if let Some(display_id) = display_id {
-                            let user_input = RawUserInputEvent {
-                                display_id,
-                                x: position.x,
-                                y: position.y,
-                                event_type: RawInputEventType::MouseMove,
-                                pointer_id: Some(0),
-                            };
-                            Self::deliver_raw_input_event(
-                                &mut windows,
-                                &mut event_handler,
-                                &window_id,
-                                user_input,
-                            );
-                        }
-                        // save the last known mouse position
-                        mouse_x = position.x;
-                        mouse_y = position.y;
-                    } else if let WindowEvent::MouseInput { state, button, .. } = event {
-                        if let Some(display_id) = display_id {
-                            let user_input = RawUserInputEvent {
-                                display_id,
-                                x: mouse_x,
-                                y: mouse_y,
-                                event_type: if state == &ElementState::Pressed {
-                                    RawInputEventType::MouseDown
-                                } else {
-                                    RawInputEventType::MouseUp
-                                },
-                                pointer_id: Some(match button {
-                                    MouseButton::Left => 0,
-                                    MouseButton::Right => 1,
-                                    MouseButton::Middle => 2,
-                                    MouseButton::Other(other) => *other as _,
-                                } as _),
-                            };
-                            Self::deliver_raw_input_event(
-                                &mut windows,
-                                &mut event_handler,
-                                &window_id,
-                                user_input,
-                            );
+                            wayland.is_csd_active()
                         } else {
-                            warn!("Cannot find display for mouse event {:?}", event);
-                        }
-                    } else if let WindowEvent::Touch(touch) = event {
-                        info!("Touch event {:?}", touch);
-                        if let Some(display_id) = display_id {
-                            let user_input = RawUserInputEvent {
-                                display_id,
-                                x: touch.location.x,
-                                y: touch.location.y,
-                                event_type: match touch.phase {
-                                    TouchPhase::Started => RawInputEventType::TouchStart,
-                                    TouchPhase::Moved => RawInputEventType::TouchMove,
-                                    TouchPhase::Ended => RawInputEventType::TouchEnd,
-                                    TouchPhase::Cancelled => RawInputEventType::TouchEnd,
-                                },
-                                pointer_id: Some(touch.id),
-                            };
-                            Self::deliver_raw_input_event(
-                                &mut windows,
-                                &mut event_handler,
-                                &window_id,
-                                user_input,
-                            );
+                            false
+                        };
+                        if active {
+                            let csd_list =
+                                inject_csd_frame(win_ctx, *display_id, &view.display_list);
+                            win_ctx.renderer.render(&csd_list);
                         } else {
-                            warn!("Cannot find the display for window id: {:?}", window_id);
+                            win_ctx.renderer.render(&view.display_list);
                         }
-                    } else if let WindowEvent::Resized(physical_size) = event {
-                        if let Some(event_handler) = event_handler.as_ref() {
-                            if let Some(display_id) = display_id {
-                                event_handler.handle_container_size_change(
-                                    display_id,
-                                    physical_size.width,
-                                    physical_size.height,
-                                );
-                                let context = windows.get_mut(&window_id);
-                                if let Some(context) = context {
-                                    context
-                                        .window_context
-                                        .resize(physical_size.width, physical_size.height);
+                    }
 
-                                    context.make_current();
-
-                                    // # Safety: We make the context current above, so it's safe to
-                                    // resize the renderer.
-                                    unsafe {
-                                        context.renderer.set_size(
-                                            physical_size.width,
-                                            physical_size.height,
-                                            context.renderer.get_current_dpi(),
-                                        );
-                                    }
-                                }
-                            } else {
-                                warn!(
-                                    "Cannot dispatch window resized event. \
-                                    Cannot find display_id for window {window_id:?}."
-                                );
-                            }
-                        }
+                    for ext in self.external_renderers.values() {
+                        let _ = ext.message_port.send(ExternalRendererMessage::SwapComplete);
                     }
                 }
-                // For continuous rendering, this event is recommended over RedrawRequested.
-                Event::MainEventsCleared => {
-                    #[cfg(feature = "memory-profile")]
-                    if let Some(usage) = memory_stats() {
-                        info!("Memory pys: {} virt: {}", usage.physical_mem, usage.virtual_mem);
-                    } else {
-                        warn!("Couldn't get the current memory usage");
-                    }
-                    let mut token = fps_monitor.frame_start();
-                    for (window_id, window) in &mut windows {
-                        if let Some(display_list) = last_dl_for_window.get(window_id) {
-                            for renderer in &mut window.external_renderers.values() {
-                                renderer
-                                    .message_port
-                                    .send(ExternalRendererMessage::RenderStart)
-                                    .expect("Failed to update external renderer");
-                            }
-                            token.render_started();
-                            Self::render(window, display_list);
-                            token.render_finished();
-                            for renderer in &mut window.external_renderers.values() {
-                                renderer
-                                    .message_port
-                                    .send(ExternalRendererMessage::SwapComplete)
-                                    .expect("Failed to update external renderer");
-                            }
-                        } else {
-                            warn!("Not drawing, display list is missing.");
-                        }
-                    }
-                    fps_monitor.complete_frame(token);
-                    // A simple way to artificially limit the FPS.
-                    let now = Instant::now();
-                    let complete_frame_duration = now.duration_since(last_frame_time);
-                    let wait_time = TARGET_FRAME_DURATION.saturating_sub(complete_frame_duration);
-                    if !wait_time.is_zero() {
-                        trace!("Delaying rendering of the next frame by {:?}.", wait_time);
-                        thread::sleep(wait_time);
-                    }
-                    last_frame_time = now;
-                }
-                UserEvent(message) => {
-                    // TODO(325311139): This section of code should be improved.
-                    if let LooperMessage::Exit = message {
-                        log::info!("Received Exit request. Leaving looper.");
-                        *control_flow = ControlFlow::Exit;
-                    } else if let LooperMessage::ResourceManagerMessage(message) = message {
-                        log::trace!("Received ResourceManagerMessage {:?}", message);
-                        for window_context in windows.values_mut() {
-                            window_context
-                                .renderer
-                                .handle_resource_manager_message(message.clone());
-                        }
-                    } else if let LooperMessage::Render(context_id, external_image, _force_redraw) =
-                        message
-                    {
-                        let Some(window_ids) = external_context_to_window_ids.get(&context_id)
-                        else {
-                            log::warn!(
-                                "Failed to render external image '{}', \
-                                    external renderer {} not registered to any windows",
-                                external_image.tag(),
-                                context_id
-                            );
-                            return;
-                        };
-                        if window_ids.is_empty() {
-                            log::warn!(
-                                "Failed to render external image '{}', \
-                                    external context '{}' not found",
-                                external_image.tag(),
-                                context_id
-                            );
-                            return;
-                        }
-
-                        // Put the external image in a reference counter and distribute it to
-                        // the windows that need it.
-                        let external_image: Arc<dyn ExternalImage> = external_image.into();
-                        for id in window_ids {
-                            log::trace!(
-                                "Window {:?}: Loading external image {}",
-                                id,
-                                external_image.tag()
-                            );
-                            if let Some(window_context) = windows.get_mut(id) {
-                                let renderer = &mut window_context.renderer;
-                                if let Err(e) = renderer.load_external_image(external_image.clone())
-                                {
-                                    error!("Failed to render external image: via error: {:?}", e);
-                                }
-                                Self::request_redraw(
-                                    &mut window_redraw_request_count,
-                                    id,
-                                    window_context,
-                                );
-                                log::trace!("External rendering complete, redraw requested");
-                            } else {
-                                log::trace!("External rendering complete, redraw not requested");
-                            }
-                        }
-                    } else if let LooperMessage::RequestRedraw(target) = message {
-                        log::trace!("Received RequestRedraw({:?}) message", target);
-                        for (window_id, window_context) in &mut windows {
-                            let should_redraw = match &target {
-                                RedrawTarget::AllDisplays => true,
-                                RedrawTarget::SpecificDisplays(ids) => {
-                                    ids.contains(&window_context.display_id)
-                                }
-                            };
-                            if should_redraw {
-                                Self::request_redraw(
-                                    &mut window_redraw_request_count,
-                                    window_id,
-                                    window_context,
-                                );
-                            }
-                        }
-                    } else if let LooperMessage::RegisterExternalRenderer(
-                        displays,
-                        context_id,
-                        sender,
-                    ) = message
-                    {
-                        let window_ids = displays
-                            .iter()
-                            .filter_map(|d| display_to_window_id.get(d))
-                            .map(|id| id.to_owned())
-                            .collect::<Vec<WindowId>>();
-                        for id in &window_ids {
-                            if let Some(window_context) = windows.get_mut(id) {
-                                let renderer = ExternalRenderer {
-                                    displays: displays.clone(),
-                                    context_id: context_id.clone(),
-                                    message_port: sender.clone(),
-                                };
-                                log::info!(
-                                    "Registering external renderer '{}' on window {:?}",
-                                    context_id,
-                                    id
-                                );
-                                window_context
-                                    .external_renderers
-                                    .insert(context_id.clone(), renderer);
-                            }
-                        }
-                        external_context_to_window_ids.insert(context_id, window_ids);
-                    } else if let LooperMessage::RegisterExternalScene(context_id, tag) = message {
-                        let Some(window_ids) = external_context_to_window_ids.get(&context_id)
-                        else {
-                            log::warn!(
-                                "Failed to register external scene '{}', \
-                                    external context '{}' not found",
-                                tag,
-                                context_id
-                            );
-                            return;
-                        };
-                        for id in window_ids {
-                            let Some(window_context) = windows.get_mut(id) else {
-                                log::warn!(
-                                    "Failed to register external scene '{}', \
-                                        window for external context '{}' not found",
-                                    tag,
-                                    context_id
-                                );
-                                return;
-                            };
-                            if window_context.external_renderers.contains_key(&context_id) {
-                                log::info!(
-                                    "Registering external scene '{}' on window {:?}",
-                                    tag,
-                                    window_context.winit_window_id()
-                                );
-                                let scene = ExternalScene {
-                                    context_id: context_id.clone(),
-                                    scene_visible: false,
-                                    tag: tag.clone(),
-                                    width: 0,
-                                    height: 0,
-                                };
-                                window_context.external_scenes.push(scene);
-                            }
-                        }
-                    } else if let LooperMessage::DispatchUserInputEvent(event) = message {
-                        if let Some(event_listener) = &mut event_handler {
-                            let _ = event_listener.handle_event(event);
-                        } else {
-                            warn!("Not dispatching input event, no listener was set.");
-                        }
-                    } else {
-                        let new_image_available =
-                            matches!(message, LooperMessage::DisplayListAndCamera { .. });
-                        let (view_descriptors, doc, image_keys) = match message {
-                            LooperMessage::DocumentAndDisplayList(doc, dl, image_keys) => {
-                                (dl, Some(doc), Some(image_keys))
-                            }
-                            _ => {
-                                let (dl, doc) = message.extract_view_descriptor();
-                                (dl, doc, None)
-                            }
-                        };
-
-                        for mut view_descriptor in view_descriptors {
-                            if let Some(winit_window_id) =
-                                display_to_window_id.get(&view_descriptor.display_id)
-                            {
-                                let window_context = windows.get_mut(winit_window_id);
-                                if let Some(window_context) = window_context {
-                                    // In case a new document or image was dispatched, take care of
-                                    // loading them on the renderer.
-                                    if doc.is_some() || new_image_available {
-                                        window_context.make_current();
-                                        // Document swap needs a current gl context.
-                                        if let (Some(doc), Some(image_keys)) =
-                                            (doc.as_ref(), image_keys.as_ref())
-                                        {
-                                            let keys = image_keys
-                                                .get(&view_descriptor.display_id)
-                                                .cloned();
-                                            if keys.is_some() {
-                                                log::info!(
-                                                    "Loading {} images for display {}",
-                                                    keys.as_ref().map_or(0, |k| k.len()),
-                                                    view_descriptor.display_id
-                                                );
-                                            } else {
-                                                log::warn!(
-                                                    "Image key set missing for display {}",
-                                                    view_descriptor.display_id
-                                                );
-                                            }
-                                            (*window_context.renderer)
-                                                .load_images(doc, keys)
-                                                .expect("Cannot load images from the document.");
-                                        } else if let Some(ref doc) = doc {
-                                            // Fallback for old messages that don't have image keys
-                                            log::info!("Got new document, but image_keys missing!");
-                                            load_resources_from_doc(
-                                                &mut *window_context.renderer,
-                                                doc,
-                                            )
-                                            .expect("Cannot load images from the document.");
-                                        }
-                                        // Load images/resources from the document and display list.
-                                        if new_image_available {
-                                            // # Safety: The Renderer's context was made current
-                                            // above, so it's safe to load images.
-                                            unsafe {
-                                                if let Err(_e) = (*window_context.renderer)
-                                                    .load_additional_images(
-                                                        &view_descriptor.display_list,
-                                                    )
-                                                {
-                                                    debug!(
-                                                        "Loading images for document on display {}",
-                                                        view_descriptor.display_id
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Update visibility of external renderers based on the
-                                    // contents of the new display list.
-                                    window_context.update_ext_scene_visibility(&view_descriptor);
-
-                                    last_dl_for_window
-                                        .insert(*winit_window_id, view_descriptor.display_list);
-
-                                    // increment the redraw request count for the window.
-                                    window_redraw_request_count.insert(
-                                        *winit_window_id,
-                                        window_redraw_request_count
-                                            .get(winit_window_id)
-                                            .cloned()
-                                            .unwrap_or(0u32)
-                                            .wrapping_add(1u32),
-                                    );
-                                    let _ = &window_context.window_context.request_redraw();
-                                    if let Some(token) = view_descriptor.latency_token.take() {
-                                        token.resolve();
-                                    }
-                                } else {
-                                    error!(
-                                        "Received user event for window '{:?}',\
-                                         but it does not exist.",
-                                        view_descriptor.display_id
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => (),
             }
-        });
+        }
+
+        token.render_finished();
+        self.fps_monitor.complete_frame(token);
+
+        Ok(output)
     }
 
-    // Update DPI and size of the renderer from the looper
+    fn start(mut self, looper_rx: std::sync::mpsc::Receiver<LooperMessage>) -> Result<(), Error> {
+        log::info!("Starting synchronous tick-friendly looper loop");
+        let target_duration = std::time::Duration::from_millis(1000 / 60);
+
+        loop {
+            let frame_start = std::time::Instant::now();
+
+            while let Ok(msg) = looper_rx.try_recv() {
+                if let LooperMessage::Exit = msg {
+                    log::info!("Exit received, stopping looper");
+                    return Ok(());
+                }
+                let _ = self.handle_message(msg);
+            }
+
+            let mut all_events = Vec::new();
+            for (display_id, win_ctx) in &mut self.windows {
+                let events = win_ctx.backend.poll_events();
+                for ev in events {
+                    all_events.push((*display_id, ev));
+                }
+            }
+
+            for (display_id, ev) in all_events {
+                match ev {
+                    PlatformEvent::CloseRequested => {
+                        log::info!("Window close requested, exiting");
+                        self.windows.clear();
+                        return Ok(());
+                    }
+                    PlatformEvent::Resized { width, height } => {
+                        if let Some(win_ctx) = self.windows.get_mut(&display_id) {
+                            win_ctx.width = width;
+                            win_ctx.height = height;
+                            // SAFETY: The native window has been successfully resized and its
+                            // context made current on this thread, fulfilling the contract for
+                            // setting the renderer viewport dimensions.
+                            unsafe {
+                                let _ = win_ctx.renderer.make_current();
+                                win_ctx.renderer.set_size(
+                                    width,
+                                    height,
+                                    win_ctx.renderer.get_current_dpi(),
+                                );
+                            }
+                        }
+                        if let Some(listener) = &mut self.event_handler {
+                            listener.handle_container_size_change(display_id, width, height);
+                        }
+                    }
+                    PlatformEvent::UserInput(mut raw) => {
+                        raw.display_id = display_id;
+                        if let Some(listener) = &mut self.event_handler {
+                            let node_ids = if let Some(win_ctx) = self.windows.get(&display_id) {
+                                win_ctx
+                                    .interaction_helper
+                                    .find_nodes_for_event(raw.x as u64, raw.y as u64)
+                            } else {
+                                Vec::new()
+                            };
+                            UserInputDispatcher::dispatch_raw_user_input(node_ids, raw, listener);
+                        }
+                    }
+                    PlatformEvent::Key(key) => {
+                        if let Some(listener) = &mut self.event_handler {
+                            let _ = listener.handle_event(UserInputEvent::KeyEvent(key));
+                        }
+                    }
+                }
+            }
+
+            let mut token = self.fps_monitor.frame_start();
+            token.render_started();
+
+            for (display_id, win_ctx) in &mut self.windows {
+                if let Some(vd) = &self.last_view_descriptors {
+                    if let Some(view) = vd.views().iter().find(|v| v.display_id == *display_id) {
+                        for ext in self.external_renderers.values() {
+                            let _ = ext.message_port.send(ExternalRendererMessage::RenderStart);
+                        }
+
+                        // SAFETY: The window context is current on the rendering thread and the
+                        // display list contains valid layout nodes, fulfilling the contract to render
+                        // the frame.
+                        unsafe {
+                            let _ = win_ctx.renderer.make_current();
+                            let active = if let Some(wayland) =
+                                win_ctx.backend.as_any().downcast_ref::<WaylandWindowBackend>()
+                            {
+                                wayland.is_csd_active()
+                            } else {
+                                false
+                            };
+                            if active {
+                                let csd_list =
+                                    inject_csd_frame(win_ctx, *display_id, &view.display_list);
+                                win_ctx.renderer.render(&csd_list);
+                            } else {
+                                win_ctx.renderer.render(&view.display_list);
+                            }
+                        }
+
+                        for ext in self.external_renderers.values() {
+                            let _ = ext.message_port.send(ExternalRendererMessage::SwapComplete);
+                        }
+                    }
+                }
+            }
+
+            token.render_finished();
+            self.fps_monitor.complete_frame(token);
+
+            let elapsed = frame_start.elapsed();
+            if elapsed < target_duration {
+                std::thread::sleep(target_duration - elapsed);
+            }
+        }
+    }
+
     fn update_size(
         &mut self,
         display_id: DisplayId,
@@ -704,164 +786,117 @@ unsafe impl<FactoryType: 'static + RendererHelper> Looper<FactoryType> for Loope
         width: u32,
         height: u32,
     ) -> Result<(), Error> {
-        if let Some(window_id) = self.display_to_window_id.get_mut(&display_id) {
-            if let Some(window_context) = self.windows.get_mut(window_id) {
-                // # Safety: This context is private and only used by the looper thread,
-                // so it's safe to make its GL context current. We need to make it current
-                // in order to update the size of the rendering surface.
-                unsafe {
-                    window_context.make_current();
-                    (*window_context.renderer).set_size(width, height, dpi);
-                }
+        if let Some(win_ctx) = self.windows.get_mut(&display_id) {
+            win_ctx.width = width;
+            win_ctx.height = height;
+            win_ctx.backend.resize(width, height);
+            // SAFETY: The native window has been successfully resized and its context made current
+            // on this thread, fulfilling the contract for setting the renderer viewport dimensions.
+            unsafe {
+                let _ = win_ctx.renderer.make_current();
+                win_ctx.renderer.set_size(width, height, dpi);
             }
         }
         Ok(())
     }
 
-    fn add_display(&mut self, options: LooperOptions) -> Result<(), Error> {
-        // Make a window and an OpenGL context.
+    fn add_display(&mut self, mut options: LooperOptions) -> Result<(), Error> {
         let display_id = options.display_id.unwrap_or(DisplayId::new(0));
-        if self.display_to_window_id.contains_key(&display_id) {
-            return Err(Error::Msg(format!(
-                "Display {:?} already exists. Are you creating multiple displays with the same id?",
-                display_id
-            )));
+        if self.windows.contains_key(&display_id) {
+            return Err(Error::Msg(format!("Display {:?} already exists", display_id)));
         }
-        let window_builder = WindowBuilder::new()
-            .with_inner_size(winit::dpi::PhysicalSize::new(options.width, options.height))
-            .with_resizable(true)
-            .with_title(format!("harry #{}", display_id));
 
-        let display_builder = DisplayBuilder::new().with_window_builder(Some(window_builder));
-        let template = ConfigTemplateBuilder::new();
-        let (window, gl_config) =
-            display_builder
-                .build(&self.event_loop, template, |configs| {
-                    // Find the config with the maximum number of samples, so our triangle will
-                    // be smooth.
-                    configs
-                        .reduce(|accum, config| {
-                            if config.num_samples() > accum.num_samples() {
-                                config
-                            } else {
-                                accum
-                            }
-                        })
-                        .unwrap()
-                })
-                .unwrap();
+        let title = format!("HAR Display #{}", display_id);
 
-        let window = window.expect("Cannot create window");
-        let attrs = window.build_surface_attributes(<_>::default());
+        let force_backend = options.display_params.get("backend").map(|s| s.to_lowercase());
+        let use_wayland = match force_backend.as_deref() {
+            Some("wayland") => true,
+            Some("x11") => false,
+            _ => std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        };
 
-        fn create_window_surface(
-            gl_config: &glutin::config::Config,
-            attrs: &SurfaceAttributes<WindowSurface>,
-        ) -> Surface<WindowSurface> {
-            for attempt in 1..=GL_RETRIES {
-                if let Ok(gl_surface) =
-                    // SAFETY: The `gl_config` and `attrs` are valid and owned by this thread.
-                    unsafe { gl_config.display().create_window_surface(gl_config, attrs) }
-                {
-                    return gl_surface;
+        let is_gnome = std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|s| s.to_lowercase().contains("gnome") || s.to_lowercase().contains("ubuntu"))
+            .unwrap_or(false);
+
+        if use_wayland && is_gnome {
+            options.height += 32;
+        }
+
+        let backend: Box<dyn WindowBackend> = if use_wayland {
+            match WaylandWindowBackend::new(options.width, options.height, &title) {
+                Ok(b) => Box::new(b),
+                Err(e) => {
+                    if force_backend.as_deref() == Some("wayland") {
+                        return Err(Error::Msg(format!(
+                            "Forced Wayland initialization failed: {:?}",
+                            e
+                        )));
+                    }
+                    log::warn!("Wayland initialization failed ({:?}), falling back to X11", e);
+                    Box::new(X11WindowBackend::new(options.width, options.height, &title)?)
                 }
-                warn!(
-                    "Failed to create gl_window surface on try {}. Trying again in {}ms.",
-                    attempt,
-                    GL_WAIT_INTERVAL.as_millis()
-                );
-                thread::sleep(GL_WAIT_INTERVAL);
             }
-            panic!(
-                "Failed to create gl window surface via winit+glutin after {} retries.",
-                GL_RETRIES
-            );
+        } else {
+            Box::new(X11WindowBackend::new(options.width, options.height, &title)?)
+        };
+
+        let win_ctx_id = HarWindowContextId {
+            backend: backend.backend_type(),
+            surface: HarGlSurface::new(backend.display_handle(), backend.window_handle()),
+            width: options.width,
+            height: options.height,
+        };
+
+        let context_id = HarGlContextId::Window(win_ctx_id);
+        log::info!("Creating HAR Window context with id: {:?}", context_id);
+        let impeller_gl_context = ImpellerGLContext {
+            context_manager: self.gl_context_manager.clone(),
+            context_id: context_id.clone(),
+        };
+
+        // SAFETY: The native window surface has been initialized successfully, fulfilling the
+        // contract to make the context current on the initial display thread.
+        unsafe {
+            let _ = impeller_gl_context.make_current();
         }
 
-        let gl_surface = create_window_surface(&gl_config, &attrs);
-        let raw_window_handle = Some(window.raw_window_handle());
-
-        let context_attributes = ContextAttributesBuilder::new()
-            .with_context_api(ContextApi::Gles(None))
-            .build(raw_window_handle);
-
-        fn get_context_current(
-            gl_surface: &Surface<WindowSurface>,
-            gl_config: &glutin::config::Config,
-            context_attributes: &ContextAttributes,
-        ) -> PossiblyCurrentContext {
-            for attempt in 1..=GL_RETRIES {
-                // SAFETY: The `gl_config` and `context_attributes` are valid and owned by this
-                // thread.
-                let not_current_gl_context = unsafe {
-                    gl_config.display().create_context(gl_config, context_attributes).unwrap()
-                };
-
-                if let Ok(gl_context_current) = not_current_gl_context.make_current(gl_surface) {
-                    return gl_context_current;
-                }
-                warn!(
-                    "Failed to get current GL context on try {}. Trying again in {}ms.",
-                    attempt,
-                    GL_WAIT_INTERVAL.as_millis()
-                );
-                thread::sleep(GL_WAIT_INTERVAL);
-            }
-            panic!(
-                "Failed to create gl window surface via winit+glutin after {} retries.",
-                GL_RETRIES
-            );
-        }
-
-        let gl_context_current = get_context_current(&gl_surface, &gl_config, &context_attributes);
-
-        // Create the renderer
-        let context_holder = ThreadsafeLinuxGLContext::new(gl_context_current, gl_surface, window);
-
-        let mut renderer =
-            {
-                let impeller_gl_context = ImpellerGLContext {
-                    display: gl_config.display().clone(),
-                    window_context: context_holder.clone(),
-                };
-                Box::new(ImpellerRenderer::new(impeller_gl_context).map_err(|e| {
-                    Error::Msg(format!("ImpellerRenderer creation failed: {:?}", e))
-                })?)
-            };
+        let mut renderer = Box::new(
+            ImpellerRenderer::new(impeller_gl_context)
+                .map_err(|e| Error::Msg(format!("ImpellerRenderer creation failed: {:?}", e)))?,
+        );
 
         self.renderer_factory.initialize_renderer(&mut *renderer)?;
 
-        // # Safety: The context is current after just being created, so it's safe to set
-        // the size of the rendering surface.
+        // SAFETY: The context has just been made current on this thread and the renderer
+        // successfully instantiated, fulfilling the contract to set the initial viewport size.
         unsafe {
             renderer.set_size(options.width, options.height, options.dpi);
         }
-        if let Some(rotation) = options.display_params.get("display_rotation") {
-            let rotation = parse_display_rotation(rotation)?;
+
+        if let Some(rotation_str) = options.display_params.get("display_rotation") {
+            let rotation = match rotation_str.as_str() {
+                "CW0" => DisplayRotation::CW0,
+                "CW90" => DisplayRotation::CW90,
+                "CW180" => DisplayRotation::CW180,
+                "CW270" => DisplayRotation::CW270,
+                _ => DisplayRotation::CW0,
+            };
             renderer.set_display_rotation(rotation);
         }
 
-        let window_context = WindowContext {
-            display_id,
-            window_context: context_holder,
+        let win_ctx = WindowContext {
+            backend,
+            context_id,
             renderer,
-            external_renderers: HashMap::new(),
-            external_scenes: vec![],
-            interaction_helper: InteractionHelper::new(vec![]),
-        };
-        let window_id = window_context.winit_window_id();
-
-        self.display_to_window_id.insert(display_id, window_id);
-        info!(
-            "Created window #{} with window id: {:?} for display: {}",
             display_id,
-            window_id,
-            options
-                .display_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| { "no-display-id".to_string() })
-        );
-        self.windows.insert(window_id, window_context);
+            width: options.width,
+            height: options.height,
+            interaction_helper: Default::default(),
+        };
+
+        self.windows.insert(display_id, win_ctx);
+        log::info!("Created window for display {:?}", display_id);
 
         Ok(())
     }
@@ -878,283 +913,20 @@ unsafe impl<FactoryType: 'static + RendererHelper> Looper<FactoryType> for Loope
         self.observer = Some(observer);
     }
 
-    // # Safety: The EGL display associated with the display's context must be
+    // # Safety: The EGL Display associated with the display's context must be
     // valid, or context creation would have failed.
     fn get_egl_display(&self, display_id: &DisplayId) -> Option<HarGlDisplay> {
-        if let Some(window_id) = self.display_to_window_id.get(display_id) {
-            if let Some(window) = self.windows.get(window_id) {
-                if let Ok(holder) = window.window_context.context_holder.lock() {
-                    if let Some(context) = &holder.context {
-                        let glutin::display::RawDisplay::Egl(display_ptr) =
-                            context.display().raw_display();
-                        return Some(HarGlDisplay::from_ptr(display_ptr));
-                    }
-                }
+        if let Some(win_ctx) = self.windows.get(display_id) {
+            if let Ok(context) =
+                self.gl_context_manager.borrow_mut().get_context(&win_ctx.context_id)
+            {
+                return context.get_egl_display();
             }
         }
         None
     }
 
     fn get_context_factory(&self) -> Option<Arc<dyn GlContextFactory>> {
-        None
-    }
-}
-
-impl<FactoryType: 'static + RendererHelper> LooperImpl<FactoryType> {
-    fn deliver_raw_input_event(
-        windows: &mut HashMap<WindowId, WindowContext>,
-        event_handler: &mut Option<Box<dyn UiEventListener>>,
-        window_id: &WindowId,
-        user_input: RawUserInputEvent,
-    ) {
-        let Some(event_handler) = event_handler else {
-            log::trace!("Not handling event, no listener set.");
-            return;
-        };
-        let window_context = windows.get_mut(window_id);
-        if let Some(window_context) = window_context {
-            // Resolve and send the node id if any.
-            let node_ids = window_context
-                .interaction_helper
-                .find_nodes_for_event(user_input.x as _, user_input.y as _);
-            UserInputDispatcher::dispatch_raw_user_input(node_ids, user_input, event_handler);
-        } else {
-            warn!("Cannot find the window: {window_id:?}");
-        }
-    }
-
-    fn render(window: &mut WindowContext, display_list: &[DisplayListEntry]) {
-        window.make_current();
-
-        // # Safety: The Renderer's context was made current above, so it's
-        // safe to render.
-        unsafe {
-            window.renderer.render(display_list);
-        }
-        // Update the interaction helper with interactive nodes from the current frame.
-        window.interaction_helper = InteractionHelper::from_display_list(display_list);
-    }
-
-    fn request_redraw(
-        window_redraw_request_count: &mut HashMap<WindowId, u32>,
-        window_id: &WindowId,
-        window_context: &WindowContext,
-    ) {
-        window_redraw_request_count.insert(
-            *window_id,
-            window_redraw_request_count.get(window_id).cloned().unwrap_or(0u32).wrapping_add(1u32),
-        );
-        let _ = &window_context.window_context.request_redraw();
-    }
-
-    fn winit_to_har_keycode(winit_keycode: VirtualKeyCode) -> Option<KeyCode> {
-        match winit_keycode {
-            VirtualKeyCode::Key1 => Some(KeyCode::Key1),
-            VirtualKeyCode::Key2 => Some(KeyCode::Key2),
-            VirtualKeyCode::Key3 => Some(KeyCode::Key3),
-            VirtualKeyCode::Key4 => Some(KeyCode::Key4),
-            VirtualKeyCode::Key5 => Some(KeyCode::Key5),
-            VirtualKeyCode::Key6 => Some(KeyCode::Key6),
-            VirtualKeyCode::Key7 => Some(KeyCode::Key7),
-            VirtualKeyCode::Key8 => Some(KeyCode::Key8),
-            VirtualKeyCode::Key9 => Some(KeyCode::Key9),
-            VirtualKeyCode::Key0 => Some(KeyCode::Key0),
-            VirtualKeyCode::A => Some(KeyCode::A),
-            VirtualKeyCode::B => Some(KeyCode::B),
-            VirtualKeyCode::C => Some(KeyCode::C),
-            VirtualKeyCode::D => Some(KeyCode::D),
-            VirtualKeyCode::E => Some(KeyCode::E),
-            VirtualKeyCode::F => Some(KeyCode::F),
-            VirtualKeyCode::G => Some(KeyCode::G),
-            VirtualKeyCode::H => Some(KeyCode::H),
-            VirtualKeyCode::I => Some(KeyCode::I),
-            VirtualKeyCode::J => Some(KeyCode::J),
-            VirtualKeyCode::K => Some(KeyCode::K),
-            VirtualKeyCode::L => Some(KeyCode::L),
-            VirtualKeyCode::M => Some(KeyCode::M),
-            VirtualKeyCode::N => Some(KeyCode::N),
-            VirtualKeyCode::O => Some(KeyCode::O),
-            VirtualKeyCode::P => Some(KeyCode::P),
-            VirtualKeyCode::Q => Some(KeyCode::Q),
-            VirtualKeyCode::R => Some(KeyCode::R),
-            VirtualKeyCode::S => Some(KeyCode::S),
-            VirtualKeyCode::T => Some(KeyCode::T),
-            VirtualKeyCode::U => Some(KeyCode::U),
-            VirtualKeyCode::V => Some(KeyCode::V),
-            VirtualKeyCode::W => Some(KeyCode::W),
-            VirtualKeyCode::X => Some(KeyCode::X),
-            VirtualKeyCode::Y => Some(KeyCode::Y),
-            VirtualKeyCode::Z => Some(KeyCode::Z),
-            VirtualKeyCode::Escape => Some(KeyCode::Escape),
-            VirtualKeyCode::F1 => Some(KeyCode::F1),
-            VirtualKeyCode::F2 => Some(KeyCode::F2),
-            VirtualKeyCode::F3 => Some(KeyCode::F3),
-            VirtualKeyCode::F4 => Some(KeyCode::F4),
-            VirtualKeyCode::F5 => Some(KeyCode::F5),
-            VirtualKeyCode::F6 => Some(KeyCode::F6),
-            VirtualKeyCode::F7 => Some(KeyCode::F7),
-            VirtualKeyCode::F8 => Some(KeyCode::F8),
-            VirtualKeyCode::F9 => Some(KeyCode::F9),
-            VirtualKeyCode::F10 => Some(KeyCode::F10),
-            VirtualKeyCode::F11 => Some(KeyCode::F11),
-            VirtualKeyCode::F12 => Some(KeyCode::F12),
-            VirtualKeyCode::Insert => Some(KeyCode::Insert),
-            VirtualKeyCode::Home => Some(KeyCode::Home),
-            VirtualKeyCode::Delete => Some(KeyCode::Delete),
-            VirtualKeyCode::End => Some(KeyCode::End),
-            VirtualKeyCode::PageDown => Some(KeyCode::PageDown),
-            VirtualKeyCode::PageUp => Some(KeyCode::PageUp),
-            VirtualKeyCode::Left => Some(KeyCode::Left),
-            VirtualKeyCode::Up => Some(KeyCode::Up),
-            VirtualKeyCode::Right => Some(KeyCode::Right),
-            VirtualKeyCode::Down => Some(KeyCode::Down),
-            VirtualKeyCode::Back => Some(KeyCode::Backspace),
-            VirtualKeyCode::Return => Some(KeyCode::Enter),
-            VirtualKeyCode::Space => Some(KeyCode::Space),
-            VirtualKeyCode::Numpad0 => Some(KeyCode::Numpad0),
-            VirtualKeyCode::Numpad1 => Some(KeyCode::Numpad1),
-            VirtualKeyCode::Numpad2 => Some(KeyCode::Numpad2),
-            VirtualKeyCode::Numpad3 => Some(KeyCode::Numpad3),
-            VirtualKeyCode::Numpad4 => Some(KeyCode::Numpad4),
-            VirtualKeyCode::Numpad5 => Some(KeyCode::Numpad5),
-            VirtualKeyCode::Numpad6 => Some(KeyCode::Numpad6),
-            VirtualKeyCode::Numpad7 => Some(KeyCode::Numpad7),
-            VirtualKeyCode::Numpad8 => Some(KeyCode::Numpad8),
-            VirtualKeyCode::Numpad9 => Some(KeyCode::Numpad9),
-            VirtualKeyCode::NumpadAdd => Some(KeyCode::NumpadAdd),
-            VirtualKeyCode::NumpadDivide => Some(KeyCode::NumpadDivide),
-            VirtualKeyCode::NumpadDecimal => Some(KeyCode::NumpadDecimal),
-            VirtualKeyCode::NumpadEnter => Some(KeyCode::NumpadEnter),
-            VirtualKeyCode::NumpadMultiply => Some(KeyCode::NumpadMultiply),
-            VirtualKeyCode::NumpadSubtract => Some(KeyCode::NumpadSubtract),
-            VirtualKeyCode::LAlt => Some(KeyCode::LeftAlt),
-            VirtualKeyCode::LControl => Some(KeyCode::LeftControl),
-            VirtualKeyCode::LShift => Some(KeyCode::LeftShift),
-            VirtualKeyCode::LWin => Some(KeyCode::LeftSuper),
-            VirtualKeyCode::RAlt => Some(KeyCode::RightAlt),
-            VirtualKeyCode::RControl => Some(KeyCode::RightControl),
-            VirtualKeyCode::RShift => Some(KeyCode::RightShift),
-            VirtualKeyCode::RWin => Some(KeyCode::RightSuper),
-            VirtualKeyCode::Tab => Some(KeyCode::Tab),
-            VirtualKeyCode::Pause => Some(KeyCode::Pause),
-            VirtualKeyCode::Capital => Some(KeyCode::CapsLock),
-            VirtualKeyCode::Scroll => Some(KeyCode::ScrollLock),
-            VirtualKeyCode::Numlock => Some(KeyCode::NumLock),
-            VirtualKeyCode::Snapshot => Some(KeyCode::PrintScreen),
-            VirtualKeyCode::Apps => Some(KeyCode::Menu),
-            _ => None,
-        }
-    }
-}
-
-/// Holds the GL context, surface, and window for a Linux window.
-pub struct LinuxContextHolder {
-    context: Option<PossiblyCurrentContext>,
-    surface: Surface<WindowSurface>,
-    window: Window,
-}
-
-impl LinuxContextHolder {
-    fn new(
-        context: PossiblyCurrentContext,
-        surface: Surface<WindowSurface>,
-        window: Window,
-    ) -> LinuxContextHolder {
-        LinuxContextHolder { context: Some(context), surface, window }
-    }
-    fn make_current(&self) {
-        let context = &self.context;
-        context
-            .as_ref()
-            .unwrap()
-            .make_current(&self.surface)
-            .expect("Cannot make context current.");
-    }
-}
-
-/// An Arc+Mutex based wrapper for a display context. Same interface.
-/// This is needed because our multi-display support needs to call
-/// `make_current` but Impeller needs to correctly invoke `swap_buffers`
-/// at the correct time.
-///
-#[derive(Clone)]
-struct ThreadsafeLinuxGLContext {
-    context_holder: Arc<Mutex<LinuxContextHolder>>,
-}
-
-impl ThreadsafeLinuxGLContext {
-    #[allow(clippy::arc_with_non_send_sync)]
-    pub fn new(
-        context: PossiblyCurrentContext,
-        surface: Surface<WindowSurface>,
-        window: Window,
-    ) -> ThreadsafeLinuxGLContext {
-        ThreadsafeLinuxGLContext {
-            context_holder: Arc::new(Mutex::new(LinuxContextHolder::new(context, surface, window))),
-        }
-    }
-    pub fn make_current(&self) {
-        let holder = self.context_holder.lock().unwrap();
-        holder.make_current();
-    }
-    pub fn swap_buffers(&self) -> bool {
-        let mut holder = self.context_holder.lock().unwrap();
-        let context = holder.context.take().unwrap();
-        let success = holder.surface.swap_buffers(&context).is_ok();
-        let _ = holder.context.insert(context);
-        success
-    }
-    pub fn resize(&self, width: u32, height: u32) {
-        let holder = self.context_holder.lock().unwrap();
-        holder.surface.resize(
-            holder.context.as_ref().unwrap(),
-            NonZeroU32::new(width).unwrap(),
-            NonZeroU32::new(height).unwrap(),
-        );
-    }
-    pub fn request_redraw(&self) {
-        let holder = self.context_holder.lock().unwrap();
-        holder.window.request_redraw()
-    }
-    pub fn window_id(&self) -> WindowId {
-        let holder = self.context_holder.lock().unwrap();
-        holder.window.id()
-    }
-}
-
-struct ImpellerGLContext {
-    display: glutin::display::Display,
-    window_context: ThreadsafeLinuxGLContext,
-}
-
-// Impeller needs a GLContext implementation.
-// SAFETY: See individual method documentation for implementation safety notes.
-unsafe impl GLContext for ImpellerGLContext {
-    // SAFETY: The returned pointer will either be a valid pointer to a static OpenGL library
-    // function, or null.
-    fn resolve_symbol(&self, name: &str) -> *const std::ffi::c_void {
-        let addr = CString::new(name).expect("Invalid address");
-        self.display.get_proc_address(&addr)
-    }
-
-    unsafe fn make_current(&self) -> Result<(), GLContextError> {
-        self.window_context.make_current();
-        Ok(())
-    }
-
-    unsafe fn swap_buffers(&mut self) -> bool {
-        self.window_context.swap_buffers()
-    }
-
-    // SAFETY: The Display associated with this context will be valid as long as the
-    // context itself is valid. None will be returned if the context cannot be
-    // properly accessed.
-    fn get_egl_display(&self) -> Option<HarGlDisplay> {
-        let holder = self.window_context.context_holder.lock().unwrap();
-        if let Some(context) = &holder.context {
-            let glutin::display::RawDisplay::Egl(display_ptr) = context.display().raw_display();
-            return Some(HarGlDisplay::from_ptr(display_ptr));
-        }
-        None
+        Some(self.gl_context_factory.clone())
     }
 }

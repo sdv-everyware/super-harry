@@ -13,8 +13,17 @@ oem-signals-reference.workspace = true
 viz-framework.workspace = true
 serde_json.workspace = true
 glam.workspace = true
+harry-control-api.workspace = true
+impress.workspace = true
+log.workspace = true
+bytemuck = "1.25.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+gl.workspace = true
 gl-helpers.workspace = true
 har-gl-context.workspace = true
 adas-renderer.workspace = true
+
+[dev-dependencies]
+fake-perception.workspace = true
+

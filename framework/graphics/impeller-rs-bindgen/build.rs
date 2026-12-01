@@ -19,16 +19,9 @@
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
-
-/// The version of the Impeller SDK to fetch from Google Cloud Storage.
-/// Prebuilt Impeller SDK packages can be downloaded from:
-/// "https://storage.googleapis.com/flutter_infra_release/flutter/[commit hash]/[target os]-[target arch]/impeller_sdk.zip",
-const IMPELLER_VERSION: &str = "20f82749394e68bcfbbeee96bad384abaae09c13";
-
 /// This crate (impeller-rs-bindgen) will create unsafe Rust bindings for the
 /// Impeller 2D rendering library.  Impeller is not currently a standalone
 /// library, but ships as part of the Flutter engine (https://flutter.dev for
@@ -64,86 +57,60 @@ fn main() {
     }
 
     // Check if the SDK has already been downloaded.
-    let version_path = output_dir.join("VERSION");
     let h_path = output_dir.join("include/impeller.h");
     let lib_path = output_dir.join("lib/libimpeller.so");
+    let stamp_path = output_dir.join("unzip.stamp");
 
-    let local_version = if version_path.as_path().is_file() {
-        fs::read_to_string(&version_path).unwrap_or("".to_string())
-    } else {
-        "".to_string()
-    };
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_string());
 
-    // Fetch the Impeller SDK, if necessary.
-    println!("Impeller target version: {:?}, local version: {:?}", IMPELLER_VERSION, local_version);
-    if !h_path.as_path().is_file()
-        || !lib_path.as_path().is_file()
-        || local_version != IMPELLER_VERSION
-    {
-        // Unzip the SDK.
-        #[cfg(soong)]
-        {
-            let repo_root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // Path to the target-specific prebuilt zip file in the repo.
+    let zip_path = repo_root
+        .join("prebuilts/impeller")
+        .join(&target_os)
+        .join(&target_arch)
+        .join("impeller_sdk.zip");
 
-            /// on Android, the git command above will return the framework folder
-            /// Move up one directory from there.
-            let zip_path = PathBuf::from(repo_root)
-                .parent()
-                .join("prebuilts/impeller")
-                .join(target_os)
-                .join(target_arch)
-                .join("impeller_sdk.zip");
+    // Tell Cargo to automatically rerun this build script if the zip file changes.
+    println!("cargo:rerun-if-changed={}", zip_path.display());
 
-            execute_command(
-                Command::new("unzip")
-                    //.env("PATH", zip_path.clone().to_str().unwrap())
-                    .current_dir(output_dir.clone())
-                    .arg("-o")
-                    .arg(zip_path.clone().to_str().unwrap()),
-            )
-            .unwrap();
+    if !zip_path.exists() {
+        panic!(
+            "Impeller SDK zip file not found at the expected path: {:#?}\n\
+            Please check that the file exists and that `repo_root`, `target_os`, and `target_arch` are correctly identifying the path.",
+            zip_path
+        );
+    }
+
+    // Determine if we need to extract the zip file.
+    // We only unzip if the local zip file is newer than the stamp file,
+    // or if the extracted files/stamp are missing.
+    let needs_unzip = || -> bool {
+        if !h_path.exists() || !lib_path.exists() || !stamp_path.exists() {
+            return true;
         }
+        let zip_modified = match fs::metadata(&zip_path).and_then(|m| m.modified()) {
+            Ok(t) => t,
+            Err(_) => return true,
+        };
+        let stamp_modified = match fs::metadata(&stamp_path).and_then(|m| m.modified()) {
+            Ok(t) => t,
+            Err(_) => return true,
+        };
+        zip_modified > stamp_modified
+    }();
 
-        #[cfg(not(soong))]
-        {
-            let output = Command::new("cargo")
-                .arg("locate-project")
-                .arg("--workspace")
-                .arg("--message-format=plain")
-                .current_dir(&cargo_manifest_dir) // Run the cargo command from within your crate's directory
-                .output()
-                .expect("Failed to execute cargo locate-project");
-            // cargo locate-project returns the path to Cargo.toml, so we get the parent of that.
-            let manifest_path = String::from_utf8_lossy(&output.stdout);
-            let repo_root = Path::new(manifest_path.trim()).parent().unwrap();
+    if needs_unzip {
+        println!("cargo:warning=Extracting Impeller SDK from {:#?}...", zip_path);
+        execute_command(
+            Command::new("unzip")
+                .current_dir(output_dir.clone())
+                .arg("-o")
+                .arg(zip_path.clone().to_str().unwrap()),
+        )
+        .unwrap();
 
-            let zip_path = repo_root
-                .join("prebuilts/impeller")
-                .join(&target_os)
-                .join(&target_arch)
-                .join("impeller_sdk.zip");
-
-            println!("cargo:warning= Impeller Zip Path: {:#?}", zip_path);
-
-            if !zip_path.exists() {
-                panic!(
-                    "Impeller SDK zip file not found at the expected path: {:#?}\n\
-                    Please check that the file exists and that `repo_root`, `target_os`, and `target_arch` are correctly identifying the path.",
-                    zip_path
-                );
-            }
-
-            execute_command(
-                Command::new("unzip")
-                    .current_dir(output_dir.clone())
-                    .arg("-o")
-                    .arg(zip_path.clone().to_str().unwrap()),
-            )
-            .unwrap();
-        }
-
-        // Stamp the library version, so we know when we need to update it.
-        fs::write(&version_path, IMPELLER_VERSION).expect("Failed to write impeller version stamp");
+        // Write stamp file to record the timestamp of the unzip operation.
+        fs::write(&stamp_path, "").expect("Failed to write unzip stamp file");
     }
 
     println!("cargo:rerun-if-changed=build.rs");

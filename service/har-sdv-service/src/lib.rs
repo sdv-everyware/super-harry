@@ -24,24 +24,24 @@ use crate::common::DRIVERUI_RPC_SERVER_HOST;
 use crate::common::DRIVERUI_RPC_SERVER_PORT;
 use crate::common::HAR_DRIVERUI_RPC_CLIENT_ADDRESS;
 use crate::common::HAR_VEHICLE_DATA_GRPC;
+use crate::common::INITIAL_RECONNECT_BACKOFF_MS;
+use crate::common::MAX_RECONNECT_BACKOFF_MS;
 use crate::common::PRODUCT_HAR_SAFETY_MONITOR_IP;
 use crate::common::QNX_VEHICLE_DATA_PORT;
+use crate::common::RECONNECT_RETRY_INTERVAL_MS;
 use crate::driverui_grpc_proxy::DriverUiGrpcProxy;
 use crate::driverui_grpc_proxy::DriverUiSdvRpcProxy;
-use crate::integrations_v1::create_topic_map;
-use crate::mapper::HashMapTopicMapper;
-use crate::mapper::SdvToHarMapper;
 use crate::observe::start_monitoring_all_data;
 use async_trait::async_trait;
 use bundle::HarSdvServiceBundle as SdvVehicleDataClient;
-use futures::SinkExt;
 use grpcio::ChannelBuilder;
 use grpcio::EnvBuilder;
-use grpcio::WriteFlags;
-use har_grpc_services::vehicledata_grpc::VehicleDataServiceClient;
 use har_sdv_service_bundle_common::async_service_bundle::AsyncServiceBundle;
 use har_sdv_service_bundle_common::async_service_bundle::AsyncServiceBundleLauncher;
 use har_tracing_common::har_tracing::HarTracing;
+use harry_control_api::vehicle_data as control_types;
+use harry_control_api::VehicleDataCallback;
+use harry_grpcio_client::vehicle_data_client::VehicleDataGrpcioClient;
 use log::info;
 use log::trace;
 use log::warn;
@@ -50,7 +50,7 @@ use rustutils::android::system_properties;
 use sdv::mw::Communicate;
 use sdv::status::SdvStatus;
 use sdv::status::SdvStatusCode;
-use sdv_mw_rs_com_sdv_google_display_safety_har_sdv_service_bundle as bundle;
+use sdv_mw_rs_com_google_sdv_display_safety_har_sdv_service_bundle as bundle;
 use std::fmt::Debug;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -63,8 +63,6 @@ use tracing::instrument;
 mod camera_grpc_proxy;
 mod common;
 mod driverui_grpc_proxy;
-mod integrations_v1;
-mod mapper;
 mod observe;
 
 /// Service bundle struct definition.
@@ -80,7 +78,7 @@ pub struct HarSdvServiceBundle {
 pub enum HarMessage {
     /// Tell Tale Status
     TellTaleStatus(String, bool),
-    /// VehicleS peed
+    /// Vehicle Speed
     VehicleSpeed(String, i32, f32),
     /// Tire Pressure
     TirePressure(String, u32),
@@ -88,6 +86,8 @@ pub enum HarMessage {
     CurrentGear(String, Gear),
     /// Engine RPM
     EngineRpm(String, u32),
+    /// Range Remaining
+    RangeRemaining(String, f32),
 }
 
 // Register the new service bundle.
@@ -104,7 +104,6 @@ impl AsyncServiceBundleLauncher for HarSdvServiceBundle {
                 info!(
                     "Safety Monitor IP is not set by '{PRODUCT_HAR_SAFETY_MONITOR_IP:?}'. Safety Monitor Proxy not started."
                 );
-                // Safety Monitor Proxy won't be started.
                 None
             }
             Err(e) => {
@@ -112,7 +111,6 @@ impl AsyncServiceBundleLauncher for HarSdvServiceBundle {
                     "Could not fetch Safety Monitor IP property '{PRODUCT_HAR_SAFETY_MONITOR_IP:?}'.
                     Err: {e:?}. Safety Monitor Proxy not started."
                 );
-                // Safety Monitor Proxy won't be started.
                 None
             }
         };
@@ -132,18 +130,17 @@ impl AsyncServiceBundleLauncher for HarSdvServiceBundle {
         info!("Launching.");
 
         let ch_to_har_camera = ChannelBuilder::new(Arc::new(EnvBuilder::new().build()))
-            .initial_reconnect_backoff(Duration::from_millis(10))
-            .max_reconnect_backoff(Duration::from_millis(50))
+            .initial_reconnect_backoff(Duration::from_millis(INITIAL_RECONNECT_BACKOFF_MS))
+            .max_reconnect_backoff(Duration::from_millis(MAX_RECONNECT_BACKOFF_MS))
             .connect(CAMERA_RPC_CLIENT_ADDRESS);
 
         let ch_to_har_driverui = ChannelBuilder::new(Arc::new(EnvBuilder::new().build()))
-            .initial_reconnect_backoff(Duration::from_millis(10))
-            .max_reconnect_backoff(Duration::from_millis(50))
+            .initial_reconnect_backoff(Duration::from_millis(INITIAL_RECONNECT_BACKOFF_MS))
+            .max_reconnect_backoff(Duration::from_millis(MAX_RECONNECT_BACKOFF_MS))
             .connect(HAR_DRIVERUI_RPC_CLIENT_ADDRESS);
 
-        // DriverUiSdvRpcProxy implements the SDV RPC server trait.
         let driverui_sdv_rpc: Arc<
-            dyn com_sdv_google_display_safety_driver_ui_service_rpc::Interface,
+            dyn com_google_sdv_display_safety_driver_ui_service_rpc::Interface,
         > = Arc::new(DriverUiSdvRpcProxy::new(ch_to_har_driverui.clone()));
 
         let _subscriber_service = SdvVehicleDataClient::builder()
@@ -155,45 +152,52 @@ impl AsyncServiceBundleLauncher for HarSdvServiceBundle {
 
         let (har_tx, har_rx) = mpsc::channel(32);
         let sm_address = self.sm_address.clone();
-        // Maps from SDV-relevant Strings to sendable HAR vehicle data messages.
-        let mapper = Arc::new(SdvToHarMapper::new(create_topic_map()));
 
         let vehicle_data_cancellation_token = cancellation_token.clone();
         let _sdv_vehicle_data_to_har_task = tokio::spawn(async move {
             let mut har_rx_pin = Box::pin(har_rx);
             loop {
-                // Create client to transfer vehicle data
                 let ch_to_har_vehicle_data =
                     ChannelBuilder::new(Arc::new(EnvBuilder::new().build()))
-                        .initial_reconnect_backoff(Duration::from_millis(10))
-                        .max_reconnect_backoff(Duration::from_millis(50))
+                        .initial_reconnect_backoff(Duration::from_millis(
+                            INITIAL_RECONNECT_BACKOFF_MS,
+                        ))
+                        .max_reconnect_backoff(Duration::from_millis(MAX_RECONNECT_BACKOFF_MS))
                         .connect(HAR_VEHICLE_DATA_GRPC);
-                let har_vehicle_data_client = VehicleDataServiceClient::new(ch_to_har_vehicle_data);
-                let mut har_vehicle_data_clients = vec![har_vehicle_data_client];
-                // Initialize the optional Safety Monitor Vehicle Data proxy.
+                let har_vehicle_data_client =
+                    VehicleDataGrpcioClient::with_channel(ch_to_har_vehicle_data);
+                let mut clients = vec![NamedClient {
+                    name: "Harry",
+                    address: HAR_VEHICLE_DATA_GRPC.to_string(),
+                    client: Arc::new(har_vehicle_data_client),
+                }];
                 if let Some(sm_address) = sm_address.as_ref() {
                     let ch = ChannelBuilder::new(Arc::new(EnvBuilder::new().build()))
-                        .initial_reconnect_backoff(Duration::from_millis(10))
-                        .max_reconnect_backoff(Duration::from_millis(50))
+                        .initial_reconnect_backoff(Duration::from_millis(
+                            INITIAL_RECONNECT_BACKOFF_MS,
+                        ))
+                        .max_reconnect_backoff(Duration::from_millis(MAX_RECONNECT_BACKOFF_MS))
                         .connect(sm_address);
 
-                    let vehicle_data_client = VehicleDataServiceClient::new(ch);
-                    har_vehicle_data_clients.push(vehicle_data_client);
+                    let vehicle_data_client = VehicleDataGrpcioClient::with_channel(ch);
+                    clients.push(NamedClient {
+                        name: "SafetyMonitor",
+                        address: sm_address.clone(),
+                        client: Arc::new(vehicle_data_client),
+                    });
                 }
 
                 let result = transfer_vehicle_data(
-                    har_vehicle_data_clients,
+                    clients,
                     &mut har_rx_pin,
                     vehicle_data_cancellation_token.clone(),
-                    mapper.clone(),
                 )
                 .await;
-                sleep(Duration::from_millis(100)).await;
+                sleep(Duration::from_millis(RECONNECT_RETRY_INTERVAL_MS)).await;
                 warn!("Reconnecting to HAR after receiving: {result:?}.");
             }
         });
 
-        // The timeout for each bunch of observed units.
         let lookup_timeout = Duration::from_secs(20);
         let mut subscriptions = timeout(
             lookup_timeout,
@@ -205,17 +209,14 @@ impl AsyncServiceBundleLauncher for HarSdvServiceBundle {
             Err(sdv::status::SdvStatus::new(sdv::status::SdvStatusCode::Cancelled))
         })??;
         info!("Monitoring vehicle data started");
-        // Start other RPC services
         let mut driverui_rpc_proxy_token =
             self.driverui_rpc_proxy.run(Arc::new(EnvBuilder::new().build()), ch_to_har_driverui);
         let camera_rpc_proxy_token =
             self.camera_rpc_proxy.run(Arc::new(EnvBuilder::new().build()), ch_to_har_camera).ok();
         info!("HAR-SDV Service started.");
+        info!("HAR Ready");
         while let Some(res) = subscriptions.join_next().await {
             if let Err(err) = res {
-                // One of the futures has completed with an error which indicates an abnormal
-                // behavior.
-                // Initiating a resubscription could be performed at such a case.
                 panic!("{err:?}");
             } else {
                 info!("Task completed: {res:?}");
@@ -231,45 +232,28 @@ impl AsyncServiceBundleLauncher for HarSdvServiceBundle {
     }
 }
 
+struct NamedClient {
+    name: &'static str,
+    address: String,
+    client: Arc<VehicleDataGrpcioClient>,
+}
+
 #[instrument(skip_all)]
 async fn transfer_vehicle_data(
-    vehicle_data_clients: Vec<VehicleDataServiceClient>,
+    clients: Vec<NamedClient>,
     har_rx: &mut mpsc::Receiver<HarMessage>,
     cancellation_token: CancellationToken,
-    mapper: Arc<SdvToHarMapper<HashMapTopicMapper>>,
 ) -> Result<(), SdvStatus> {
-    let mut clients = Vec::new();
-    // Create the non-async GRPC clients.
-    for vehicle_data_client in vehicle_data_clients.into_iter() {
-        let client_setup_result = tokio::task::spawn_blocking(move || {
-            // This closure now returns a Result to propagate gRPC errors
-            vehicle_data_client.receive_vehicle_data().map(|(tx, rx)| (tx, rx, vehicle_data_client))
-        })
-        .await;
+    if clients.is_empty() {
+        return Err(SdvStatus::with_message(
+            SdvStatusCode::Internal,
+            "No clients available to send vehicle data".to_string(),
+        ));
+    }
 
-        match client_setup_result {
-            Ok(Ok(client_tuple)) => {
-                // spawn_blocking succeeded, and receive_vehicle_data succeeded
-                info!("Created GRPC channel to HAR");
-                clients.push(client_tuple);
-            }
-            Ok(Err(grpc_err)) => {
-                // spawn_blocking succeeded, but receive_vehicle_data failed
-                warn!("Failed to call Vehicle data api. Err: {grpc_err:?}");
-                return Err(SdvStatus::with_message(
-                    SdvStatusCode::Internal,
-                    format!("Failed to establish GRPC stream with HAR: {grpc_err:?}"),
-                ));
-            }
-            Err(join_err) => {
-                // spawn_blocking task itself failed (e.g., panicked)
-                warn!("Task for setting up GRPC to HAR failed: {join_err:?}");
-                return Err(SdvStatus::with_message(
-                    SdvStatusCode::Internal,
-                    format!("Task for GRPC setup failed: {join_err:?}"),
-                ));
-            }
-        }
+    info!("Starting vehicle data transfer to {} endpoint(s)", clients.len());
+    for target in &clients {
+        info!("  -> Registered vehicle data endpoint [{}]: {}", target.name, target.address);
     }
 
     info!("Waiting for messages to send to HAR");
@@ -277,18 +261,38 @@ async fn transfer_vehicle_data(
         tokio::select! {
             message = har_rx.recv() => {
                 if let Some(message) = message {
-                    let vehicle_data_message = convert_har_message_to_proto(&message, &mapper);
-                    trace!("Sending: {vehicle_data_message:?}");
-                    for client in &mut clients {
-                        let (ref mut sender, _receiver, _vehicle_data_client) = client;
-                        if let Err(err) =
-                            sender.send((vehicle_data_message.clone(), WriteFlags::default())).await
-                        {
-                            warn!("Error sending message to HAR: {err:?}");
-                            return Err(SdvStatus::with_message(
-                                SdvStatusCode::Internal,
-                                format!("Error sending message to HAR: {err:?}"),
-                            ));
+                    if let Some(request) = convert_har_message_to_request(&message) {
+                        trace!("Sending: {request:?}");
+                        for target in &clients {
+                            let client = target.client.clone();
+                            let request_clone = request.clone();
+                            let target_name = target.name;
+                            let target_addr = target.address.clone();
+                            let send_result = tokio::task::spawn_blocking(move || {
+                                client.publish_vehicle_data(request_clone)
+                            }).await;
+
+                            match send_result {
+                                Ok(Ok(_)) => {
+                                    trace!(
+                                        "Successfully sent vehicle data to [{target_name}] \
+                                         ({target_addr})"
+                                    );
+                                }
+                                Ok(Err(err)) => {
+                                    warn!(
+                                        "Failed to send vehicle data to [{target_name}] \
+                                         ({target_addr}): {err:?}. Underlying gRPC channel will \
+                                         auto-retry."
+                                    );
+                                }
+                                Err(join_err) => {
+                                    warn!(
+                                        "Task sending vehicle data to [{target_name}] \
+                                         ({target_addr}) panicked: {join_err:?}"
+                                    );
+                                }
+                            }
                         }
                     }
                 } else {
@@ -302,29 +306,130 @@ async fn transfer_vehicle_data(
             },
         };
     }
-    // Clients and other references are dropped here, when returning.
 }
 
-/// Converts internal `HarMessage` to the gRPC `VehicleData` message using the provided mapper.
-fn convert_har_message_to_proto(
+/// Converts internal `HarMessage` to the gRPC `PublishVehicleDataRequest`.
+fn convert_har_message_to_request(
     message: &HarMessage,
-    mapper: &SdvToHarMapper<HashMapTopicMapper>,
-) -> har_grpc_services::vehicledata::VehicleData {
+) -> Option<control_types::PublishVehicleDataRequest> {
     match message {
-        HarMessage::TellTaleStatus(key, value) => mapper.map_bool(key.clone(), *value),
-        HarMessage::VehicleSpeed(key, _value, value_f32) => mapper.map_f32(key.clone(), *value_f32),
-        HarMessage::TirePressure(key, value) => mapper.map_u32(key.clone(), *value),
-        HarMessage::CurrentGear(key, value) => mapper.map_string(
-            key.clone(),
-            match value {
-                Gear::P => "P",
-                Gear::R => "R",
-                Gear::N => "N",
-                Gear::D => "D",
-            }
-            .to_string(),
-        ),
-        HarMessage::EngineRpm(key, value) => mapper.map_u32(key.clone(), *value),
+        HarMessage::TellTaleStatus(key, value) => {
+            let topic = match key.as_str() {
+                "TellTaleStatus.OIL_PRESSURE" => control_types::Telltale::OilPressure,
+                "TellTaleStatus.ENGINE_TEMP" => control_types::Telltale::EngineTemp,
+                "TellTaleStatus.CHECK_ENGINE" => control_types::Telltale::CheckEngine,
+                "TellTaleStatus.CHARGING_FAILURE" => control_types::Telltale::ChargingFailure,
+                "TellTaleStatus.SEATBELT_DRIVER" => control_types::Telltale::SeatbeltDriver,
+                "TellTaleStatus.SEATBELT_PASSENGER" => control_types::Telltale::SeatbeltPassenger,
+                "TellTaleStatus.LOW_TIRE_PRESSURE" => control_types::Telltale::LowTirePressure,
+                "TellTaleStatus.AIRBAG" => control_types::Telltale::Airbag,
+                "TellTaleStatus.ABS" => control_types::Telltale::Abs,
+                "TellTaleStatus.BRAKE" => control_types::Telltale::Brake,
+                "TellTaleStatus.TRACTION" => control_types::Telltale::Traction,
+                "TellTaleStatus.FOG_LIGHTS" => control_types::Telltale::FogLights,
+                "TellTaleStatus.PARK_LIGHTS" => control_types::Telltale::ParkLights,
+                "TellTaleStatus.HIBEAM" => control_types::Telltale::Hibeam,
+                "TellTaleStatus.LOWBEAM" => control_types::Telltale::Lowbeam,
+                "TellTaleStatus.TURN_SIGNAL_LEFT" => control_types::Telltale::TurnSignalLeft,
+                "TellTaleStatus.TURN_SIGNAL_RIGHT" => control_types::Telltale::TurnSignalRight,
+                "TellTaleStatus.ADAS" => control_types::Telltale::Adas,
+                "TellTaleStatus.MAX_SPEED_DISPLAYED" => control_types::Telltale::MaxSpeedDisplayed,
+                "TellTaleStatus.SPEED_LIMIT_DISPLAYED" => {
+                    control_types::Telltale::SpeedLimitDisplayed
+                }
+                "TellTaleStatus.EMERGENCY_LIGHT" => control_types::Telltale::EmergencyLight,
+                "TellTaleStatus.OPEN_DOORS" => control_types::Telltale::OpenDoors,
+                "TellTaleStatus.OPEN_TRUNK" => control_types::Telltale::OpenTrunk,
+                _ => return None,
+            };
+            Some(control_types::PublishVehicleDataRequest::TelltaleStatus(
+                control_types::PublishTelltaleStatus {
+                    topic,
+                    status: control_types::TellTaleStatus { alert: *value },
+                },
+            ))
+        }
+        HarMessage::VehicleSpeed(key, value_i32, value_f32) => {
+            let topic = match key.as_str() {
+                "VehicleSpeed.VEHICLE_SPEED" | "VehicleSpeed.VEHICLE_SPEED_EXT" => {
+                    control_types::VehicleSpeedTopic::VehicleSpeed
+                }
+                "VehicleSpeed.MAX_SPEED" => control_types::VehicleSpeedTopic::MaxSpeed,
+                "VehicleSpeed.SPEEDLIMIT" => control_types::VehicleSpeedTopic::Speedlimit,
+                _ => return None,
+            };
+            Some(control_types::PublishVehicleDataRequest::VehicleSpeed(
+                control_types::PublishVehicleSpeed {
+                    topic,
+                    speed: control_types::VehicleSpeed {
+                        precise_speed: *value_f32,
+                        speed: *value_i32 as u32,
+                    },
+                },
+            ))
+        }
+        HarMessage::TirePressure(key, value) => {
+            let topic = match key.as_str() {
+                "TirePressure.FRONT_LEFT" => control_types::Location::FrontLeft,
+                "TirePressure.FRONT_RIGHT" => control_types::Location::FrontRight,
+                "TirePressure.REAR_LEFT" => control_types::Location::RearLeft,
+                "TirePressure.REAR_RIGHT" => control_types::Location::RearRight,
+                "TirePressure.FIFTH_WHEEL" => control_types::Location::FifthWheel,
+                _ => return None,
+            };
+            Some(control_types::PublishVehicleDataRequest::TirePressure(
+                control_types::PublishTirePressure {
+                    topic,
+                    pressure: control_types::TirePressure { pressure: *value },
+                },
+            ))
+        }
+        HarMessage::CurrentGear(key, value) => {
+            let topic = match key.as_str() {
+                "CurrentGear.CURRENT_GEAR" | "CurrentGear.CURRENT_GEAR_EXT" => {
+                    control_types::CurrentGearTopic::Gear
+                }
+                _ => return None,
+            };
+            let gear = match value {
+                Gear::P => control_types::Gear::P,
+                Gear::R => control_types::Gear::R,
+                Gear::N => control_types::Gear::N,
+                Gear::D => control_types::Gear::D,
+            };
+            Some(control_types::PublishVehicleDataRequest::CurrentGear(
+                control_types::PublishCurrentGear {
+                    topic,
+                    gear: control_types::CurrentGear { gear },
+                },
+            ))
+        }
+        HarMessage::EngineRpm(key, value) => {
+            let topic = match key.as_str() {
+                "EngineRpm.ENGINE_RPM" => control_types::EngineRpmTopic::EngineRpm,
+                _ => return None,
+            };
+            Some(control_types::PublishVehicleDataRequest::EngineRpm(
+                control_types::PublishEngineRpm {
+                    topic,
+                    rpm: control_types::EngineRpm { rpm: *value },
+                },
+            ))
+        }
+        HarMessage::RangeRemaining(key, value) => {
+            let topic = match key.as_str() {
+                "RangeRemaining.RANGE_REMAINING" => {
+                    control_types::RangeRemainingTopic::RangeRemaining
+                }
+                _ => return None,
+            };
+            Some(control_types::PublishVehicleDataRequest::RangeRemaining(
+                control_types::PublishRangeRemaining {
+                    topic,
+                    status: control_types::RangeRemaining { remaining_range: *value },
+                },
+            ))
+        }
     }
 }
 
@@ -337,59 +442,57 @@ fn sanity_check_root() {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::integrations_v1::create_topic_map;
-    use crate::mapper::SdvToHarMapper;
 
     #[test]
-    fn test_convert_har_message_to_proto_telltale() {
-        let mapper = SdvToHarMapper::new(create_topic_map());
+    fn test_convert_har_message_to_request_telltale() {
         let msg = HarMessage::TellTaleStatus("TellTaleStatus.PARK_LIGHTS".to_string(), true);
-        let proto = convert_har_message_to_proto(&msg, &mapper);
-        assert_eq!(proto.name, "park_lights");
-        if let Some(har_grpc_services::vehicledata::vehicle_data::Data::DataBool(d)) = proto.data {
-            assert!(d.dataBool);
-        } else {
-            panic!("Expected DataBool, found {:?}", proto.data);
+        let req = convert_har_message_to_request(&msg).expect("Failed to convert");
+        match req {
+            control_types::PublishVehicleDataRequest::TelltaleStatus(r) => {
+                assert_eq!(r.topic, control_types::Telltale::ParkLights);
+                assert!(r.status.alert);
+            }
+            _ => panic!("Expected TelltaleStatus, found {:?}", req),
         }
     }
 
     #[test]
-    fn test_convert_har_message_to_proto_speed() {
-        let mapper = SdvToHarMapper::new(create_topic_map());
+    fn test_convert_har_message_to_request_speed() {
         let msg = HarMessage::VehicleSpeed("VehicleSpeed.VEHICLE_SPEED".to_string(), 100, 100.5);
-        let proto = convert_har_message_to_proto(&msg, &mapper);
-        assert_eq!(proto.name, "vehicle_speed");
-        if let Some(har_grpc_services::vehicledata::vehicle_data::Data::DataF32(d)) = proto.data {
-            assert_eq!(d.dataF32, 100.5);
-        } else {
-            panic!("Expected DataF32, found {:?}", proto.data);
+        let req = convert_har_message_to_request(&msg).expect("Failed to convert");
+        match req {
+            control_types::PublishVehicleDataRequest::VehicleSpeed(r) => {
+                assert_eq!(r.topic, control_types::VehicleSpeedTopic::VehicleSpeed);
+                assert_eq!(r.speed.precise_speed, 100.5);
+                assert_eq!(r.speed.speed, 100);
+            }
+            _ => panic!("Expected VehicleSpeed, found {:?}", req),
         }
     }
 
     #[test]
-    fn test_convert_har_message_to_proto_tire_pressure() {
-        let mapper = SdvToHarMapper::new(create_topic_map());
+    fn test_convert_har_message_to_request_tire_pressure() {
         let msg = HarMessage::TirePressure("TirePressure.REAR_LEFT".to_string(), 32);
-        let proto = convert_har_message_to_proto(&msg, &mapper);
-        assert_eq!(proto.name, "tire_pressure_rear_left");
-        if let Some(har_grpc_services::vehicledata::vehicle_data::Data::DataU32(d)) = proto.data {
-            assert_eq!(d.dataU32, 32);
-        } else {
-            panic!("Expected DataU32, found {:?}", proto.data);
+        let req = convert_har_message_to_request(&msg).expect("Failed to convert");
+        match req {
+            control_types::PublishVehicleDataRequest::TirePressure(r) => {
+                assert_eq!(r.topic, control_types::Location::RearLeft);
+                assert_eq!(r.pressure.pressure, 32);
+            }
+            _ => panic!("Expected TirePressure, found {:?}", req),
         }
     }
 
     #[test]
-    fn test_convert_har_message_to_proto_gear() {
-        let mapper = SdvToHarMapper::new(create_topic_map());
+    fn test_convert_har_message_to_request_gear() {
         let msg = HarMessage::CurrentGear("CurrentGear.CURRENT_GEAR".to_string(), Gear::D);
-        let proto = convert_har_message_to_proto(&msg, &mapper);
-        assert_eq!(proto.name, "vehicle_gear");
-        if let Some(har_grpc_services::vehicledata::vehicle_data::Data::DataString(d)) = proto.data
-        {
-            assert_eq!(d.dataString, "D");
-        } else {
-            panic!("Expected DataString, found {:?}", proto.data);
+        let req = convert_har_message_to_request(&msg).expect("Failed to convert");
+        match req {
+            control_types::PublishVehicleDataRequest::CurrentGear(r) => {
+                assert_eq!(r.topic, control_types::CurrentGearTopic::Gear);
+                assert_eq!(r.gear.gear, control_types::Gear::D);
+            }
+            _ => panic!("Expected CurrentGear, found {:?}", req),
         }
     }
 }

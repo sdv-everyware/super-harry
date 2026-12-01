@@ -80,9 +80,9 @@ fn main() {
 }
 
 fn playback_loop<
-    PlatformAudioDevice: BaseAudioDevice + Debug + Send + Sync,
-    FlushCompletionToken: Debug,
-    PlatformPlaybackMetadata: PlaybackMetadata + Debug,
+    PlatformAudioDevice: BaseAudioDevice + Debug + Send + Sync + 'static,
+    FlushCompletionToken: Debug + Send + Sync + 'static,
+    PlatformPlaybackMetadata: PlaybackMetadata + Debug + Send + Sync + 'static,
 >(
     api: &dyn AudioApi<PlatformAudioDevice, FlushCompletionToken, PlatformPlaybackMetadata>,
     playback_device: &AudioDevice<PlatformAudioDevice>,
@@ -119,15 +119,16 @@ fn playback_loop<
 }
 
 fn await_playback_completion<
-    PlatformAudioDevice: BaseAudioDevice + Debug + Send + Sync,
-    FlushCompletionToken: Debug,
-    PlatformPlaybackMetadata: PlaybackMetadata + Debug,
+    PlatformAudioDevice: BaseAudioDevice + Debug + Send + Sync + 'static,
+    FlushCompletionToken: Debug + Send + Sync + 'static,
+    PlatformPlaybackMetadata: PlaybackMetadata + Debug + Send + Sync + 'static,
 >(
     api: &dyn AudioApi<PlatformAudioDevice, FlushCompletionToken, PlatformPlaybackMetadata>,
     playback_device: &AudioDevice<PlatformAudioDevice>,
 ) -> Result<(), Error> {
-    // TODO(http://b/331156169): Flushing data / Completion is currently WIP, hence this function will change.
-    // Since device is configured with 48 Khz, and max buffer 6144 frames, 128 ms should be the theoretical maximum to flush remaining data.
+    // TODO(http://b/331156169): Flushing data / Completion is currently WIP, hence this function
+    // will change. Since device is configured with 48 Khz, and max buffer 6144 frames, 128 ms
+    // should be the theoretical maximum to flush remaining data.
     let mut completion_token =
         api.flush_remaining_bytes(playback_device, Duration::from_millis(128))?;
     loop {

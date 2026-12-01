@@ -50,7 +50,7 @@ android_app {
 prebuilt_etc {
     name: "com.android.car.driverui.HarSdvServiceBundle.textproto",
     src: "com.android.car.driverui.HarSdvServiceBundle.textproto",
-    sub_dir: "sdv_authz_acls/com.android.car.driverui.HarSdvServiceBundle",
-    filename_from_src: true,
+    sub_dir: "sdv_authz_policies/com.android.car.driverui",
+    filename: "HarSdvServiceBundle.textproto",
     product_specific: true,
 }

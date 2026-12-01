@@ -19,12 +19,15 @@ use crate::presentation::{Presenter, UiUpdateRequestTimer};
 use crate::side_effects::SideEffects;
 use crate::state::{FigmaDocumentLoader, StateAction};
 use customizations::render_customizations::RenderCustomizations;
-use customizations::{AnimationSpec, UpdatePolicy};
+use customizations::{AnimationSpec, CustomizationProvider, UpdatePolicy};
 use har_platform_api::commlib::api::{DocumentSwitch, DocumentUpdate, GenericResponse};
 use std::collections::HashMap;
 
 use har_platform_api::error::Error;
-use har_platform_api::looper::{DisplayId, ImageKeyMap, LayoutHelperManager, ViewDescriptor};
+use har_platform_api::looper::{
+    DisplayId, ImageKeyMap, LayoutHelperManager, RenderBudget, RenderToken, ViewDescriptor,
+    ViewDescriptors,
+};
 use har_platform_api::looper::{LayoutHelper, LooperMessage};
 use har_platform_api::utils::channel_ext::IterAvailable;
 
@@ -39,10 +42,36 @@ use har_monitoring::fps_monitor::FpsMonitor;
 use har_monitoring::har_performance_monitor::HarPerformanceMonitor;
 use har_monitoring::har_performance_monitor::Renderer;
 use har_platform_api::commlib::responder::{ChannelResponder, Responder};
+
 use har_platform_api::user_input::UserInputEvent;
+
+/// Configurations for the memory and queuing budget of the frame rendering pipeline.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderBudgetConfig {
+    /// Maximum number of frames that can be "in flight" (queued in the looper
+    /// but not yet finished rendering).
+    /// If 0, no budget/backpressure is applied.
+    pub render_ahead_budget: usize,
+    /// Maximum memory capacity allocated per token's bump allocator in kilobytes.
+    pub render_budget_memory_kb: usize,
+    /// Optional memory threshold in kilobytes above which physical memory pages are lazy-freed
+    /// back to the OS via `madvise(MADV_FREE)` when render tokens are recycled.
+    /// If `None`, defaults to 4 MiB (4096 KB).
+    pub render_budget_madvise_threshold_kb: Option<usize>,
+}
+
+impl Default for RenderBudgetConfig {
+    fn default() -> Self {
+        Self {
+            render_ahead_budget: 2,
+            render_budget_memory_kb: 65536, // 64 MiB
+            render_budget_madvise_threshold_kb: None,
+        }
+    }
+}
+
 use log::{debug, error, info, trace, warn};
 use std::fmt::Debug;
-use std::hash::Hash;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -53,7 +82,7 @@ use task_scheduler::TaskScheduler;
 /// Executes the action on the state.
 /// Returns a set of side-effects as they were requested by the reducers. The caller can optionally
 /// handle the side-effects.
-pub fn reducer<StateType, CustomType: Eq + Hash, ActionType: StateAction<StateType, CustomType>>(
+pub fn reducer<StateType, CustomType, ActionType: StateAction<StateType, CustomType>>(
     state: &mut StateType,
     action: ActionType,
 ) -> Vec<SideEffects<CustomType>> {
@@ -62,28 +91,39 @@ pub fn reducer<StateType, CustomType: Eq + Hash, ActionType: StateAction<StateTy
     side_effects
 }
 
-/// Internal Actions type that supports customer defined actions (CustomActions).
-#[derive(Clone, Debug)]
+/// Internal Actions type that supports customer defined actions
+/// (CustomActions).
+#[derive(Debug)]
 pub enum Actions<CustomActionsType> {
-    /// Saves a and loades a document with the specified serialized doc update
+    /// Saves and loads a document with the specified serialized doc update
     SaveAndLoadDocument(DocumentUpdate, ChannelResponder<GenericResponse>),
     /// Swaps the document with another.
     SwapDocument(DocumentSwitch, ChannelResponder<GenericResponse>),
     /// Triggers a state change event without changing the state.
     Refresh,
-    /// Tells the reducer to stop receiving and complete its thread. When the reducer is dropped,
-    /// all owned channels, including the Looper's sender will be dropped.
-    /// This will make the Looper complete its main loop and shut down all renderers/windows.
+    /// Tells the reducer to stop receiving and complete its thread. When the
+    /// reducer is dropped, all owned channels, including the Looper's
+    /// sender will be dropped. This will make the Looper complete its main
+    /// loop and shut down all renderers/windows.
     Exit,
     /// Requests the UI thread to dispatch a user input event.
     PerformUserInputEvent(UserInputEvent),
+    /// Registers a sender for an external renderer to receive customizations
+    /// directly.
+    RegisterExternalCustomizationReceiver(String, Sender<Arc<dyn CustomizationProvider>>),
+    /// Unregisters a sender for an external renderer.
+    UnregisterExternalCustomizationReceiver(String),
     /// The custom actions can be sent to the reducer.
     CustomAction(CustomActionsType),
+    /// Frame rendering completed.
+    /// - The render token being returned to the budget.
+    FrameComplete(RenderToken),
 }
 
 /// Generic converter from CustomActionsType to Actions<CustomActionsType>.
 /// This allows passing the custom actions enum as a function pointer.
-/// Example: `VehicleDataSource::new(reducer.action_tx(), UpdateVehicleStateAction);`
+/// Example: `VehicleDataSource::new(reducer.action_tx(),
+/// UpdateVehicleStateAction);`
 impl<T> From<T> for Actions<T> {
     fn from(custom_action: T) -> Self {
         Actions::CustomAction(custom_action)
@@ -132,15 +172,28 @@ where
             }
 
             Actions::PerformUserInputEvent(_user_input_event) => {
-                // Ignore here. This action does not change the application state but has effect on
-                // the looper. The looper should dispatch this event as if it was a user input
+                // Ignore here. This action does not change the application
+                // state but has effect on the looper. The
+                // looper should dispatch this event as if it was a user input
                 // on the rendered frame/display.
+            }
+            Actions::RegisterExternalCustomizationReceiver(_, _) => {
+                // Ignore here. This action is processed directly in
+                // process_action_batch.
+            }
+            Actions::UnregisterExternalCustomizationReceiver(_) => {
+                // Ignore here. This action is processed directly in
+                // process_action_batch.
+            }
+            Actions::FrameComplete(_) => {
+                // Ignore here
             }
         }
     }
 }
 
-/// A reducer implementation that uses separate application state and ui model types.
+/// A reducer implementation that uses separate application state and ui model
+/// types.
 /// * `StateType`: The type of the application state
 /// * `CustomActionsType`: The type of the custom application-level actions
 /// * `UiModelType`: The type representing the ui model.
@@ -166,6 +219,9 @@ pub struct DefaultReducer<
     performance_monitor: Option<PerformanceMonitor>,
     layout_helper_manager: Option<RenderingLayoutHelperManager>,
     squoosh_variant_repository: Option<squoosh::repository::SquooshVariantRepository>,
+    external_customizations_receivers: HashMap<String, Sender<Arc<dyn CustomizationProvider>>>,
+    render_budget: RenderBudget,
+    is_dirty: bool,
 }
 
 impl<
@@ -188,12 +244,13 @@ where
     StateType: 'static + Send,
     CustomActionsType: 'static + Send + Debug + StateAction<StateType, CustomSideEffectsType>,
     UiModelType: 'static + Send + HarUiModel,
-    CustomSideEffectsType: 'static + Send + Eq + Hash,
+    CustomSideEffectsType: 'static + Send,
     PerformanceMonitor: HarPerformanceMonitor + 'static,
     RenderingLayoutHelperManager: 'static + LayoutHelperManager + Send,
 {
-    /// Creates a reducer that uses the given application state and ui model for its lifetime.
-    /// The processed actions can return side effects through a channel.
+    /// Creates a reducer that uses the given application state and ui model for
+    /// its lifetime. The processed actions can return side effects through
+    /// a channel.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         state: StateType,
@@ -205,6 +262,35 @@ where
         default_animation_spec: Option<AnimationSpec>,
         performance_monitor: Option<PerformanceMonitor>,
         layout_helper_manager: Option<RenderingLayoutHelperManager>,
+        render_ahead_budget: usize,
+    ) -> Self {
+        Self::new_with_budget_limits(
+            state,
+            model,
+            side_effects_tx,
+            display_ids,
+            tx,
+            rx,
+            default_animation_spec,
+            performance_monitor,
+            layout_helper_manager,
+            RenderBudgetConfig { render_ahead_budget, ..Default::default() },
+        )
+    }
+
+    /// Creates a reducer with specified memory budget limit configurations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_budget_limits(
+        state: StateType,
+        model: UiModelType,
+        side_effects_tx: Sender<CustomSideEffectsType>,
+        display_ids: Vec<DisplayId>,
+        tx: Sender<Actions<CustomActionsType>>,
+        rx: Receiver<Actions<CustomActionsType>>,
+        default_animation_spec: Option<AnimationSpec>,
+        performance_monitor: Option<PerformanceMonitor>,
+        layout_helper_manager: Option<RenderingLayoutHelperManager>,
+        budget_config: RenderBudgetConfig,
     ) -> Self {
         DefaultReducer {
             action_tx: tx,
@@ -217,6 +303,13 @@ where
             performance_monitor,
             layout_helper_manager,
             squoosh_variant_repository: None,
+            external_customizations_receivers: HashMap::new(),
+            render_budget: RenderBudget::new_with_madvise_threshold(
+                budget_config.render_ahead_budget,
+                budget_config.render_budget_memory_kb * 1024,
+                budget_config.render_budget_madvise_threshold_kb.map(|kb| kb * 1024),
+            ),
+            is_dirty: false,
         }
     }
 
@@ -227,7 +320,8 @@ where
 
     /// Executes the reducer thread and consumes self.
     /// * `looper_tx`: The channel to send display lists to render on the UI
-    /// * `load_figma_document`: The function that can load figma documents by id.
+    /// * `load_figma_document`: The function that can load figma documents by
+    ///   id.
     pub fn execute<
         PresenterType: Presenter<StateType, UiModelType>,
         DocumentLoader: 'static + Send + FigmaDocumentLoader,
@@ -236,8 +330,8 @@ where
         looper_tx: Sender<LooperMessage>,
         document_loader: DocumentLoader,
     ) -> JoinHandle<()> {
-        // This thread runs the reducer, applies customization then sends the display list to the
-        // looper.
+        // This thread runs the reducer, applies customization then sends the display
+        // list to the looper.
         thread::spawn(move || {
             self.run_loop::<PresenterType, DocumentLoader>(looper_tx, document_loader)
         })
@@ -245,8 +339,9 @@ where
 
     /// The main execution loop of the reducer thread.
     ///
-    /// Orchestrates action processing, model presentation, rendering, and frame broadcasting
-    /// to the looper. It also manages performance monitoring and FPS tracking.
+    /// Orchestrates action processing, model presentation, rendering, and frame
+    /// broadcasting to the looper. It also manages performance monitoring
+    /// and FPS tracking.
     fn run_loop<
         PresenterType: Presenter<StateType, UiModelType>,
         DocumentLoader: 'static + Send + FigmaDocumentLoader,
@@ -275,8 +370,14 @@ where
         // Iterate the actions channel
         // Process all pending actions before creating a display list.
         'receiver: for action_lists in available_iterator {
+            let mut state_changed = false;
             // Process the batch of actions.
-            match self.process_action_batch(action_lists, &document_loader, &looper_tx) {
+            match self.process_action_batch(
+                action_lists,
+                &document_loader,
+                &looper_tx,
+                &mut state_changed,
+            ) {
                 Ok((should_exit, doc_opt)) => {
                     if should_exit {
                         info!("Requested to stop processing actions.");
@@ -287,6 +388,14 @@ where
                         new_doc_available = true;
                         current_doc = Some(new_doc.clone());
                         pre_render_caches.clear();
+                        if let Some(helper_manager) = &self.layout_helper_manager {
+                            if let Err(e) = helper_manager.clear_fonts() {
+                                log::error!(
+                                    "Failed to clear fonts in layout helper manager: {:?}",
+                                    e
+                                );
+                            }
+                        }
                         // Initialize the SquooshVariantRepository for all display roots.
                         let mut repository = squoosh::repository::SquooshVariantRepository::new(
                             self.default_animation_spec.clone(),
@@ -311,49 +420,89 @@ where
                 }
             }
 
-            // Present the application state on the UI model
-            PresenterType::present(&mut self.model, &self.state);
+            if state_changed {
+                self.is_dirty = true;
+            }
 
             // We can only render if there is a document available. Skip otherwise, but keep
             // going.
-            let mut fps_token = fps_monitor.frame_start();
-            fps_token.render_started();
             if let Some(doc) = &current_doc {
-                // TODO(353766305): Pass the instant to the presenter too.
-                let now = Instant::now();
-                let (view_descriptors, update_policy) = self.render_displays(
-                    doc,
-                    &mut pre_render_caches,
-                    &mut layout_helper_instance,
-                    now,
-                );
+                // Only render if dirty AND we can acquire a token
+                if self.is_dirty {
+                    if let Some(render_token) = self.render_budget.try_acquire_render_token() {
+                        self.is_dirty = false;
+                        // Present the application state on the UI model
+                        PresenterType::present(&mut self.model, &self.state);
 
-                // Notify the looper about a new frame available.
-                let result =
-                    self.broadcast_frame(doc, view_descriptors, &looper_tx, new_doc_available);
+                        // Start a new frame token for performance monitoring and FPS tracking.
+                        let mut fps_token = fps_monitor.frame_start();
+                        fps_token.render_started();
 
-                if result.is_ok() {
-                    new_doc_available = false;
-                    if let Some(update_policy) = update_policy {
-                        // Send the refresh action if the update policy requires it.
-                        ui_update_timer.request_update(update_policy, || Actions::Refresh);
+                        // In the reduction process, after actions are applied and the UI model is
+                        // updated, this block performs the actual rendering. It translates
+                        // the UI model into display lists for each display, which are then
+                        // broadcast to the looper.
+                        // TODO(353766305): Pass the instant to the presenter too.
+                        let now = Instant::now();
+                        let mut current_update_policy = None;
+                        let capacity = render_token.bump_capacity();
+                        let view_descriptors = render_token
+                            .try_with_view_descriptors(|bump| {
+                                self.render_displays(
+                                    doc,
+                                    &mut pre_render_caches,
+                                    &mut layout_helper_instance,
+                                    now,
+                                    bump,
+                                    capacity,
+                                    &mut current_update_policy,
+                                )
+                            })
+                            // If bump allocation fails, the frame cannot be generated. In a
+                            // safety-critical display system, continuing with a missing or
+                            // corrupted frame is unacceptable. We notify the looper to perform an
+                            // orderly exit, then panic to fail fast and trigger supervisor health
+                            // monitoring recovery.
+                            .unwrap_or_else(|(_, e)| {
+                                let _ = looper_tx.send(LooperMessage::Exit);
+                                panic!("Render budget bump allocation failed: {:?}", e);
+                            });
+                        let update_policy = current_update_policy;
+
+                        // Notify the looper about a new frame available.
+                        let result = self.broadcast_frame(
+                            doc,
+                            view_descriptors,
+                            &looper_tx,
+                            new_doc_available,
+                        );
+
+                        if result.is_ok() {
+                            new_doc_available = false;
+                            if let Some(update_policy) = update_policy {
+                                // Send the refresh action if the update policy requires it.
+                                ui_update_timer.request_update(update_policy, || Actions::Refresh);
+                            }
+                        } else {
+                            error!("Cannot send message to the looper: {:?}", result.err());
+                            return;
+                        }
+
+                        fps_token.render_finished();
+                        fps_monitor.complete_frame(fps_token);
                     }
-                } else {
-                    error!("Cannot send message to the looper: {:?}", result.err());
-                    return;
                 }
             }
-            fps_token.render_finished();
-            fps_monitor.complete_frame(fps_token);
         }
         info!("Reducer thread completed.");
     }
 
     /// Processes a batch of actions received from the action channel.
     ///
-    /// This includes filtering out redundant refresh actions, handling exit signals,
-    /// dispatching user input events directly to the looper, and applying state-changing
-    /// actions that may result in a new document being loaded.
+    /// This includes filtering out redundant refresh actions, handling exit
+    /// signals, dispatching user input events directly to the looper, and
+    /// applying state-changing actions that may result in a new document
+    /// being loaded.
     ///
     /// Returns a tuple containing:
     /// - `should_exit`: boolean indicating if the reducer should stop.
@@ -363,6 +512,7 @@ where
         mut action_lists: Vec<Actions<CustomActionsType>>,
         document_loader: &impl FigmaDocumentLoader,
         looper_tx: &Sender<LooperMessage>,
+        state_changed: &mut bool,
     ) -> Result<(bool, Option<Arc<DesignComposeDefinition>>), Error> {
         let mut should_exit = false;
         let mut new_doc = None;
@@ -392,34 +542,52 @@ where
         }
 
         for action in action_lists {
-            if let Some(monitor) = self.performance_monitor.as_ref() {
-                if let Err(err) = monitor.increment_action_processed() {
-                    warn!("Error occurred incrementing action metrics. {:?}", err)
+            if let Actions::FrameComplete(render_token) = action {
+                self.render_budget.return_render_token(render_token);
+            } else {
+                if let Some(monitor) = self.performance_monitor.as_ref() {
+                    if let Err(err) = monitor.increment_action_processed() {
+                        warn!("Error occurred incrementing action metrics. {:?}", err)
+                    }
                 }
-            }
-            if let Actions::Exit = action {
-                should_exit = true;
-                break;
-            }
-            if let Actions::PerformUserInputEvent(input_event) = action {
-                if let Err(err) = looper_tx.send(LooperMessage::DispatchUserInputEvent(input_event))
-                {
-                    warn!("Cannot dispatch input event: {err:?}");
+                if let Actions::Exit = action {
+                    should_exit = true;
+                    if let Err(err) = looper_tx.send(LooperMessage::Exit) {
+                        warn!("Cannot send exit message to looper: {err:?}");
+                    }
+                    break;
                 }
-                continue;
-            }
-            let result = self.process_action(action, document_loader)?;
-            if let Some(doc) = result {
-                new_doc = Some(doc);
+                if let Actions::PerformUserInputEvent(input_event) = action {
+                    if let Err(err) =
+                        looper_tx.send(LooperMessage::DispatchUserInputEvent(input_event))
+                    {
+                        warn!("Cannot dispatch input event: {err:?}");
+                    }
+                    continue;
+                }
+                if let Actions::RegisterExternalCustomizationReceiver(context_id, sender) = action {
+                    self.external_customizations_receivers.insert(context_id, sender);
+                    continue;
+                }
+                if let Actions::UnregisterExternalCustomizationReceiver(context_id) = action {
+                    self.external_customizations_receivers.remove(&context_id);
+                    continue;
+                }
+                *state_changed = true;
+                let result = self.process_action(action, document_loader)?;
+                if let Some(doc) = result {
+                    new_doc = Some(doc);
+                }
             }
         }
 
         Ok((should_exit, new_doc))
     }
 
-    /// Processes one single action. An optional document is returned to indicate a document swap.
-    /// An error is returned when there is a problem sending or receiving messages. In this case the
-    /// processing will be aborted and the reducer should shut down.
+    /// Processes one single action. An optional document is returned to
+    /// indicate a document swap. An error is returned when there is a
+    /// problem sending or receiving messages. In this case the processing
+    /// will be aborted and the reducer should shut down.
     fn process_action(
         &mut self,
         action: Actions<CustomActionsType>,
@@ -522,20 +690,27 @@ where
 
     /// Generates display lists for all configured displays.
     ///
-    /// This method iterates through each display, updates the layout helper, applies customizations
-    /// from the UI model, and uses the `PreRenderer` to produce a `ViewDescriptor` containing the
-    /// display list.
+    /// This method iterates through each display, updates the layout helper,
+    /// applies customizations from the UI model, and uses the `PreRenderer`
+    /// to produce a `ViewDescriptor` containing the display list.
     ///
-    /// Returns a vector of `ViewDescriptor`s and the combined `UpdatePolicy` (soonest refresh).
-    fn render_displays(
+    /// Returns a vector of `ViewDescriptor`s and the combined `UpdatePolicy`
+    /// (soonest refresh).
+    // Allowed: Private helper method; wrapping parameters in a struct would require
+    // complex generic and lifetime annotations for a single call site.
+    #[allow(clippy::too_many_arguments)]
+    fn render_displays<'bump>(
         &mut self,
         doc: &Arc<DesignComposeDefinition>,
         pre_render_caches: &mut HashMap<DisplayId, PreRenderCache>,
         layout_helper_instance: &mut Option<Arc<Mutex<impl LayoutHelper + Send + 'static>>>,
         now: Instant,
-    ) -> (Vec<ViewDescriptor>, Option<UpdatePolicy>) {
-        let mut view_descriptors = Vec::with_capacity(self.displays.len());
-        let mut update_policy: Option<UpdatePolicy> = None;
+        bump: &mut rustutils::bump::Bump<'bump>,
+        bump_capacity: usize,
+        update_policy: &mut Option<UpdatePolicy>,
+    ) -> Result<rustutils::bump::VecRef<'bump, ViewDescriptor<'bump>>, rustutils::bump::AllocError>
+    {
+        let mut view_descriptors = bump.alloc_vec(self.displays.len())?;
 
         // Iterate through all displays and produce the display lists we send to render.
         for display_id in &self.displays {
@@ -569,6 +744,26 @@ where
                 // Add debug outlines
                 self.model.apply_debug_outlines(&mut customizations);
 
+                // The customizations are generated from the model state which is global,
+                // so they are identical for all displays. We only send them once (on the
+                // first display) to avoid sending duplicate updates to external renderers.
+                if self.displays.first() == Some(display_id) {
+                    let external_customizations: Arc<dyn CustomizationProvider> =
+                        Arc::new(customizations.clone());
+                    self.external_customizations_receivers.retain(|context_id, sender| {
+                        if let Err(e) = sender.send(external_customizations.clone()) {
+                            log::warn!(
+                                "External renderer {} disconnected, removing receiver: {:?}",
+                                context_id,
+                                e
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+
                 // Get the set of design tokens and variables from the model.
                 let design_tokens_and_variables = self.model.get_design_tokens_and_variables();
                 let local_variable_collection = self.model.get_local_variable_collection();
@@ -594,37 +789,46 @@ where
                     self.squoosh_variant_repository
                         .as_mut()
                         .expect("SquooshVariantRepository should be initialized"),
+                    pre_render_cache.baseline_cache.clone(),
                 );
 
-                let (dl, new_policy) =
-                    pre_renderer.render(&root_node_name, pre_render_cache, requested_updates);
+                let (dl, new_policy) = pre_renderer.render(
+                    &root_node_name,
+                    pre_render_cache,
+                    requested_updates,
+                    bump,
+                    bump_capacity,
+                )?;
 
                 // Collect the per-display view descriptor, to be sent for rendering in
                 // a batch.
-                view_descriptors.push(ViewDescriptor::new(*display_id, dl, latency_token));
+                view_descriptors
+                    .push(ViewDescriptor::new(*display_id, dl, latency_token))
+                    .map_err(|_| rustutils::bump::AllocError)?;
 
                 // Different displays may have requested different update policies.
                 // Select the one that is the 'soonest' and schedule it.
                 // This makes sure we will update the screen regardless of incoming
                 // triggers.
-                update_policy = Some(if let Some(existing_policy) = update_policy {
+                *update_policy = Some(if let Some(existing_policy) = *update_policy {
                     new_policy.min(existing_policy)
                 } else {
                     new_policy
                 });
             }
         }
-        (view_descriptors, update_policy)
+        Ok(view_descriptors)
     }
 
     /// Sends the rendered frame data to the looper.
     ///
-    /// If a new document was just loaded, it also collects and sends image keys required for
-    /// resource loading.
+    /// If a new document was just loaded, it also collects and sends image keys
+    /// required for resource loading.
+    #[allow(clippy::result_large_err)]
     fn broadcast_frame(
         &self,
         doc: &Arc<DesignComposeDefinition>,
-        view_descriptors: Vec<ViewDescriptor>,
+        view_descriptors: ViewDescriptors,
         looper_tx: &Sender<LooperMessage>,
         new_doc_available: bool,
     ) -> Result<(), std::sync::mpsc::SendError<LooperMessage>> {
@@ -672,6 +876,22 @@ where
     }
 }
 
+/// Creates a callback function that notifies the reducer when a frame rendering is complete.
+///
+/// This helper is useful when initializing the `Looper`. The returned closure
+/// matches the signature expected by `Looper::new`. It sends a
+/// `Actions::FrameComplete` message to the reducer, allowing it to replenish
+/// its render budget.
+pub fn create_on_frame_complete_listener<CustomActionsType: Send + 'static>(
+    reducer_actions_tx: Sender<Actions<CustomActionsType>>,
+) -> Box<dyn Fn(RenderToken) + Send + Sync + 'static> {
+    Box::new(move |token| {
+        if let Err(e) = reducer_actions_tx.send(Actions::FrameComplete(token)) {
+            warn!("Failed to send frame complete action to reducer: {:?}", e);
+        }
+    })
+}
+
 /// Converts User input events to actions.
 #[derive(Clone)]
 pub struct InputDispatcherCallback<CustomActionsType> {
@@ -684,7 +904,8 @@ impl<CustomActionsType> InputDispatcherCallback<CustomActionsType> {
         Self { tx }
     }
 
-    /// Processes an input by converting it to an action and send it to the reducer.
+    /// Processes an input by converting it to an action and send it to the
+    /// reducer.
     /// - `event`: The event to process
     pub fn process_input(&self, event: UserInputEvent) {
         if let Err(err) = self.tx.send(Actions::PerformUserInputEvent(event)) {
@@ -837,6 +1058,12 @@ mod reducer_tests {
         > {
             unimplemented!("Test utility, should not be called")
         }
+        fn wait_for_first_frame(
+            &self,
+            _document_id: &str,
+        ) -> Result<(), har_monitoring::monitoring_error::MonitoringError> {
+            unimplemented!("Test utility, should not be called")
+        }
     }
 
     struct MyLayoutHelper {}
@@ -861,7 +1088,7 @@ mod reducer_tests {
         fn measure_appearance(
             &self,
             _appearance: &DisplayListAppearance,
-        ) -> Result<Option<squoosh::drawable::bounds::Size>, Error> {
+        ) -> Result<Option<har_platform_api::looper::TextMeasurement>, Error> {
             unimplemented!("Test utility, should not be called")
         }
     }
@@ -926,8 +1153,9 @@ mod reducer_tests {
     /// Tests the DefaultReducer implementation
     /// To update the serialized design document artifact for this test:
     /// cargo run --bin fetch-figma-doc -- --doc-id="wW7gSPEZyClN1mCv7dOsJR" \
-    /// --api-key=${FIGMA_ACCESS_TOKEN} --nodes="root_node_1" --nodes="root_node_2" \
-    /// --output crates/framework/harry/test-data/test_document
+    /// --api-key=${FIGMA_ACCESS_TOKEN} --nodes="root_node_1"
+    /// --nodes="root_node_2" \ --output crates/framework/harry/test-data/
+    /// test_document
     #[test]
     fn test_reducer_receives_action_renders_2_screens() {
         let max_recv_duration = Duration::from_secs(25);
@@ -953,9 +1181,10 @@ mod reducer_tests {
             vec![display1, display2],
             actions_tx,
             actions_rx,
-            /*animation_spec:*/ None,
+            None,
             None::<MyPerformanceMonitor>,
             None::<MyLayoutHelperManager>,
+            2, // render_ahead_budget
         );
 
         let actions_tx = reducer.action_tx();
@@ -966,8 +1195,8 @@ mod reducer_tests {
         actions_tx
             .send(Actions::CustomAction(MyActions::FooBarAction))
             .expect("Cannot send action");
-        // The action sent above should not cause a redraw, because we don't have anything to draw
-        // yet.
+        // The action sent above should not cause a redraw, because we don't have
+        // anything to draw yet.
         let empty_message = looper_rx.recv_timeout(max_recv_duration);
         if empty_message.is_ok() {
             panic!(
@@ -996,19 +1225,20 @@ mod reducer_tests {
             looper_rx.recv_timeout(max_recv_duration).expect("Expected to receive message");
         if let LooperMessage::DocumentAndDisplayList(_document, displays, _) = looper_message {
             // TODO: ID field is now in the header (not the document itself).
-            //assert_eq!(document.id, "wW7gSPEZyClN1mCv7dOsJR".to_string(), "Wrong document id");
-            for display in displays {
+            //assert_eq!(document.id, "wW7gSPEZyClN1mCv7dOsJR".to_string(), "Wrong document
+            // id");
+            for display in displays.views().iter() {
                 match display.display_id {
                     display_id if display_id == display1 => {
                         // Display1 should have a text node, with the content "foo".
-                        let root = find_node(&display, "root_node_1").expect("Root node not found");
+                        let root = find_node(display, "root_node_1").expect("Root node not found");
                         if let DisplayListAppearance::Rect { .. } = &root.appearance {
                             // no-op
                         } else {
                             panic!("Root node is expected to be a rect in this doc.");
                         }
                         let text_node =
-                            find_node(&display, "#my_text").expect("Text node not found");
+                            find_node(display, "#my_text").expect("Text node not found");
                         if let DisplayListAppearance::Text { text, .. } = &text_node.appearance {
                             // This is set by a customization from the ui model.
                             assert_eq!(text, "FooBarAction");
@@ -1021,7 +1251,7 @@ mod reducer_tests {
                     }
                     display_id if display_id == display2 => {
                         // Display2 only has a root node.
-                        find_node(&display, "root_node_2").expect("Root node not found");
+                        find_node(display, "root_node_2").expect("Root node not found");
                     }
                     id => panic!("Unexpected display: {:?}", id),
                 }
@@ -1064,6 +1294,7 @@ mod reducer_tests {
             None, // animation_spec
             None::<MyPerformanceMonitor>,
             None::<MyLayoutHelperManager>,
+            2, // render_ahead_budget
         );
 
         let actions_tx = reducer.action_tx();
@@ -1119,7 +1350,65 @@ mod reducer_tests {
         handle.join().expect("Reducer thread failed to join");
     }
 
-    fn find_node(display: &ViewDescriptor, node_name: &str) -> Option<DisplayListEntry> {
+    fn find_node<'a>(
+        display: &ViewDescriptor<'a>,
+        node_name: &str,
+    ) -> Option<DisplayListEntry<'a>> {
         display.display_list.iter().find(|&node| node.name.as_deref() == Some(node_name)).cloned()
+    }
+
+    #[test]
+    fn test_reducer_external_customization_receivers() {
+        let (side_effects_tx, _side_effects_rx) = channel();
+        let (actions_tx, actions_rx) = channel();
+        let mut reducer: DefaultReducer<
+            MyState,
+            MyActions,
+            MyUiModel,
+            MySideEffects,
+            MyPerformanceMonitor,
+            MyLayoutHelperManager,
+        > = DefaultReducer::new(
+            MyState::new("state".to_string()),
+            MyUiModel::default(),
+            side_effects_tx,
+            vec![DisplayId::new(0)],
+            actions_tx,
+            actions_rx,
+            None,
+            None::<MyPerformanceMonitor>,
+            None::<MyLayoutHelperManager>,
+            2, // render_ahead_budget
+        );
+
+        let (ext_tx, _ext_rx) = channel();
+
+        let document_loader = StubDocumentLoader::new();
+        let (looper_tx, _looper_rx) = channel();
+
+        let mut state_changed = false;
+        // Register receiver
+        reducer
+            .process_action_batch(
+                vec![Actions::RegisterExternalCustomizationReceiver("test_id".to_string(), ext_tx)],
+                &document_loader,
+                &looper_tx,
+                &mut state_changed,
+            )
+            .unwrap();
+
+        assert!(reducer.external_customizations_receivers.contains_key("test_id"));
+
+        // Unregister receiver
+        reducer
+            .process_action_batch(
+                vec![Actions::UnregisterExternalCustomizationReceiver("test_id".to_string())],
+                &document_loader,
+                &looper_tx,
+                &mut state_changed,
+            )
+            .unwrap();
+
+        assert!(!reducer.external_customizations_receivers.contains_key("test_id"));
     }
 }

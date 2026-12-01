@@ -20,9 +20,9 @@ use crate::har_gl_error::HarGlError;
 use crate::EGL;
 
 /// Attributes for a framebuffer config that doesn't care what kind of surface will be created,
-/// only that it supports 32 bit RGBA color, 24 bit depth buffers, and 4x MSAA with OpenGL ES 3.x.
+/// only that it supports 32 bit RGBA color, 24 bit depth buffers, with OpenGL ES 3.x.
 #[rustfmt::skip]
-const EGL_CONFIG_ATTRS: [khronos_egl::Int; 21] = [
+const EGL_CONFIG_ATTRS: [khronos_egl::Int; 17] = [
     khronos_egl::SURFACE_TYPE, khronos_egl::DONT_CARE,
     khronos_egl::RENDERABLE_TYPE, khronos_egl::OPENGL_ES3_BIT,
     khronos_egl::RED_SIZE, 8,
@@ -31,8 +31,6 @@ const EGL_CONFIG_ATTRS: [khronos_egl::Int; 21] = [
     khronos_egl::ALPHA_SIZE, 8,
     khronos_egl::DEPTH_SIZE, 24,
     khronos_egl::STENCIL_SIZE, 8,
-    khronos_egl::SAMPLE_BUFFERS, 1,
-    khronos_egl::SAMPLES, 4,
     khronos_egl::NONE,
 ];
 
@@ -123,72 +121,4 @@ pub fn create_surfaceless_context(display: &Display) -> Result<khronos_egl::Cont
         .map_err(HarGlError::prefixed_with("Error creating OpenGL ES context"))?;
 
     Ok(egl_context)
-}
-
-/// Attributes for a framebuffer config that requires support for a Pbuffer surface, along with
-/// 32 bit RGBA color and 24 bit depth buffers with OpenGL ES 3.x, including MSAA.
-#[rustfmt::skip]
-const EGL_PBUFFER_CONFIG_ATTRS_MSAA: [khronos_egl::Int; 21] = [
-    khronos_egl::SURFACE_TYPE, khronos_egl::PBUFFER_BIT,
-    khronos_egl::RENDERABLE_TYPE, khronos_egl::OPENGL_ES3_BIT,
-    khronos_egl::RED_SIZE, 8,
-    khronos_egl::GREEN_SIZE, 8,
-    khronos_egl::BLUE_SIZE, 8,
-    khronos_egl::ALPHA_SIZE, 8,
-    khronos_egl::DEPTH_SIZE, 24,
-    khronos_egl::STENCIL_SIZE, 8,
-    khronos_egl::SAMPLE_BUFFERS, 1,
-    khronos_egl::SAMPLES, 4,
-    khronos_egl::NONE,
-];
-
-/// Attributes for a framebuffer config that requires support for a Pbuffer surface, along with
-/// 32 bit RGBA color and 24 bit depth buffers with OpenGL ES 3.x, excluding MSAA.
-#[rustfmt::skip]
-const EGL_PBUFFER_CONFIG_ATTRS_NO_MSAA: [khronos_egl::Int; 17] = [
-    khronos_egl::SURFACE_TYPE, khronos_egl::PBUFFER_BIT,
-    khronos_egl::RENDERABLE_TYPE, khronos_egl::OPENGL_ES3_BIT,
-    khronos_egl::RED_SIZE, 8,
-    khronos_egl::GREEN_SIZE, 8,
-    khronos_egl::BLUE_SIZE, 8,
-    khronos_egl::ALPHA_SIZE, 8,
-    khronos_egl::DEPTH_SIZE, 24,
-    khronos_egl::STENCIL_SIZE, 8,
-    khronos_egl::NONE,
-];
-
-/// Generates a set of Attributes for a Pbuffer surface of the given size.
-fn make_pbuffer_surface_attrs(width: i32, height: i32) -> Vec<khronos_egl::Int> {
-    #[rustfmt::skip]
-    let options =vec![
-        khronos_egl::WIDTH, width as khronos_egl::Int,
-        khronos_egl::HEIGHT, height as khronos_egl::Int,
-        khronos_egl::NONE,
-    ];
-    options
-}
-
-/// Creates an EGL pixel buffer (Pbuffer) surface of the specified size along with an OpenGL ES 3.x
-/// context to render to it.
-///
-/// The provided display must be properly opened and initialized.
-pub fn create_pbuffer_context(
-    display: &Display,
-    width: i32,
-    height: i32,
-) -> Result<(khronos_egl::Context, khronos_egl::Surface), HarGlError> {
-    let egl_display = display.as_egl_display();
-    let egl_config = find_msaa_config(display, &EGL_PBUFFER_CONFIG_ATTRS_MSAA)
-        .or_else(|_| find_msaa_config(display, &EGL_PBUFFER_CONFIG_ATTRS_NO_MSAA))?;
-
-    let surface = EGL.create_pbuffer_surface(
-        egl_display,
-        egl_config,
-        make_pbuffer_surface_attrs(width, height).as_slice(),
-    )?;
-    let egl_context = EGL
-        .create_context(display.as_egl_display(), egl_config, None, &EGL_CONTEXT_ATTRS)
-        .map_err(HarGlError::prefixed_with("Error creating EGL Context"))?;
-
-    Ok((egl_context, surface))
 }

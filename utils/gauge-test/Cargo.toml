@@ -20,7 +20,7 @@ edition = "2021"
 [features]
 default = ["windowed"]
 windowed = ["harry-app-platform-specific/windowed"]
-harry-sdv = ["impeller-renderer/flip-canvas", "harry-app-platform-specific/sdv"]
+harry-sdv = ["impeller-renderer/flip-canvas"]
 
 [[bin]]
 name = "gauge-test"

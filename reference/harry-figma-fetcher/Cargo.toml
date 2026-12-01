@@ -1,0 +1,22 @@
+[package]
+name = "harry-figma-fetcher"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "harry-figma-fetcher"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+dc_figma_import = { workspace = true, features = ["fetch"] }
+harry-app-core = { workspace = true, features = ["health-monitoring"] }
+customizations = { workspace = true }
+dc_bundle = { workspace = true }
+har-log = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+harry = { workspace = true }
+harry-app-utils = { workspace = true }
+image = { workspace = true, features = ["png", "jpeg"] }

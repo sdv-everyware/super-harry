@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 # Copyright (C) 2024 The Android Open Source Project
 #
@@ -28,7 +29,8 @@ fi
 
 echo "Building tinyalsa for target $TARGET"
 
-ROOT=`repo --show-toplevel || echo "${CARGO_WORKSPACE_ROOT}/../../.."`
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)
+ROOT=$(cd -- "${SCRIPT_DIR}/../../../.." &> /dev/null && pwd)
 
 # Declares a map of what compiler to use for Android NDK cross compiled targets.
 declare -A androidndkcrosscompile
@@ -37,7 +39,7 @@ androidndkcrosscompile["armv7-linux-androideabi"]="armv7a-linux-androideabi21-cl
 androidndkcrosscompile["i686-linux-android"]="i686-linux-android21-clang"
 androidndkcrosscompile["x86_64-linux-android"]="x86_64-linux-android21-clang"
 
-ANDROID_NDK_CROSS_COMPILER=${androidndkcrosscompile["$TARGET"]}
+ANDROID_NDK_CROSS_COMPILER=${androidndkcrosscompile["$TARGET"]:-}
 
 if [ -n "$ANDROID_NDK_CROSS_COMPILER" ]; then
       if [ -z "$ANDROID_NDK_HOME" ]
@@ -57,7 +59,34 @@ fi
 
 mkdir -p $DESTDIR
 cd "${ROOT}/external/tinyalsa_new"
-make DESTDIR=$DESTDIR PREFIX="" CROSS_COMPILE="$CROSS_COMPILE" install
+CC_VAL="${CC:-}"
+if [ -z "$CC_VAL" ]; then
+  if [ -n "${CROSS_COMPILE:-}" ]; then
+    CC_VAL="${CROSS_COMPILE}gcc"
+  else
+    CC_VAL="gcc"
+  fi
+fi
+
+AR_VAL="${AR:-}"
+if [ -z "$AR_VAL" ]; then
+  if [ -n "${CROSS_COMPILE:-}" ]; then
+    AR_VAL="${CROSS_COMPILE}ar"
+  else
+    AR_VAL="ar"
+  fi
+fi
+
+LD_VAL="${LD:-}"
+if [ -z "$LD_VAL" ]; then
+  if [ -n "${CROSS_COMPILE:-}" ]; then
+    LD_VAL="${CROSS_COMPILE}gcc"
+  else
+    LD_VAL="gcc"
+  fi
+fi
+
+make CC="$CC_VAL" AR="$AR_VAL" LD="$LD_VAL" LDFLAGS="${LDFLAGS:-}" DESTDIR=$DESTDIR PREFIX="" install
 
 # Rename libraries to tinyalsav2 to match soong build output (see Android.bp file).
 mv  $DESTDIR/lib/libtinyalsa.a $DESTDIR/lib/libtinyalsav2.a

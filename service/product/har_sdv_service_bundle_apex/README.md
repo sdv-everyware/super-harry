@@ -3,7 +3,7 @@
 This module packages Har SDV service bundles into an APEX.
 
 ## Description
-This directory defines the `com.sdv.google.display_safety.services_bundle.apex` module. It bundles the Har SDV service libraries (`libhar_sdv_service_bundle`, `libhar_sdv_vehicle_data_publisher_service_bundle`), orchestration configurations, and access control lists (ACLs) for deployment on SDV-enabled devices.
+This directory defines the `com.google.sdv.display_safety.services_bundle.apex` module. It bundles the Har SDV service libraries (`libhar_sdv_service_bundle`, `libhar_sdv_vehicle_data_publisher_service_bundle`), orchestration configurations, and permissions for deployment on SDV-enabled devices.
 
 License
 -------

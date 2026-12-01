@@ -20,32 +20,40 @@
 /// Assembles a `har_platform_api` implementation based on the current platform and whether or
 /// not headless rendering is to be used.
 pub mod har_platform {
-    // If the headless feature is enabled, it takes precedence.
-    #[cfg(feature = "headless")]
-    pub use har_looper_headless::*;
-
-    // If not headless, choose based on the target OS.
+    // 1. Core Subsystems (Audio, Camera, Vehicle Data, Tracing, Test Support):
+    // Wildcard re-export inherits all active modules from the underlying host platform.
+    // When the `headless` feature is enabled, the platform crates automatically
+    // configure out their windowed looper module.
     #[cfg(target_os = "linux")]
     pub use har_platform_linux::*;
 
     #[cfg(target_os = "android")]
     pub use har_platform_android::*;
 
+    // 2. Looper Subsystem Override:
+    // When headless is active, splice in the headless looper implementation.
+    #[cfg(feature = "headless")]
+    pub use har_looper_headless::looper;
+
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     compile_error!("Unsupported target_os.");
 }
 
 use har_platform_api::error::Error;
-use har_platform_api::looper::{Looper, LooperOptions, RendererHelper};
+use har_platform_api::looper::{Looper, LooperOptions, RenderToken, RendererHelper};
 
 /// Creates a platform-specific looper implementation.
 /// - `options`: The options to apply
 /// - `renderer_factory`: The factory to use to load resources.
 #[tracing::instrument(skip_all)]
-pub fn create_looper<FactoryType: RendererHelper + 'static>(
+pub fn create_looper<
+    FactoryType: RendererHelper + 'static,
+    FrameCallbackType: Fn(RenderToken) + 'static,
+>(
     options: LooperOptions,
     renderer_factory: FactoryType,
+    on_frame_complete_callback: FrameCallbackType,
 ) -> Result<impl Looper<FactoryType>, Error> {
     // Using the platform-specific import.
-    har_platform::looper::LooperImpl::new(options, renderer_factory)
+    har_platform::looper::LooperImpl::new(options, renderer_factory, on_frame_complete_callback)
 }

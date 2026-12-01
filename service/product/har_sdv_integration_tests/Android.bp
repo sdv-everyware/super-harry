@@ -69,6 +69,7 @@ rust_test {
     ],
     test_suites: [
         "automotive-sdv-tests",
+        "display-safety-unit-tests",
     ],
     test_options: {
         unit_test: false,
@@ -79,8 +80,6 @@ rust_test {
     prefer_rlib: true,
     // Requires root so the test can perform Binder calls to the lifecycle manager
     require_root: true,
-    // TODO(b/400972603): Implement ACLs for this test.
-    test_config: "AndroidTest.xml",
     arch: {
         riscv64: {
             enabled: false,
@@ -103,11 +102,12 @@ rust_test {
         "libprotobuf",
         "liboem_harry_vehicle_messages_catalog_v1",
         // v1 comms based on SDV generated code
-        "libsdv_mw_rs_com_sdv_google_display_safety_har_sdv_service_bundle",
-        "libcom_sdv_google_display_safety_driver_ui_service_rpc_rs",
+        "libsdv_mw_rs_com_google_sdv_display_safety_har_sdv_service_bundle",
+        "libcom_google_sdv_display_safety_driver_ui_service_rpc_rs",
     ],
     test_suites: [
         "automotive-sdv-tests",
+        "display-safety-unit-tests",
     ],
     test_options: {
         unit_test: false,
@@ -120,8 +120,6 @@ rust_test {
     ld_flags: ["-Wl,--no-as-needed"],
     // Requires root so the test can perform Binder calls to the lifecycle manager
     require_root: true,
-    // TODO(b/400972603): Implement ACLs for this test.
-    test_config: "AndroidTest.xml",
     arch: {
         riscv64: {
             enabled: false,

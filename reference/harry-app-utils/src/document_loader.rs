@@ -48,7 +48,13 @@ impl FigmaDocumentLoader for LocalDiskFigmaLoader {
         figma_doc_id: &str,
     ) -> Result<(DesignComposeDefinitionHeader, DesignComposeDefinition), Error> {
         check_path_traversal(figma_doc_id)?;
-        let figma_document_path = format!("{}/{}", self.base_path, figma_doc_id);
+        let mut figma_document_path = format!("{}/{}", self.base_path, figma_doc_id);
+        if !std::path::Path::new(&figma_document_path).exists() && !figma_doc_id.ends_with(".dcf") {
+            let path_with_ext = format!("{}.dcf", figma_document_path);
+            if std::path::Path::new(&path_with_ext).exists() {
+                figma_document_path = path_with_ext;
+            }
+        }
         let startup = Instant::now();
         println!("Deserializing document at: {}", &figma_document_path);
 
@@ -77,7 +83,10 @@ impl FigmaDocumentLoader for LocalDiskFigmaLoader {
         doc: &DesignComposeDefinition,
     ) -> Result<(), Error> {
         check_path_traversal(id)?;
-        let figma_document_path = format!("{}/{}", self.base_path, id);
+        let mut figma_document_path = format!("{}/{}", self.base_path, id);
+        if !id.ends_with(".dcf") {
+            figma_document_path = format!("{}.dcf", figma_document_path);
+        }
         save_serialized_design_doc(&figma_document_path, header, doc)?;
         Ok(())
     }
@@ -127,7 +136,7 @@ mod tests {
     const DOCID: &str = "test-document";
 
     // To renew the data/test-document, use
-    // cargo run --bin fetch-figma-doc -- --doc-id="SB6ME0eT2ku8rFT7Y3eBX8" --api-key=${FIGMA_ACCESS_TOKEN} --nodes="#Stage" --output crates/reference/harry-app-utils/data/test-document
+    // cargo run --bin fetch-figma-doc -- --doc-id="cluster_legacy.dcf" --api-key=${FIGMA_ACCESS_TOKEN} --nodes="#Stage" --output crates/reference/harry-app-utils/data/test-document
     #[test]
     fn test_load_document() {
         #[cfg(not(soong))]

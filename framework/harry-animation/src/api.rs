@@ -71,7 +71,7 @@ pub enum UpdateRequest {
 }
 
 /// Define how to repeat animations.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RepeatType {
     /// Does not repeat
     NoRepeat,
@@ -82,7 +82,7 @@ pub enum RepeatType {
 }
 
 /// Defines how to stop an animation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum StopType {
     /// Stop and set the start of the animation.
     ResetToStart,
@@ -92,6 +92,34 @@ pub enum StopType {
     CompleteWithProgress(f32),
     /// Stop wherever it is keeping the current value unchanged.
     Stop,
+}
+
+impl PartialEq for StopType {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (StopType::ResetToStart, StopType::ResetToStart) => true,
+            (StopType::Complete, StopType::Complete) => true,
+            (StopType::Stop, StopType::Stop) => true,
+            (StopType::CompleteWithProgress(a), StopType::CompleteWithProgress(b)) => {
+                har_graphics_types::f32_eq(*a, *b)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for StopType {}
+
+impl std::hash::Hash for StopType {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+        match self {
+            StopType::ResetToStart | StopType::Complete | StopType::Stop => {}
+            StopType::CompleteWithProgress(progress) => {
+                har_graphics_types::normalize_f32(*progress).hash(state);
+            }
+        }
+    }
 }
 
 /// Contains various markers an animation can produce while running.

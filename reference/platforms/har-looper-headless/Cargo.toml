@@ -27,5 +27,6 @@ external-image = { workspace = true }
 har-gl-context = { workspace = true }
 har-platform-api = { workspace = true }
 har-types = { workspace = true }
+har-graphics-types = { workspace = true }
 impeller-renderer = { workspace = true }
 log = { workspace = true }

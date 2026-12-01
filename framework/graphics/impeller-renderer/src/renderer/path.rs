@@ -16,16 +16,15 @@
 
 use std::collections::HashSet;
 
+use har_graphics_types::{PathCommand, PathElement, VectorElement, VectorImage, WindingRule};
 use impeller::DisplayListBuilder;
 use impeller::ImpellerClipOperation;
+use impeller::ImpellerColor;
 use impeller::ImpellerDrawStyle;
 use impeller::ImpellerFillType;
 use impeller::ImpellerPoint;
 use impeller::ImpellerRect;
 use impeller::Paint;
-use squoosh::drawable::shape::PathCommand;
-use squoosh::drawable::shape::PathElement;
-use squoosh::drawable::shape::WindingRule;
 use squoosh::drawable::style::Background;
 use squoosh::drawable::style::BlendMode;
 use squoosh::drawable::style::BoxShadow;
@@ -38,6 +37,11 @@ use crate::renderer::debug::DebugActions;
 use crate::renderer::paints::to_bg_paint;
 use crate::renderer::paints::to_box_shadow_paint;
 use crate::renderer::resources::Resources;
+use crate::renderer::utils::transform_2d_to_impeller;
+
+/// Maximum recursion depth allowed during vector background rendering.
+/// This prevents stack overflow when rendering circular SVG references (e.g., `<use>` cycles).
+const MAX_RECURSION_DEPTH: usize = 16;
 
 /// Create a paint that will be used to draw a stroke for a path.
 pub fn to_path_stroke_paint(
@@ -75,14 +79,32 @@ pub fn render_path(
     style: &Style,
     debug_actions: &DebugActions,
 ) {
+    render_path_inner(dlb, resources, rect, path, stroke, style, debug_actions, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_path_inner(
+    dlb: &mut DisplayListBuilder,
+    resources: &Resources,
+    rect: &ImpellerRect,
+    path: &Vec<PathElement>,
+    stroke: &Vec<PathElement>,
+    style: &Style,
+    debug_actions: &DebugActions,
+    depth: usize,
+) {
+    if depth > MAX_RECURSION_DEPTH {
+        log::warn!("Maximum recursion depth exceeded in render_path");
+        return;
+    }
     let fill_path = build_impeller_path(path);
     let stroke_path = build_impeller_path(stroke);
 
     let is_closed = is_path_closed(stroke);
 
     render_path_shadows(dlb, rect, &fill_path, &stroke_path, style);
-    render_path_fills(dlb, resources, rect, &fill_path, style);
-    render_path_strokes(
+    render_path_fills_inner(dlb, resources, rect, &fill_path, style, depth);
+    render_path_strokes_inner(
         dlb,
         resources,
         rect,
@@ -91,13 +113,12 @@ pub fn render_path(
         style,
         is_closed,
         debug_actions,
+        depth,
     );
 }
 
-/// Builds an impeller path using a series of figma_import path commands.
+/// Builds an impeller path using a series of DesignCompose path commands.
 pub fn build_impeller_path(paths: &Vec<PathElement>) -> Option<impeller::Path> {
-    // Empty paths passed from client code is an acceptable case. Rather than adding
-    // additional logic outside this method to test for that case, we just return None here.
     if paths.is_empty() {
         None
     } else {
@@ -211,13 +232,13 @@ pub fn is_path_closed(paths: &Vec<PathElement>) -> bool {
     false
 }
 
-/// Renders fills (backgrounds) for the given paths.
-fn render_path_fills(
+fn render_path_fills_inner(
     dlb: &mut DisplayListBuilder,
     resources: &Resources,
     rect: &ImpellerRect,
     fill_path: &Option<impeller::Path>,
     style: &Style,
+    depth: usize,
 ) {
     // If there are no paths to draw bail early.
     if fill_path.is_none() {
@@ -230,6 +251,26 @@ fn render_path_fills(
     if let Some(fill_path) = fill_path {
         // Fill backgrounds.
         for bg in &style.background {
+            if let Background::Image { key, .. } = bg {
+                if let Some(vector_image) = resources.get_vector_image(key) {
+                    dlb.save();
+                    dlb.clip_path(
+                        fill_path,
+                        ImpellerClipOperation::kImpellerClipOperationIntersect,
+                    );
+                    draw_vector_background_inner(
+                        dlb,
+                        resources,
+                        rect,
+                        &vector_image,
+                        style.opacity,
+                        depth + 1,
+                    );
+                    dlb.restore();
+                    continue;
+                }
+            }
+
             let mut paint: Option<Paint> =
                 to_bg_paint(bg, rect, resources, &style.blend_mode, style.opacity);
 
@@ -246,7 +287,7 @@ fn render_path_fills(
 
 /// Render strokes for the given paths.
 #[allow(clippy::too_many_arguments)]
-fn render_path_strokes(
+fn render_path_strokes_inner(
     dlb: &mut DisplayListBuilder,
     resources: &Resources,
     rect: &ImpellerRect,
@@ -255,6 +296,7 @@ fn render_path_strokes(
     style: &Style,
     is_closed: bool,
     debug_actions: &DebugActions,
+    depth: usize,
 ) {
     // If there are no strokes, bail early.
     if stroke_path.is_none() {
@@ -269,6 +311,28 @@ fn render_path_strokes(
     // Stroke paths.
     if let Some(stroke_path) = stroke_path {
         for stroke in &style.stroke.strokes {
+            if let Background::Image { key, .. } = stroke {
+                if let Some(vector_image) = resources.get_vector_image(key) {
+                    dlb.save();
+                    if let Some(fill_path) = &fill_path {
+                        stroke_align_mask_path(dlb, style, fill_path);
+                    }
+                    dlb.clip_path(
+                        stroke_path,
+                        ImpellerClipOperation::kImpellerClipOperationIntersect,
+                    );
+                    draw_vector_background_inner(
+                        dlb,
+                        resources,
+                        rect,
+                        &vector_image,
+                        style.opacity,
+                        depth + 1,
+                    );
+                    dlb.restore();
+                    continue;
+                }
+            }
             let mut paint: Option<Paint> = to_path_stroke_paint(
                 &style.stroke,
                 stroke,
@@ -385,10 +449,184 @@ fn stroke_align_mask_path(dlb: &mut DisplayListBuilder, style: &Style, fill_path
     }
 }
 
+/// Draws a vector image as a background.
+///
+/// This function sets up the clipping and transforms required to draw the SVG content
+/// represented by `VectorImage` within the bounds of the given `ImpellerRect`.
+///
+/// # Arguments
+///
+/// * `dlb` - The `DisplayListBuilder` used to record the drawing commands.
+/// * `resources` - The `Resources` manager to resolve external assets.
+/// * `rect` - The destination rectangle where the vector background should be drawn.
+/// * `vector_image` - The `VectorImage` containing the SVG data.
+/// * `opacity` - The opacity to apply to the vector background.
+pub fn draw_vector_background(
+    dlb: &mut DisplayListBuilder,
+    resources: &Resources,
+    rect: &ImpellerRect,
+    vector_image: &VectorImage,
+    opacity: f32,
+) {
+    draw_vector_background_inner(dlb, resources, rect, vector_image, opacity, 0);
+}
+
+/// Calculates the bounding box of a set of path and stroke elements.
+pub fn compute_element_bounds(
+    path: &[PathElement],
+    stroke: &[PathElement],
+    fallback: &ImpellerRect,
+) -> ImpellerRect {
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+
+    let mut update_bounds = |x: f32, y: f32| {
+        if x < min_x {
+            min_x = x;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+    };
+
+    for path_element in path.iter().chain(stroke.iter()) {
+        for command in &path_element.commands {
+            match command {
+                PathCommand::MoveTo { x, y } | PathCommand::LineTo { x, y } => {
+                    update_bounds(*x, *y);
+                }
+                PathCommand::QuadTo { px, py, x, y } => {
+                    update_bounds(*px, *py);
+                    update_bounds(*x, *y);
+                }
+                PathCommand::CubicTo { p1_x, p1_y, p2_x, p2_y, x, y } => {
+                    update_bounds(*p1_x, *p1_y);
+                    update_bounds(*p2_x, *p2_y);
+                    update_bounds(*x, *y);
+                }
+                PathCommand::Close => {}
+            }
+        }
+    }
+
+    if min_x <= max_x && min_y <= max_y {
+        ImpellerRect { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y }
+    } else {
+        *fallback
+    }
+}
+
+fn draw_vector_background_inner(
+    dlb: &mut DisplayListBuilder,
+    resources: &Resources,
+    rect: &ImpellerRect,
+    vector_image: &VectorImage,
+    opacity: f32,
+    depth: usize,
+) {
+    if depth > MAX_RECURSION_DEPTH {
+        log::warn!("Maximum recursion depth exceeded in draw_vector_background");
+        return;
+    }
+    if vector_image.width > 0.0 && vector_image.height > 0.0 {
+        let scale_x = rect.width / vector_image.width;
+        let scale_y = rect.height / vector_image.height;
+
+        dlb.save();
+        dlb.translate(rect.x, rect.y);
+        dlb.scale(scale_x, scale_y);
+
+        let canvas_rect =
+            ImpellerRect { x: 0.0, y: 0.0, width: vector_image.width, height: vector_image.height };
+
+        let mut layer_depth = 0usize;
+        for element in &vector_image.elements {
+            match element {
+                VectorElement::Path(elem) => {
+                    let element_style = Style {
+                        opacity: elem.opacity * opacity,
+                        background: elem.fill.as_ref().map(|f| vec![f.clone()]).unwrap_or_default(),
+                        stroke: Stroke {
+                            strokes: elem
+                                .stroke_brush
+                                .as_ref()
+                                .map(|s| vec![s.clone()])
+                                .unwrap_or_default(),
+                            stroke_weight: StrokeWeight::Uniform(elem.stroke_width),
+                            stroke_align: StrokeAlign::Center,
+                        },
+                        blend_mode: BlendMode::Normal,
+                        ..Default::default()
+                    };
+
+                    let path_for_bounds =
+                        if elem.path.is_empty() { &elem.stroke[..] } else { &elem.path[..] };
+                    let elem_rect = compute_element_bounds(path_for_bounds, &[], &canvas_rect);
+
+                    dlb.save();
+                    dlb.transform(&transform_2d_to_impeller(&elem.transform));
+                    render_path_inner(
+                        dlb,
+                        resources,
+                        &elem_rect,
+                        &elem.path,
+                        &elem.stroke,
+                        &element_style,
+                        &DebugActions::default(),
+                        depth,
+                    );
+                    dlb.restore();
+                }
+                VectorElement::PushGroup { opacity: group_opacity, bounds } => {
+                    if layer_depth >= MAX_RECURSION_DEPTH {
+                        log::warn!(
+                            "Maximum group layer nesting depth exceeded in draw_vector_background"
+                        );
+                        continue;
+                    }
+                    layer_depth += 1;
+                    let mut paint = Paint::new();
+                    paint.set_color(&ImpellerColor::from_rgba(1.0, 1.0, 1.0, *group_opacity));
+                    let group_rect = bounds
+                        .as_ref()
+                        .map(|b| {
+                            let x0 = b.x.max(0.0).min(vector_image.width);
+                            let y0 = b.y.max(0.0).min(vector_image.height);
+                            let x1 = (b.x + b.width).max(0.0).min(vector_image.width);
+                            let y1 = (b.y + b.height).max(0.0).min(vector_image.height);
+                            if x0 < x1 && y0 < y1 {
+                                ImpellerRect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+                            } else {
+                                canvas_rect
+                            }
+                        })
+                        .unwrap_or(canvas_rect);
+                    dlb.save_layer(&group_rect, Some(&paint), None);
+                }
+                VectorElement::PopGroup => {
+                    if layer_depth > 0 {
+                        layer_depth -= 1;
+                        dlb.restore();
+                    }
+                }
+            }
+        }
+        dlb.restore();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use squoosh::drawable::shape::{PathCommand, PathElement, WindingRule};
+    use har_graphics_types::{PathCommand, PathElement, WindingRule};
 
     #[test]
     fn test_is_path_closed_false_open() {
@@ -436,5 +674,28 @@ mod tests {
         let fp = FixedPoint::from(val);
         assert_eq!(fp.whole, 1);
         assert_eq!(fp.frac, 234); // 0.2345 * 1000 = 234.5 -> 234
+    }
+
+    #[test]
+    fn test_compute_element_bounds() {
+        let commands = vec![
+            PathCommand::MoveTo { x: 10.0, y: 20.0 },
+            PathCommand::LineTo { x: 50.0, y: 100.0 },
+            PathCommand::CubicTo {
+                p1_x: 60.0,
+                p1_y: 110.0,
+                p2_x: 70.0,
+                p2_y: 120.0,
+                x: 80.0,
+                y: 40.0,
+            },
+        ];
+        let path = vec![PathElement { commands, winding_rule: WindingRule::NonZero }];
+        let fallback = ImpellerRect { x: 0.0, y: 0.0, width: 200.0, height: 200.0 };
+        let bounds = compute_element_bounds(&path, &[], &fallback);
+        assert_eq!(bounds.x, 10.0);
+        assert_eq!(bounds.y, 20.0);
+        assert_eq!(bounds.width, 70.0); // max_x (80.0) - min_x (10.0)
+        assert_eq!(bounds.height, 100.0); // max_y (120.0) - min_y (20.0)
     }
 }

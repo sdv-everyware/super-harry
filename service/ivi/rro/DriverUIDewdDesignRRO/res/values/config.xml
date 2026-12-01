@@ -17,5 +17,5 @@
 
 <!-- Resources to configure based on each OEM's preference. -->
 <resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
-    <string name="figma_doc" translatable="false">JNyza4TK8ng7y1OZo1ao39</string>
+    <string name="figma_doc" translatable="false">single_display.dcf</string>
 </resources>

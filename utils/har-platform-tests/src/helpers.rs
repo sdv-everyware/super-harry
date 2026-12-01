@@ -26,9 +26,9 @@ use crate::har_platform_impl::looper::LooperImpl;
 use display_list::DisplayList;
 use display_list::DisplayListAppearance;
 use display_list::DisplayListEntry;
+use har_graphics_types::Color;
 use squoosh::drawable::bounds::Rect;
 use squoosh::drawable::style::Background;
-use squoosh::drawable::style::Color;
 use squoosh::drawable::style::Style;
 use squoosh::drawable::transform::Transform;
 
@@ -44,7 +44,7 @@ where
     T: RendererHelper + 'static,
 {
     let options = LooperOptions {
-        display_id: Some(display_id.clone()),
+        display_id: Some(*display_id),
         display_params: HashMap::new(),
         root_node_id: String::from("#Stage"),
         width,
@@ -54,12 +54,24 @@ where
         driverui_health_node_id: String::new(),
     };
 
-    LooperImpl::new(options, helper)
+    LooperImpl::new(options, helper, |_| {})
+}
+
+fn create_display_list<'a>(
+    bump: &mut rustutils::bump::Bump<'a>,
+    entries_vec: Vec<DisplayListEntry<'a>>,
+) -> DisplayList<'a> {
+    let mut entries = bump.alloc_vec(entries_vec.len()).unwrap();
+    for entry in entries_vec {
+        let _ = entries.push(entry);
+    }
+    DisplayList::new(entries)
 }
 
 /// Draw a simple rectangle in a window
-///
-pub fn draw_color_rect(
+#[allow(clippy::too_many_arguments)]
+pub fn draw_color_rect<'a>(
+    bump: &mut rustutils::bump::Bump<'a>,
     r: f32,
     g: f32,
     b: f32,
@@ -68,168 +80,199 @@ pub fn draw_color_rect(
     y: f32,
     width: f32,
     height: f32,
-) -> DisplayList {
-    let mut style = Style::default();
-    style.background = vec![Background::Solid(Color::from((r, g, b, a)))];
+) -> DisplayList<'a> {
+    let style = Style {
+        background: vec![Background::Solid { color: Color::from((r, g, b, a)), opacity: 1.0 }],
+        ..Default::default()
+    };
 
-    vec![DisplayListEntry {
-        bounds: Rect::new(x, y, width, height),
-        absolute_bounds: Rect::new(x, y, width, height),
-        appearance: DisplayListAppearance::Rect { style, rect: Rect::new(0.0, 0.0, width, height) },
-        name: Some("Background".to_string()),
-        interactive: false,
-    }]
-    .into()
+    create_display_list(
+        bump,
+        vec![DisplayListEntry {
+            bounds: Rect::new(x, y, width, height),
+            absolute_bounds: Rect::new(x, y, width, height),
+            appearance: DisplayListAppearance::Rect {
+                style,
+                rect: Rect::new(0.0, 0.0, width, height),
+            },
+            name: Some("Background".into()),
+            interactive: false,
+        }],
+    )
 }
 
 /// Draw a simple test pattern in a window
 ///
-pub fn draw_test_pattern(x: f32, y: f32, width: f32, height: f32, counter: i32) -> DisplayList {
+pub fn draw_test_pattern<'a>(
+    bump: &mut rustutils::bump::Bump<'a>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    counter: i32,
+) -> DisplayList<'a> {
     // Yellow background
-    let mut yellow_style = Style::default();
-    yellow_style.background = vec![Background::Solid(Color::from((1.0, 1.0, 0.0, 1.0)))];
+    let yellow_style = Style {
+        background: vec![Background::Solid {
+            color: Color::from((1.0, 1.0, 0.0, 1.0)),
+            opacity: 1.0,
+        }],
+        ..Default::default()
+    };
 
     // black rectangles
-    let mut black_style = Style::default();
-    black_style.background = vec![Background::Solid(Color::from((0.0, 0.0, 0.0, 1.0)))];
+    let black_style = Style {
+        background: vec![Background::Solid {
+            color: Color::from((0.0, 0.0, 0.0, 1.0)),
+            opacity: 1.0,
+        }],
+        ..Default::default()
+    };
 
     // blue rectangles
-    let mut blue_style = Style::default();
-    blue_style.background = vec![Background::Solid(Color::from((0.0, 0.0, 1.0, 1.0)))];
+    let blue_style = Style {
+        background: vec![Background::Solid {
+            color: Color::from((0.0, 0.0, 1.0, 1.0)),
+            opacity: 1.0,
+        }],
+        ..Default::default()
+    };
 
     let quarter_width = width / 4.0f32;
     let quarter_height = height / 4.0f32;
 
-    let display_list = if counter % 2 == 0 {
-        vec![
-            // background
-            DisplayListEntry {
-                bounds: Rect::new(x, y, width, height),
-                absolute_bounds: Rect::new(x, y, width, height),
-                appearance: DisplayListAppearance::Rect {
-                    style: yellow_style.clone(),
-                    rect: Rect::new(0.0, 0.0, width, height),
+    if counter % 2 == 0 {
+        create_display_list(
+            bump,
+            vec![
+                // background
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, width, height),
+                    absolute_bounds: Rect::new(x, y, width, height),
+                    appearance: DisplayListAppearance::Rect {
+                        style: yellow_style.clone(),
+                        rect: Rect::new(0.0, 0.0, width, height),
+                    },
+                    name: None,
+                    interactive: false,
                 },
-                name: None,
-                interactive: false,
-            },
-            // Upper left corner
-            DisplayListEntry {
-                bounds: Rect::new(x, y, quarter_width, quarter_height),
-                absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
-                appearance: DisplayListAppearance::Rect {
-                    style: black_style.clone(),
-                    rect: Rect::new(0.0, 0.0, width, height),
+                // Upper left corner
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    appearance: DisplayListAppearance::Rect {
+                        style: black_style.clone(),
+                        rect: Rect::new(0.0, 0.0, width, height),
+                    },
+                    name: None,
+                    interactive: false,
                 },
-                name: None,
-                interactive: false,
-            },
-            // Lower right corner
-            DisplayListEntry {
-                bounds: Rect::new(x, y, quarter_width, quarter_height),
-                absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
-                appearance: DisplayListAppearance::PushTransform3D {
-                    transform: Transform::make_translate(
-                        x + 3.0 * quarter_width,
-                        y + 3.0 * quarter_height,
-                        0.0,
-                    ),
-                    level: 0,
+                // Lower right corner
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    appearance: DisplayListAppearance::PushTransform3D {
+                        transform: Transform::make_translate(
+                            x + 3.0 * quarter_width,
+                            y + 3.0 * quarter_height,
+                            0.0,
+                        ),
+                        level: 0,
+                    },
+                    name: None,
+                    interactive: false,
                 },
-                name: None,
-                interactive: false,
-            },
-            DisplayListEntry {
-                bounds: Rect::new(x, y, quarter_width, quarter_height),
-                absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
-                appearance: DisplayListAppearance::Rect {
-                    style: black_style.clone(),
-                    rect: Rect::new(0.0, 0.0, width, height),
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    appearance: DisplayListAppearance::Rect {
+                        style: black_style.clone(),
+                        rect: Rect::new(0.0, 0.0, width, height),
+                    },
+                    name: None,
+                    interactive: false,
                 },
-                name: None,
-                interactive: false,
-            },
-            DisplayListEntry {
-                bounds: Rect::new(x, y, quarter_width, quarter_height),
-                absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
-                appearance: DisplayListAppearance::PopTransform3D { level: 0 },
-                name: None,
-                interactive: false,
-            },
-        ]
-        .into()
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    appearance: DisplayListAppearance::PopTransform3D { level: 0 },
+                    name: None,
+                    interactive: false,
+                },
+            ],
+        )
     } else {
-        vec![
-            // background
-            DisplayListEntry {
-                bounds: Rect::new(x, y, width, height),
-                absolute_bounds: Rect::new(x, y, width, height),
-                appearance: DisplayListAppearance::Rect {
-                    style: blue_style.clone(),
-                    rect: Rect::new(0.0, 0.0, width, height),
+        create_display_list(
+            bump,
+            vec![
+                // background
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, width, height),
+                    absolute_bounds: Rect::new(x, y, width, height),
+                    appearance: DisplayListAppearance::Rect {
+                        style: blue_style.clone(),
+                        rect: Rect::new(0.0, 0.0, width, height),
+                    },
+                    name: None,
+                    interactive: false,
                 },
-                name: None,
-                interactive: false,
-            },
-            // Upper right corner
-            DisplayListEntry {
-                bounds: Rect::new(x, y, quarter_width, quarter_height),
-                absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
-                appearance: DisplayListAppearance::PushTransform3D {
-                    transform: Transform::make_translate(x + 3.0 * quarter_width, y, 0.0),
-                    level: 0,
+                // Upper right corner
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    appearance: DisplayListAppearance::PushTransform3D {
+                        transform: Transform::make_translate(x + 3.0 * quarter_width, y, 0.0),
+                        level: 0,
+                    },
+                    name: None,
+                    interactive: false,
                 },
-                name: None,
-                interactive: false,
-            },
-            DisplayListEntry {
-                bounds: Rect::new(x, y, quarter_width, quarter_height),
-                absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
-                appearance: DisplayListAppearance::Rect {
-                    style: yellow_style.clone(),
-                    rect: Rect::new(0.0, 0.0, width, height),
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    appearance: DisplayListAppearance::Rect {
+                        style: yellow_style.clone(),
+                        rect: Rect::new(0.0, 0.0, width, height),
+                    },
+                    name: None,
+                    interactive: false,
                 },
-                name: None,
-                interactive: false,
-            },
-            DisplayListEntry {
-                bounds: Rect::new(x, y, quarter_width, quarter_height),
-                absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
-                appearance: DisplayListAppearance::PopTransform3D { level: 0 },
-                name: None,
-                interactive: false,
-            },
-            // Lower left corner
-            DisplayListEntry {
-                bounds: Rect::new(x, y, quarter_width, quarter_height),
-                absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
-                appearance: DisplayListAppearance::PushTransform3D {
-                    transform: Transform::make_translate(x, y + 3.0 * quarter_height, 0.0),
-                    level: 0,
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    appearance: DisplayListAppearance::PopTransform3D { level: 0 },
+                    name: None,
+                    interactive: false,
                 },
-                name: None,
-                interactive: false,
-            },
-            DisplayListEntry {
-                bounds: Rect::new(x, y, quarter_width, quarter_height),
-                absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
-                appearance: DisplayListAppearance::Rect {
-                    style: yellow_style.clone(),
-                    rect: Rect::new(0.0, 0.0, width, height),
+                // Lower left corner
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    appearance: DisplayListAppearance::PushTransform3D {
+                        transform: Transform::make_translate(x, y + 3.0 * quarter_height, 0.0),
+                        level: 0,
+                    },
+                    name: None,
+                    interactive: false,
                 },
-                name: None,
-                interactive: false,
-            },
-            DisplayListEntry {
-                bounds: Rect::new(x, y, quarter_width, quarter_height),
-                absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
-                appearance: DisplayListAppearance::PopTransform3D { level: 0 },
-                name: None,
-                interactive: false,
-            },
-        ]
-        .into()
-    };
-
-    display_list
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    appearance: DisplayListAppearance::Rect {
+                        style: yellow_style.clone(),
+                        rect: Rect::new(0.0, 0.0, width, height),
+                    },
+                    name: None,
+                    interactive: false,
+                },
+                DisplayListEntry {
+                    bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
+                    appearance: DisplayListAppearance::PopTransform3D { level: 0 },
+                    name: None,
+                    interactive: false,
+                },
+            ],
+        )
+    }
 }

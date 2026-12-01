@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use crate::renderer::path::draw_vector_background;
 use impeller::DisplayListBuilder;
 use impeller::ImpellerClipOperation;
 use impeller::ImpellerDrawStyle;
@@ -24,6 +25,7 @@ use impeller::ImpellerRoundingRadii;
 use impeller::Paint;
 use impeller::Path;
 use impeller::PathBuilder;
+use squoosh::drawable::style::Background;
 use squoosh::drawable::style::BoxShadow;
 use squoosh::drawable::style::StrokeAlign;
 use squoosh::drawable::style::StrokeWeight;
@@ -63,6 +65,16 @@ pub fn render_rounded_rect(
 
     // Draw background fills.
     for bg in &style.background {
+        if let Background::Image { key, .. } = bg {
+            if let Some(vector_image) = resources.get_vector_image(key) {
+                dlb.save();
+                let path = make_round_rect_path(rect, &rounding_radii);
+                dlb.clip_path(&path, ImpellerClipOperation::kImpellerClipOperationIntersect);
+                draw_vector_background(dlb, resources, rect, &vector_image, style.opacity);
+                dlb.restore();
+                continue;
+            }
+        }
         if let Some(paint) = to_bg_paint(bg, rect, resources, blend_mode, style.opacity) {
             dlb.save();
             dlb.draw_rounded_rect(rect, &rounding_radii, &paint);
@@ -75,6 +87,32 @@ pub fn render_rounded_rect(
 
     // Draw strokes.
     for stroke in &style.stroke.strokes {
+        if let Background::Image { key, .. } = stroke {
+            if let Some(vector_image) = resources.get_vector_image(key) {
+                let (outer_rect, outer_radii) = get_outer_border_rect(
+                    rect,
+                    &rounding_radii,
+                    &style.stroke.stroke_weight,
+                    &style.stroke.stroke_align,
+                );
+                let b_outer = make_round_rect_path(&outer_rect, &outer_radii);
+
+                let (inner_rect, inner_radii) = get_inner_border_rect(
+                    rect,
+                    &rounding_radii,
+                    &style.stroke.stroke_weight,
+                    &style.stroke.stroke_align,
+                );
+                let b_inner = make_round_rect_path(&inner_rect, &inner_radii);
+
+                dlb.save();
+                dlb.clip_path(&b_outer, ImpellerClipOperation::kImpellerClipOperationIntersect);
+                dlb.clip_path(&b_inner, ImpellerClipOperation::kImpellerClipOperationDifference);
+                draw_vector_background(dlb, resources, rect, &vector_image, style.opacity);
+                dlb.restore();
+                continue;
+            }
+        }
         if let Some(mut paint) =
             to_stroke_paint(&style.stroke, stroke, rect, resources, blend_mode, style.opacity)
         {

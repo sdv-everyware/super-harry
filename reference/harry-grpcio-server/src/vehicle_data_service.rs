@@ -20,15 +20,21 @@
 //! service.
 
 use harry_control_api::vehicle_data::{
-    CurrentGear, Gear, PublishCurrentGear, PublishEngineRpm, PublishTelltaleStatus,
-    PublishTirePressure, PublishVehicleDataRequest, PublishVehicleSpeed, TellTaleStatus,
-    TirePressure, VehicleSpeed,
+    CurrentGear, Gear, PublishCurrentGear, PublishEngineRpm, PublishRangeRemaining,
+    PublishTelltaleStatus, PublishTirePressure, PublishVehicleDataRequest, PublishVehicleSpeed,
+    RangeRemainingTopic, TellTaleStatus, TirePressure, VehicleSpeed,
 };
 
 use grpcio::{RpcContext, UnarySink};
 use harry_control_api::DataCallback;
+use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishAdasLaneSurfacesRequest;
+use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishAdasObjectsRequest;
+use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishAdasParkingSensorsRequest;
+use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishAdasSplinesRequest;
+use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishAdasSystemStateRequest;
 use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishCurrentGearRequest;
 use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishEngineRpmRequest;
+use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishRangeRemainingRequest;
 use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishTelltaleStatusRequest;
 use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishTirePressureRequest;
 use harry_vehicle_data_grpc::vehicledata_grpc_service::PublishVehicleDataResponse;
@@ -37,7 +43,7 @@ use harry_vehicle_data_grpc::vehicledata_grpc_service_grpc::SdvVehicleDataGrpc;
 use log::{error, warn};
 use sdv_mw_clientlib::publish::IntoPublisherAttributes;
 use sdv_mw_clientlib::pubsub_descriptor::PublisherDescriptor;
-use sdv_mw_rs_com_sdv_google_display_safety_har_sdv_vehicle_data_publisher::PublisherDescriptors;
+use sdv_mw_rs_com_google_sdv_display_safety_har_sdv_vehicle_data_publisher::PublisherDescriptors;
 use std::sync::{Arc, Mutex};
 use tracing::instrument;
 
@@ -52,7 +58,7 @@ fn get_topic_name<Proto: protobuf::Message>(descriptor: &PublisherDescriptor<Pro
 }
 
 macro_rules! match_topic {
-    ($topic:expr, $( $variant:expr => $result:expr ),* $(,)?) => {
+    ($topic:expr_2021, $( $variant:expr_2021 => $result:expr_2021 ),* $(,)?) => {
         match $topic {
             $( s if s == get_topic_name($variant) => Some($result), )*
             _ => None,
@@ -60,7 +66,9 @@ macro_rules! match_topic {
     };
 }
 
-impl<DataCallbackType: DataCallback + Clone> VehicleDataGrpcioService<DataCallbackType> {
+impl<DataCallbackType: DataCallback + Clone + Send + Sync + 'static>
+    VehicleDataGrpcioService<DataCallbackType>
+{
     /// Creates a new GRPC server.
     ///
     /// # Arguments
@@ -189,6 +197,8 @@ impl<DataCallbackType: DataCallback + Clone + Send + Sync + 'static> SdvVehicleD
                 PublisherDescriptors::<oem_harry_vehicle_messages_catalog_v1::vehicledata::TellTaleStatus>::MAX_SPEED_DISPLAYED => harry_control_api::vehicle_data::Telltale::MaxSpeedDisplayed,
                 PublisherDescriptors::<oem_harry_vehicle_messages_catalog_v1::vehicledata::TellTaleStatus>::SPEED_LIMIT_DISPLAYED => harry_control_api::vehicle_data::Telltale::SpeedLimitDisplayed,
                 PublisherDescriptors::<oem_harry_vehicle_messages_catalog_v1::vehicledata::TellTaleStatus>::EMERGENCY_LIGHT => harry_control_api::vehicle_data::Telltale::EmergencyLight,
+                PublisherDescriptors::<oem_harry_vehicle_messages_catalog_v1::vehicledata::TellTaleStatus>::OPEN_DOORS => harry_control_api::vehicle_data::Telltale::OpenDoors,
+                PublisherDescriptors::<oem_harry_vehicle_messages_catalog_v1::vehicledata::TellTaleStatus>::OPEN_TRUNK => harry_control_api::vehicle_data::Telltale::OpenTrunk,
             );
 
             let Some(topic) = topic else {
@@ -429,6 +439,232 @@ impl<DataCallbackType: DataCallback + Clone + Send + Sync + 'static> SdvVehicleD
             sink.success(response).await.unwrap_or_else(|e| {
                 error!("Failed to send response for publish_engine_rpm: {e:?}")
             });
+        });
+    }
+
+    /// Publishes the EV status.
+    #[instrument(skip_all)]
+    fn publish_range_remaining(
+        &mut self,
+        ctx: RpcContext,
+        req: PublishRangeRemainingRequest,
+        sink: UnarySink<PublishVehicleDataResponse>,
+    ) {
+        let callback = self.callback.clone();
+        ctx.spawn(async move {
+            let status = match req.status.0 {
+                Some(s) => s,
+                None => {
+                    let status = grpcio::RpcStatus::with_message(
+                        grpcio::RpcStatusCode::INVALID_ARGUMENT,
+                        "No status was specified".to_string(),
+                    );
+                    sink.fail(status).await.unwrap_or_else(|e| {
+                        error!("Failed to send error response for publish_range_remaining: {e:?}")
+                    });
+                    return;
+                }
+            };
+            let topic = match_topic!(
+                req.topic.as_str(),
+                PublisherDescriptors::<oem_harry_vehicle_messages_catalog_v1::vehicledata::RangeRemaining>::RANGE_REMAINING => RangeRemainingTopic::RangeRemaining,
+            );
+
+            let Some(topic) = topic else {
+                warn!("Received unknown topic for publish_range_remaining: {:?}", req.topic);
+                let status = grpcio::RpcStatus::with_message(
+                    grpcio::RpcStatusCode::INVALID_ARGUMENT,
+                    format!("Unknown topic: {:?}", req.topic),
+                );
+                sink.fail(status).await.unwrap_or_else(|e| {
+                    error!("Failed to send error response for publish_range_remaining: {e:?}")
+                });
+                return;
+            };
+
+            let result = {
+                let callback = callback.lock().unwrap();
+                callback.publish_vehicle_data(PublishVehicleDataRequest::RangeRemaining(
+                    PublishRangeRemaining {
+                        topic,
+                        status: harry_control_api::vehicle_data::RangeRemaining {
+                            remaining_range: status.remaining_range,
+                        },
+                    },
+                ))
+            };
+
+            let response = match result {
+                Ok(_) => PublishVehicleDataResponse::default(),
+                Err(err) => {
+                    error!("publish_range_remaining failed: {err:?}");
+                    PublishVehicleDataResponse::default()
+                }
+            };
+            sink.success(response).await.unwrap_or_else(|e| {
+                error!("Failed to send response for publish_range_remaining: {e:?}")
+            });
+        });
+    }
+
+    #[instrument(skip_all)]
+    fn publish_adas_objects(
+        &mut self,
+        ctx: RpcContext,
+        req: PublishAdasObjectsRequest,
+        sink: UnarySink<PublishVehicleDataResponse>,
+    ) {
+        let callback_arc = self.callback.clone();
+        ctx.spawn(async move {
+            let objects = req
+                .objects
+                .into_iter()
+                .map(|obj| harry_control_api::vehicle_data::AdasObject {
+                    id: obj.id,
+                    class_tag: obj.class_tag,
+                    state: crate::adas_mapper::map_object_state(obj.state.unwrap()),
+                    position_x: obj.position_x,
+                    position_y: obj.position_y,
+                    position_z: obj.position_z,
+                    heading_rad: obj.heading_rad,
+                    confidence: obj.confidence,
+                })
+                .collect();
+
+            {
+                let callback = callback_arc.lock().expect("Cannot lock callback");
+                let _ = callback.publish_vehicle_data(
+                    harry_control_api::vehicle_data::PublishVehicleDataRequest::AdasObjects(
+                        harry_control_api::vehicle_data::PublishAdasObjects { objects },
+                    ),
+                );
+            }
+            let _ = sink.success(PublishVehicleDataResponse::default()).await;
+        });
+    }
+
+    #[instrument(skip_all)]
+    fn publish_adas_splines(
+        &mut self,
+        ctx: RpcContext,
+        req: PublishAdasSplinesRequest,
+        sink: UnarySink<PublishVehicleDataResponse>,
+    ) {
+        let callback_arc = self.callback.clone();
+        ctx.spawn(async move {
+            let splines = req
+                .splines
+                .into_iter()
+                .map(|spline| harry_control_api::vehicle_data::AdasSpline {
+                    id: spline.id,
+                    semantic_tag: spline.semantic_tag,
+                    state: crate::adas_mapper::map_spline_state(spline.state.unwrap()),
+                    line_type: crate::adas_mapper::map_line_type(
+                        spline.line_type.unwrap(),
+                        spline.dash_length,
+                    ),
+                    points: spline.points.into_iter().map(|p| (p.x, p.y)).collect(),
+                    width: spline.width,
+                })
+                .collect();
+
+            {
+                let callback = callback_arc.lock().expect("Cannot lock callback");
+                let _ = callback.publish_vehicle_data(
+                    harry_control_api::vehicle_data::PublishVehicleDataRequest::AdasSplines(
+                        harry_control_api::vehicle_data::PublishAdasSplines { splines },
+                    ),
+                );
+            }
+            let _ = sink.success(PublishVehicleDataResponse::default()).await;
+        });
+    }
+
+    #[instrument(skip_all)]
+    fn publish_adas_lane_surfaces(
+        &mut self,
+        ctx: RpcContext,
+        req: PublishAdasLaneSurfacesRequest,
+        sink: UnarySink<PublishVehicleDataResponse>,
+    ) {
+        let callback_arc = self.callback.clone();
+        ctx.spawn(async move {
+            let surfaces = req
+                .surfaces
+                .into_iter()
+                .map(|surface| harry_control_api::vehicle_data::AdasLaneSurface {
+                    id: surface.id,
+                    left_points: surface.left_points.into_iter().map(|p| (p.x, p.y)).collect(),
+                    right_points: surface.right_points.into_iter().map(|p| (p.x, p.y)).collect(),
+                    is_active: surface.is_active,
+                })
+                .collect();
+
+            {
+                let callback = callback_arc.lock().expect("Cannot lock callback");
+                let _ = callback.publish_vehicle_data(
+                    harry_control_api::vehicle_data::PublishVehicleDataRequest::AdasLaneSurfaces(
+                        harry_control_api::vehicle_data::PublishAdasLaneSurfaces { surfaces },
+                    ),
+                );
+            }
+            let _ = sink.success(PublishVehicleDataResponse::default()).await;
+        });
+    }
+
+    #[instrument(skip_all)]
+    fn publish_adas_system_state(
+        &mut self,
+        ctx: RpcContext,
+        req: PublishAdasSystemStateRequest,
+        sink: UnarySink<PublishVehicleDataResponse>,
+    ) {
+        let callback_arc = self.callback.clone();
+        ctx.spawn(async move {
+            {
+                let callback = callback_arc.lock().expect("Cannot lock callback");
+                if let Some(state) = req.state.into_option() {
+                    let system_state = harry_control_api::vehicle_data::AdasSystemState {
+                        lateral_control_state: crate::adas_mapper::map_lateral_control_state(
+                            state.lateral_control_state.unwrap(),
+                        ),
+                    };
+                    let _ = callback.publish_vehicle_data(
+                        harry_control_api::vehicle_data::PublishVehicleDataRequest::AdasSystemState(
+                            harry_control_api::vehicle_data::PublishAdasSystemState {
+                                state: system_state,
+                            },
+                        ),
+                    );
+                }
+            }
+            let _ = sink.success(PublishVehicleDataResponse::default()).await;
+        });
+    }
+
+    #[instrument(skip_all)]
+    fn publish_adas_parking_sensors(
+        &mut self,
+        ctx: RpcContext,
+        req: PublishAdasParkingSensorsRequest,
+        sink: UnarySink<PublishVehicleDataResponse>,
+    ) {
+        let callback_arc = self.callback.clone();
+        ctx.spawn(async move {
+            {
+                let callback = callback_arc.lock().expect("Cannot lock callback");
+                if let Some(sensors) = req.sensors.into_option() {
+                    let _ = callback.publish_vehicle_data(
+                        harry_control_api::vehicle_data::PublishVehicleDataRequest::AdasParkingSensors(
+                            harry_control_api::vehicle_data::PublishAdasParkingSensors {
+                                front_sensors: sensors.front_sensors,
+                                rear_sensors: sensors.rear_sensors,
+                            },
+                        ),
+                    );
+                }
+            }
+            let _ = sink.success(PublishVehicleDataResponse::default()).await;
         });
     }
 }

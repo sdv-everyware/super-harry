@@ -18,8 +18,9 @@ use super::paints::to_stroke_paint;
 use crate::renderer::paints::to_bg_paint;
 use crate::renderer::paints::to_text_shadow_paint;
 use crate::renderer::resources::Resources;
-use har_types::Color;
-use har_types::ColorStop;
+use display_list::StyledTextRunRef;
+use har_graphics_types::{Color, ColorStop};
+use har_platform_api::looper::TextMeasurement;
 use impeller::DisplayListBuilder;
 use impeller::ImpellerColor;
 use impeller::ImpellerFontStyle;
@@ -43,7 +44,6 @@ use squoosh::drawable::style::StrokeAlign;
 use squoosh::drawable::style::Style;
 use squoosh::drawable::text::FontStyle;
 use squoosh::drawable::text::LineHeight;
-use squoosh::drawable::text::StyledTextRun;
 use squoosh::drawable::text::TextAlign;
 use squoosh::drawable::text::TextAlignVertical;
 use squoosh::drawable::text::TextDecoration;
@@ -120,11 +120,19 @@ fn average_gradient_color(color_stops: &[ColorStop]) -> Color {
     // first/last explicit stops.
     let mut stops = Vec::with_capacity(color_stops.len() + 2);
     if color_stops.first().unwrap().position > 0.0 {
-        stops.push(ColorStop { position: 0.0, color: color_stops.first().unwrap().color });
+        stops.push(ColorStop {
+            position: 0.0,
+            color: color_stops.first().unwrap().color,
+            opacity: color_stops.first().unwrap().opacity,
+        });
     }
     stops.extend_from_slice(color_stops);
     if stops.last().unwrap().position < 1.0 {
-        stops.push(ColorStop { position: 1.0, color: color_stops.last().unwrap().color });
+        stops.push(ColorStop {
+            position: 1.0,
+            color: color_stops.last().unwrap().color,
+            opacity: color_stops.last().unwrap().opacity,
+        });
     }
 
     let mut total_r = 0.0;
@@ -167,7 +175,11 @@ fn get_decoration_color_from_background(
 ) -> ImpellerColor {
     match background {
         Background::None | Background::Clear => ImpellerColor::TRANSPARENT,
-        Background::Solid(color) => color.as_f32_tuple().into(),
+        Background::Solid { color, opacity: bg_opacity } => {
+            let mut c: ImpellerColor = color.as_f32_tuple().into();
+            c.alpha *= bg_opacity;
+            c
+        }
         Background::LinearGradient { start_x, start_y, end_x, end_y, color_stops } => {
             if color_stops.is_empty() {
                 ImpellerColor::TRANSPARENT
@@ -219,7 +231,7 @@ fn get_decoration_color_from_background(
 fn is_background_visible(background: &Background) -> bool {
     match background {
         Background::None | Background::Clear => false,
-        Background::Solid(color) => color.a > 0.0,
+        Background::Solid { color, opacity: bg_opacity } => (color.a * bg_opacity) > 0.0,
         _ => true,
     }
 }
@@ -314,17 +326,37 @@ pub fn text_style_to_paragraph_style(
 }
 
 pub fn compute_text_position(p: &Paragraph, bounds: &ImpellerRect, style: &Style) -> ImpellerPoint {
-    let height = p.get_height();
+    let mut height = p.get_height();
+    let baseline = p.get_alphabetic_baseline();
+
+    if p.get_line_count() == 1 {
+        if let Some(metrics) = p.get_line_metrics() {
+            height = metrics.get_height(0) as f32;
+        }
+    }
+
     match style.text_align_vertical {
         TextAlignVertical::Top => ImpellerPoint { x: bounds.x, y: bounds.y },
-        TextAlignVertical::Center => {
-            ImpellerPoint { x: bounds.x, y: bounds.y + (bounds.height - height) / 2.0 }
+        TextAlignVertical::Center | TextAlignVertical::Unspecified => {
+            let mut offset = (bounds.height - height) / 2.0;
+            // WORKAROUND: Figma sometimes measures text fields smaller than
+            // Skia does. This caps negative centering adjustment for single-
+            // line text blocks to prevent text from drifting upward past the
+            // designed top padding boundaries.
+            if p.get_line_count() == 1 && offset < 0.0 {
+                offset = 0.0;
+            }
+            ImpellerPoint { x: bounds.x, y: bounds.y + offset }
         }
         TextAlignVertical::Bottom => {
             ImpellerPoint { x: bounds.x, y: bounds.y + (bounds.height - height) }
         }
-        TextAlignVertical::Unspecified => {
-            ImpellerPoint { x: bounds.x, y: bounds.y + (bounds.height - height) / 2.0 }
+        TextAlignVertical::Baseline => {
+            // Typographic Baseline Alignment: Taffy aligns mixed text node bounding boxes level
+            // with the shape bottoms at bounds.height. Since Impeller paragraphs default to drawing
+            // top-aligned at local y=0.0, we calculate the height remainder shift down to anchor the
+            // font's internal alphabetic baseline line exactly onto the box bottom boundary limit.
+            ImpellerPoint { x: bounds.x, y: bounds.y + (bounds.height - baseline) }
         }
     }
 }
@@ -359,7 +391,10 @@ pub fn render_text(
     render_styled_text(
         dlb,
         tc,
-        &vec![StyledTextRun { text: text.to_string(), style: style_to_text_style(style) }],
+        &[StyledTextRunRef {
+            text: std::borrow::Cow::Borrowed(text),
+            style: style_to_text_style(style),
+        }],
         style,
         resources,
         rect,
@@ -369,7 +404,7 @@ pub fn render_text(
 pub fn render_styled_text(
     dlb: &mut DisplayListBuilder,
     tc: &TypographyContext,
-    text_runs: &Vec<StyledTextRun>,
+    text_runs: &[StyledTextRunRef<'_>],
     style: &Style,
     resources: &Resources,
     rect: &ImpellerRect,
@@ -411,7 +446,7 @@ struct BuiltParagraphs {
 
 fn build_paragraphs(
     tc: &TypographyContext,
-    text_runs: &Vec<StyledTextRun>,
+    text_runs: &[StyledTextRunRef<'_>],
     style: &Style,
     resources: &Resources,
     rect: &ImpellerRect,
@@ -455,7 +490,7 @@ fn build_paragraphs(
             if let Some((shadow_paint, shadow_pb, _)) = &mut shadows {
                 p_style.set_foreground(shadow_paint);
                 shadow_pb.push_style(&p_style);
-                shadow_pb.add_text(run.text.as_str());
+                shadow_pb.add_text(run.text.as_ref());
                 shadow_pb.pop_style();
             }
 
@@ -470,14 +505,14 @@ fn build_paragraphs(
             // Need to add text to the main ParagraphBuilder (even if there is no foreground fill),
             // so the layout can be done properly.
             pb.push_style(&p_style);
-            pb.add_text(run.text.as_str());
+            pb.add_text(run.text.as_ref());
             pb.pop_style();
 
             // Draw text strokes.
             for (stroke_paint, stroke_pb) in strokes.iter_mut() {
                 p_style.set_foreground(stroke_paint);
                 stroke_pb.push_style(&p_style);
-                stroke_pb.add_text(run.text.as_str());
+                stroke_pb.add_text(run.text.as_ref());
                 stroke_pb.pop_style();
             }
         }
@@ -526,28 +561,33 @@ fn build_paragraphs(
     Some(BuiltParagraphs { text: text_p, strokes: stroke_ps, shadows: shadow_p })
 }
 
-// Returns the bounding box which would be used when rendering the provided paragraph.
+// Returns the bounding box and baseline depth which would be used when
+// rendering the provided paragraph.
 pub fn measure_text(
     tc: &TypographyContext,
     text: &str,
     style: &Style,
     rect: &ImpellerRect,
-) -> Option<Size> {
+) -> Option<TextMeasurement> {
     measure_styled_text(
         tc,
-        &vec![StyledTextRun { text: text.to_string(), style: style_to_text_style(style) }],
+        &[StyledTextRunRef {
+            text: std::borrow::Cow::Borrowed(text),
+            style: style_to_text_style(style),
+        }],
         style,
         rect,
     )
 }
 
-// Returns the bounding box which would be used when rendering the provided paragraph.
+// Returns the bounding box and baseline depth which would be used when
+// rendering the provided paragraph.
 pub fn measure_styled_text(
     tc: &TypographyContext,
-    text_runs: &Vec<StyledTextRun>,
+    text_runs: &[StyledTextRunRef<'_>],
     style: &Style,
     rect: &ImpellerRect,
-) -> Option<Size> {
+) -> Option<TextMeasurement> {
     let Some(paragraphs) = build_paragraphs(
         tc,
         text_runs,
@@ -559,14 +599,19 @@ pub fn measure_styled_text(
         log::trace!("No paragraphs generated from {:?}", text_runs);
         return None;
     };
-    Some(Size::new(paragraphs.text.get_longest_line_width(), paragraphs.text.get_height()))
+    let measured_h = paragraphs.text.get_height();
+    let baseline = paragraphs.text.get_alphabetic_baseline();
+    Some(TextMeasurement {
+        size: Size::new(paragraphs.text.get_longest_line_width(), measured_h),
+        baseline,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use har_types::Color;
-    use har_types::ColorStop;
+    use har_graphics_types::Color;
+    use har_graphics_types::ColorStop;
 
     #[test]
     fn test_lerp_color() {
@@ -582,8 +627,8 @@ mod tests {
     #[test]
     fn test_sample_gradient_color_at_simple() {
         let stops = vec![
-            ColorStop { position: 0.0, color: Color::BLACK },
-            ColorStop { position: 1.0, color: Color::WHITE },
+            ColorStop { position: 0.0, color: Color::BLACK, opacity: 1.0 },
+            ColorStop { position: 1.0, color: Color::WHITE, opacity: 1.0 },
         ];
 
         // Start
@@ -602,8 +647,8 @@ mod tests {
     #[test]
     fn test_sample_gradient_color_at_clamping() {
         let stops = vec![
-            ColorStop { position: 0.0, color: Color::BLACK },
-            ColorStop { position: 1.0, color: Color::WHITE },
+            ColorStop { position: 0.0, color: Color::BLACK, opacity: 1.0 },
+            ColorStop { position: 1.0, color: Color::WHITE, opacity: 1.0 },
         ];
 
         // Below 0
@@ -617,7 +662,7 @@ mod tests {
 
     #[test]
     fn test_sample_gradient_color_at_single_stop() {
-        let stops = vec![ColorStop { position: 0.5, color: Color::RED }];
+        let stops = vec![ColorStop { position: 0.5, color: Color::RED, opacity: 1.0 }];
 
         let c = sample_gradient_color_at(&stops, 0.0);
         assert_eq!(c.r, 1.0);
@@ -630,8 +675,8 @@ mod tests {
     #[test]
     fn test_average_gradient_color_simple() {
         let stops = vec![
-            ColorStop { position: 0.0, color: Color::BLACK },
-            ColorStop { position: 1.0, color: Color::WHITE },
+            ColorStop { position: 0.0, color: Color::BLACK, opacity: 1.0 },
+            ColorStop { position: 1.0, color: Color::WHITE, opacity: 1.0 },
         ];
 
         let avg = average_gradient_color(&stops);
@@ -653,8 +698,16 @@ mod tests {
         // Average value is 0.5. CORRECT.
 
         let stops = vec![
-            ColorStop { position: 0.0, color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } },
-            ColorStop { position: 1.0, color: Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } },
+            ColorStop {
+                position: 0.0,
+                color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+                opacity: 1.0,
+            },
+            ColorStop {
+                position: 1.0,
+                color: Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+                opacity: 1.0,
+            },
         ];
         let avg = average_gradient_color(&stops);
         // (0+1)/2 = 0.5 * weight 1.0 = 0.5
@@ -673,18 +726,14 @@ mod tests {
     fn test_is_background_visible() {
         assert!(!is_background_visible(&Background::None));
         assert!(!is_background_visible(&Background::Clear));
-        assert!(!is_background_visible(&Background::Solid(Color {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.0
-        })));
-        assert!(is_background_visible(&Background::Solid(Color {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.1
-        })));
+        assert!(!is_background_visible(&Background::Solid {
+            color: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 },
+            opacity: 1.0
+        }));
+        assert!(is_background_visible(&Background::Solid {
+            color: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.1 },
+            opacity: 1.0
+        }));
         // Gradients/Images are assumed visible
         assert!(is_background_visible(&Background::Image {
             key: "foo".to_string(),
@@ -716,5 +765,55 @@ mod tests {
             scale: 0.0,
             color_stops: vec![]
         }));
+    }
+
+    #[test]
+    fn test_compute_text_position() {
+        use squoosh::drawable::text::TextAlignVertical;
+
+        let tc = TypographyContext::new();
+        let mut style = Style {
+            opacity: 1.0,
+            text_color: Background::Solid { color: Color::BLACK, opacity: 1.0 },
+            ..Default::default()
+        };
+
+        let rect = ImpellerRect { x: 10.0, y: 20.0, width: 100.0, height: 100.0 };
+        let text_runs =
+            vec![StyledTextRunRef { text: "Test".into(), style: style_to_text_style(&style) }];
+        let paragraphs =
+            build_paragraphs(&tc, &text_runs, &style, &Resources::new(), &rect).unwrap();
+
+        let p_height = paragraphs.text.get_height();
+
+        // Top
+        style.text_align_vertical = TextAlignVertical::Top;
+        let pos = compute_text_position(&paragraphs.text, &rect, &style);
+        assert_eq!(pos.x, 10.0);
+        assert_eq!(pos.y, 20.0);
+
+        // Center
+        style.text_align_vertical = TextAlignVertical::Center;
+        let pos = compute_text_position(&paragraphs.text, &rect, &style);
+        assert_eq!(pos.x, 10.0);
+        assert_eq!(pos.y, 20.0 + (100.0 - p_height) / 2.0);
+
+        // Bottom
+        style.text_align_vertical = TextAlignVertical::Bottom;
+        let pos = compute_text_position(&paragraphs.text, &rect, &style);
+        assert_eq!(pos.x, 10.0);
+        assert_eq!(pos.y, 20.0 + (100.0 - p_height));
+
+        // Unspecified
+        style.text_align_vertical = TextAlignVertical::Unspecified;
+        let pos = compute_text_position(&paragraphs.text, &rect, &style);
+        assert_eq!(pos.x, 10.0);
+        assert_eq!(pos.y, 20.0 + (100.0 - p_height) / 2.0);
+
+        // Baseline
+        style.text_align_vertical = TextAlignVertical::Baseline;
+        let pos = compute_text_position(&paragraphs.text, &rect, &style);
+        assert_eq!(pos.x, 10.0);
+        // Baseline vertical position depends on specific font metrics, which is not tested here.
     }
 }

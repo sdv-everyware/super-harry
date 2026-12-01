@@ -17,6 +17,15 @@ set -e
 # limitations under the License.
 
 # Run the HAR rendering parity suite and generate a comparison report.
+#
+# Execution modes:
+# 1. Offline Mode (Default): Runs hermetically using cached assets in 'test_data/'.
+#    No FIGMA_ACCESS_TOKEN is required.
+#    Example: ./scripts/run-rendering-parity-suite.sh
+#
+# 2. Online Mode: Downloads latest Figma layout docs and reference screenshots.
+#    Requires a valid FIGMA_ACCESS_TOKEN environment variable.
+#    Example: ./scripts/run-rendering-parity-suite.sh --online
 
 # We enforce the use of Rust `stable` toolchain for native builds.
 CARGO="cargo"
@@ -29,10 +38,12 @@ cd $REPO_ROOT
 OUTPUT_DIR=./build/parity-tests
 mkdir -p $OUTPUT_DIR
 
-# $FIGMA_ACCESS_TOKEN
-if [[ -z "$FIGMA_ACCESS_TOKEN" ]]; then
-    echo "Please define get a figma API key and define a FIGMA_ACCESS_TOKEN environment variable to run this toolset." 1>&2
-    exit 1
+# Only require FIGMA_ACCESS_TOKEN if --online is specified in arguments
+if [[ " $* " =~ " --online " ]]; then
+    if [[ -z "$FIGMA_ACCESS_TOKEN" ]]; then
+        echo "Error: FIGMA_ACCESS_TOKEN must be defined to run in --online mode." 1>&2
+        exit 1
+    fi
 fi
 
 # Run the test suite
@@ -40,4 +51,5 @@ ${CARGO} run \
     --bin har-rendering-parity \
     --features headless \
     -- \
-    -o "${OUTPUT_DIR}"
+    -o "${OUTPUT_DIR}" \
+    "$@"

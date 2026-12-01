@@ -59,7 +59,8 @@ impl TelltaleAlgorithm for TfliteInference {
         if self.previous_roi_data == buffer.data() {
             inference_result = self.previous_raw_result;
         } else {
-            self.previous_roi_data = buffer.data().to_vec();
+            self.previous_roi_data.clear();
+            self.previous_roi_data.extend_from_slice(buffer.data());
 
             // Convert to float and run inference
             let input_floats = &mut self.input_buffer;

@@ -26,7 +26,6 @@ rust_defaults {
     edition: "2021",
     rustlibs: ["libchrono"],
     product_available: true,
-    vendor_available: true,
     host_supported: true,
     min_sdk_version: "29",
     visibility: [
@@ -57,7 +56,10 @@ rust_library {
 rust_test {
     name: "task_scheduler_test",
     defaults: ["task_scheduler_defaults"],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     auto_gen_config: true,
     test_options: {
         unit_test: true,

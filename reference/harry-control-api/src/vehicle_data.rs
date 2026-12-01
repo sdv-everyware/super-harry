@@ -85,6 +85,10 @@ pub enum Telltale {
     SpeedLimitDisplayed = 20,
     /// The emergency light telltale.
     EmergencyLight = 22,
+    /// The open doors telltale.
+    OpenDoors = 23,
+    /// The open trunk telltale.
+    OpenTrunk = 24,
 }
 
 /// The status of the telltale.
@@ -227,6 +231,179 @@ pub struct PublishEngineRpm {
     pub rpm: EngineRpm,
 }
 
+/// The topic of the remaining range signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(i32)]
+pub enum RangeRemainingTopic {
+    /// The remaining range.
+    RangeRemaining = 0,
+}
+
+/// The remaining range data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeRemaining {
+    /// The remaining range in distance units.
+    pub remaining_range: f32,
+}
+
+/// The remaining range data to be published.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PublishRangeRemaining {
+    /// The topic of the remaining range signal.
+    pub topic: RangeRemainingTopic,
+    /// The remaining range data.
+    pub status: RangeRemaining,
+}
+
+/// The state of an ADAS object.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum AdasObjectState {
+    /// Normal state.
+    #[default]
+    Normal,
+    /// Lead vehicle (e.g. ACC target).
+    Lead,
+    /// Warning state (e.g. FCW).
+    Warning,
+    /// Object is in the left blindspot.
+    InBlindspotLeft,
+    /// Object is in the right blindspot.
+    InBlindspotRight,
+}
+
+/// An ADAS tracked dynamic object (e.g., car, pedestrian).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdasObject {
+    /// Persistent tracker ID.
+    pub id: u64,
+    /// Semantic class tag (e.g., "Car", "Pedestrian").
+    pub class_tag: String,
+    /// The semantic state of the object.
+    pub state: AdasObjectState,
+    /// Lateral offset (meters).
+    pub position_x: f32,
+    /// Elevation (meters).
+    pub position_y: f32,
+    /// Longitudinal distance (meters).
+    pub position_z: f32,
+    /// Rotation relative to ego (radians).
+    pub heading_rad: f32,
+    /// Detection certainty (0.0 - 1.0).
+    pub confidence: f32,
+}
+
+/// ADAS tracked dynamic objects data to be published.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PublishAdasObjects {
+    /// The tracked ADAS objects.
+    pub objects: Vec<AdasObject>,
+}
+
+/// The state of an ADAS spline.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum AdasSplineState {
+    /// Normal state.
+    #[default]
+    Normal,
+    /// Active state (e.g. lanekeeping engaged).
+    Active,
+    /// Warning state (e.g. LDW).
+    Warning,
+}
+
+/// The physical type of the lane boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum AdasLineType {
+    /// A solid line.
+    #[default]
+    Solid,
+    /// A dashed line with a specific dash length.
+    Dashed(u32),
+    /// A double solid line.
+    DoubleSolid,
+    /// Botts dots (raised pavement markers).
+    BottsDots,
+}
+
+/// An ADAS path prediction or lane marking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdasSpline {
+    /// Spline ID.
+    pub id: u32,
+    /// Semantic tag (e.g., "LeftLaneBoundary").
+    pub semantic_tag: String,
+    /// The semantic state of the spline.
+    pub state: AdasSplineState,
+    /// The physical line type.
+    pub line_type: AdasLineType,
+    /// (X, Z) coordinate pairs in ego space.
+    pub points: Vec<(f32, f32)>,
+    /// Line thickness (meters).
+    pub width: f32,
+}
+
+/// ADAS tracked splines data to be published.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PublishAdasSplines {
+    /// The tracked ADAS splines.
+    pub splines: Vec<AdasSpline>,
+}
+
+/// An ADAS lane surface (a highlighted path between two boundaries).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdasLaneSurface {
+    /// Surface ID.
+    pub id: u32,
+    /// Left boundary points.
+    pub left_points: Vec<(f32, f32)>,
+    /// Right boundary points.
+    pub right_points: Vec<(f32, f32)>,
+    /// Whether this surface is actively engaged/highlighted.
+    pub is_active: bool,
+}
+
+/// ADAS lane surfaces data to be published.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PublishAdasLaneSurfaces {
+    /// The lane surfaces.
+    pub surfaces: Vec<AdasLaneSurface>,
+}
+
+/// The state of the lateral control system (e.g., lanekeeping).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum LateralControlState {
+    /// System is unavailable or faulting.
+    #[default]
+    Unavailable,
+    /// System is available to be engaged.
+    Available,
+    /// System is actively engaged.
+    Engaged,
+}
+
+/// Global state for the ADAS perception system.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AdasSystemState {
+    /// The state of the lateral control system.
+    pub lateral_control_state: LateralControlState,
+}
+
+/// ADAS system state to be published.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PublishAdasSystemState {
+    /// The ADAS system state.
+    pub state: AdasSystemState,
+}
+
+/// ADAS parking sensors data to be published.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PublishAdasParkingSensors {
+    /// The front parking sensors.
+    pub front_sensors: Vec<f32>,
+    /// The rear parking sensors.
+    pub rear_sensors: Vec<f32>,
+}
+
 /// The request to publish vehicle data.
 ///
 /// This enum represents all the possible vehicle data that can be published.
@@ -242,4 +419,16 @@ pub enum PublishVehicleDataRequest {
     TirePressure(PublishTirePressure),
     /// The engine RPM data.
     EngineRpm(PublishEngineRpm),
+    /// The remaining range data.
+    RangeRemaining(PublishRangeRemaining),
+    /// The ADAS objects data.
+    AdasObjects(PublishAdasObjects),
+    /// The ADAS splines data.
+    AdasSplines(PublishAdasSplines),
+    /// The ADAS lane surfaces data.
+    AdasLaneSurfaces(PublishAdasLaneSurfaces),
+    /// The ADAS global system state.
+    AdasSystemState(PublishAdasSystemState),
+    /// The ADAS parking sensors data.
+    AdasParkingSensors(PublishAdasParkingSensors),
 }

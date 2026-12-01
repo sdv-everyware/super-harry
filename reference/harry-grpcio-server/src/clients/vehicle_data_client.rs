@@ -20,18 +20,22 @@ use crate::channel::build_channel;
 use harry_control_api::vehicle_data::PublishVehicleDataRequest;
 use harry_control_api::VehicleDataCallback;
 use harry_vehicle_data_grpc::vehicle_tire::TirePressure as GrpcTirePressure;
+use harry_vehicle_data_grpc::vehicledata as grpc_types;
 use harry_vehicle_data_grpc::vehicledata::{
     CurrentGear as GrpcCurrentGear, EngineRpm as GrpcEngineRpm, Gear as GrpcGear,
-    TellTaleStatus as GrpcTellTaleStatus, VehicleSpeed as GrpcVehicleSpeed,
+    RangeRemaining as GrpcRangeRemaining, TellTaleStatus as GrpcTellTaleStatus,
+    VehicleSpeed as GrpcVehicleSpeed,
 };
 use harry_vehicle_data_grpc::vehicledata_grpc_service::{
-    PublishCurrentGearRequest, PublishEngineRpmRequest, PublishTelltaleStatusRequest,
+    PublishAdasLaneSurfacesRequest, PublishAdasObjectsRequest, PublishAdasParkingSensorsRequest,
+    PublishAdasSplinesRequest, PublishAdasSystemStateRequest, PublishCurrentGearRequest,
+    PublishEngineRpmRequest, PublishRangeRemainingRequest, PublishTelltaleStatusRequest,
     PublishTirePressureRequest, PublishVehicleSpeedRequest,
 };
 use harry_vehicle_data_grpc::vehicledata_grpc_service_grpc::SdvVehicleDataGrpcClient;
 use protobuf::MessageField;
 use sdv_mw_clientlib::publish::IntoPublisherAttributes;
-use sdv_mw_rs_com_sdv_google_display_safety_har_sdv_vehicle_data_publisher::PublisherDescriptors;
+use sdv_mw_rs_com_google_sdv_display_safety_har_sdv_vehicle_data_publisher::PublisherDescriptors;
 
 /// A gRPC client for the vehicle data service.
 pub struct VehicleDataGrpcioClient {
@@ -244,6 +248,20 @@ impl VehicleDataCallback for VehicleDataGrpcioClient {
                                 >::EMERGENCY_LIGHT,
                             )
                         }
+                        harry_control_api::vehicle_data::Telltale::OpenDoors => {
+                            get_topic_name(
+                                PublisherDescriptors::<
+                                    oem_harry_vehicle_messages_catalog_v1::vehicledata::TellTaleStatus,
+                                >::OPEN_DOORS,
+                            )
+                        }
+                        harry_control_api::vehicle_data::Telltale::OpenTrunk => {
+                            get_topic_name(
+                                PublisherDescriptors::<
+                                    oem_harry_vehicle_messages_catalog_v1::vehicledata::TellTaleStatus,
+                                >::OPEN_TRUNK,
+                            )
+                        }
                     },
                     status: MessageField::some(GrpcTellTaleStatus {
                         alert: req.status.alert,
@@ -334,6 +352,181 @@ impl VehicleDataCallback for VehicleDataGrpcioClient {
                     ..Default::default()
                 };
                 self.client.publish_engine_rpm(&grpc_req).map(|_| ()).map_err(|e| e.to_string())
+            }
+            PublishVehicleDataRequest::RangeRemaining(req) => {
+                let grpc_req = PublishRangeRemainingRequest {
+                    topic: match req.topic {
+                        harry_control_api::vehicle_data::RangeRemainingTopic::RangeRemaining => {
+                            get_topic_name(
+                                PublisherDescriptors::<
+                                    oem_harry_vehicle_messages_catalog_v1::vehicledata::RangeRemaining,
+                                >::RANGE_REMAINING,
+                            )
+                        }
+                    },
+                    status: MessageField::some(GrpcRangeRemaining {
+                        remaining_range: req.status.remaining_range,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                self.client
+                    .publish_range_remaining(&grpc_req)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            PublishVehicleDataRequest::AdasObjects(req) => {
+                let grpc_req = PublishAdasObjectsRequest {
+                    objects: req.objects.into_iter().map(|obj| grpc_types::AdasObject {
+                        id: obj.id,
+                        class_tag: obj.class_tag,
+                        state: match obj.state {
+                            harry_control_api::vehicle_data::AdasObjectState::Normal => grpc_types::AdasObjectState::ADAS_OBJECT_STATE_NORMAL,
+                            harry_control_api::vehicle_data::AdasObjectState::Lead => grpc_types::AdasObjectState::ADAS_OBJECT_STATE_LEAD,
+                            harry_control_api::vehicle_data::AdasObjectState::Warning => grpc_types::AdasObjectState::ADAS_OBJECT_STATE_WARNING,
+                            harry_control_api::vehicle_data::AdasObjectState::InBlindspotLeft => grpc_types::AdasObjectState::ADAS_OBJECT_STATE_IN_BLINDSPOT_LEFT,
+                            harry_control_api::vehicle_data::AdasObjectState::InBlindspotRight => grpc_types::AdasObjectState::ADAS_OBJECT_STATE_IN_BLINDSPOT_RIGHT,
+                        }.into(),
+                        position_x: obj.position_x,
+                        position_y: obj.position_y,
+                        position_z: obj.position_z,
+                        heading_rad: obj.heading_rad,
+                        confidence: obj.confidence,
+                        ..Default::default()
+                    }).collect(),
+                    ..Default::default()
+                };
+                self.client.publish_adas_objects(&grpc_req).map(|_| ()).map_err(|e| e.to_string())
+            }
+            PublishVehicleDataRequest::AdasSplines(req) => {
+                let grpc_req = PublishAdasSplinesRequest {
+                    splines: req
+                        .splines
+                        .into_iter()
+                        .map(|spline| grpc_types::AdasSpline {
+                            id: spline.id,
+                            semantic_tag: spline.semantic_tag,
+                            state: match spline.state {
+                                harry_control_api::vehicle_data::AdasSplineState::Normal => {
+                                    grpc_types::AdasSplineState::ADAS_SPLINE_STATE_NORMAL
+                                }
+                                harry_control_api::vehicle_data::AdasSplineState::Active => {
+                                    grpc_types::AdasSplineState::ADAS_SPLINE_STATE_ACTIVE
+                                }
+                                harry_control_api::vehicle_data::AdasSplineState::Warning => {
+                                    grpc_types::AdasSplineState::ADAS_SPLINE_STATE_WARNING
+                                }
+                            }
+                            .into(),
+                            line_type: match spline.line_type {
+                                harry_control_api::vehicle_data::AdasLineType::Solid => {
+                                    grpc_types::AdasLineType::ADAS_LINE_TYPE_SOLID
+                                }
+                                harry_control_api::vehicle_data::AdasLineType::Dashed(_) => {
+                                    grpc_types::AdasLineType::ADAS_LINE_TYPE_DASHED
+                                }
+                                harry_control_api::vehicle_data::AdasLineType::DoubleSolid => {
+                                    grpc_types::AdasLineType::ADAS_LINE_TYPE_DOUBLE_SOLID
+                                }
+                                harry_control_api::vehicle_data::AdasLineType::BottsDots => {
+                                    grpc_types::AdasLineType::ADAS_LINE_TYPE_BOTTS_DOTS
+                                }
+                            }
+                            .into(),
+                            dash_length: match spline.line_type {
+                                harry_control_api::vehicle_data::AdasLineType::Dashed(len) => len,
+                                _ => 0,
+                            },
+                            points: spline
+                                .points
+                                .into_iter()
+                                .map(|p| grpc_types::Point2D {
+                                    x: p.0,
+                                    y: p.1,
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            width: spline.width,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                self.client.publish_adas_splines(&grpc_req).map(|_| ()).map_err(|e| e.to_string())
+            }
+            PublishVehicleDataRequest::AdasLaneSurfaces(req) => {
+                let grpc_req = PublishAdasLaneSurfacesRequest {
+                    surfaces: req
+                        .surfaces
+                        .into_iter()
+                        .map(|s| grpc_types::AdasLaneSurface {
+                            id: s.id,
+                            left_points: s
+                                .left_points
+                                .into_iter()
+                                .map(|p| grpc_types::Point2D {
+                                    x: p.0,
+                                    y: p.1,
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            right_points: s
+                                .right_points
+                                .into_iter()
+                                .map(|p| grpc_types::Point2D {
+                                    x: p.0,
+                                    y: p.1,
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            is_active: s.is_active,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                self.client
+                    .publish_adas_lane_surfaces(&grpc_req)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            PublishVehicleDataRequest::AdasSystemState(req) => {
+                let grpc_req = PublishAdasSystemStateRequest {
+                    state: MessageField::some(grpc_types::AdasSystemState {
+                        lateral_control_state: match req.state.lateral_control_state {
+                            harry_control_api::vehicle_data::LateralControlState::Unavailable => {
+                                grpc_types::LateralControlState::LATERAL_CONTROL_STATE_UNAVAILABLE
+                            }
+                            harry_control_api::vehicle_data::LateralControlState::Available => {
+                                grpc_types::LateralControlState::LATERAL_CONTROL_STATE_AVAILABLE
+                            }
+                            harry_control_api::vehicle_data::LateralControlState::Engaged => {
+                                grpc_types::LateralControlState::LATERAL_CONTROL_STATE_ENGAGED
+                            }
+                        }
+                        .into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                self.client
+                    .publish_adas_system_state(&grpc_req)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            PublishVehicleDataRequest::AdasParkingSensors(req) => {
+                let grpc_req = PublishAdasParkingSensorsRequest {
+                    sensors: MessageField::some(grpc_types::AdasParkingSensors {
+                        front_sensors: req.front_sensors.clone(),
+                        rear_sensors: req.rear_sensors.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                self.client
+                    .publish_adas_parking_sensors(&grpc_req)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             }
         }
     }

@@ -36,7 +36,6 @@ rust_library {
         "sdv_tracing@rust_defaults",
     ],
     product_available: true,
-    vendor_available: true,
     arch: {
         riscv64: {
             enabled: false,
@@ -57,10 +56,12 @@ rust_test {
         "libhar_tracing_common",
     ],
     defaults: ["sdv_tracing@rust_defaults"],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     auto_gen_config: true,
     product_available: true,
-    vendor_available: true,
     arch: {
         riscv64: {
             enabled: false,

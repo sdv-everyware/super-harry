@@ -27,14 +27,16 @@ rust_library {
     edition: "2021",
     rustlibs: [
         "libsquoosh",
+        "libhar_graphics_types",
         "libhar_types",
+        "librustutils",
+        "liblog_rust",
     ],
     apex_available: [
         "//apex_available:platform",
         "//apex_available:anyapex",
     ],
     product_available: true,
-    vendor_available: true,
     min_sdk_version: "29",
     arch: {
         riscv64: {

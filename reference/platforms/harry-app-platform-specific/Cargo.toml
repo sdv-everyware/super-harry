@@ -21,16 +21,11 @@ edition = "2021"
 # They implement platform specializations for one given platform.
 [features]
 windowed = ["har-platform-linux/windowed"]
-headless = ["dep:har-looper-headless"]
-sdv = ["har-platform-android/sdv-sys"]
+headless = ["dep:har-looper-headless", "har-looper-headless/headless"]
 # TODO: Remove tracing feature flags, tracing is part of har-log.
 tracing = []
 tracing-android = []
 sharedlib-looper = []
-
-# For Android builds (Soong or Cargo)
-[target.'cfg(target_os = "android")'.dependencies]
-har-platform-android = { workspace = true, features = ["sdv-sys"] }
 
 # For non-Android builds (Soong or Cargo)
 [target.'cfg(target_os = "linux")'.dependencies]

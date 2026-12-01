@@ -21,8 +21,11 @@ edition = "2021"
 
 [dependencies]
 harry-animation = { workspace = true }
+har-graphics-types = { workspace = true }
 har-types = { workspace = true }
 log = {workspace = true}
+dc_squoosh_parser = { workspace = true }
+dc_squoosh_animation = { workspace = true }
 
 [dev-dependencies]
 derive_customizations = { workspace = true }

@@ -14,5 +14,11 @@
  * limitations under the License.
  */
 
+//! This crate provides a platform-agnostic test suite for the HAR Platform
+//  Abstraction Layer.
+
+/// Provider for the platform implementation.
 pub mod har_platform_impl;
+
+/// Helper methods for running tests.
 pub mod helpers;

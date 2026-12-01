@@ -29,7 +29,7 @@ import android.util.Log
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Log.i(TAG, "MainActivity created")
+        Log.i(TAG, "DriverUI MainActivity Ready!")
 
         val textView = TextView(this).apply {
             text = "DriverUIStubApp"

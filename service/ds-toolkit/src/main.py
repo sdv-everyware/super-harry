@@ -22,7 +22,7 @@ script_dir = os.path.dirname(os.path.abspath(__file__))
 if script_dir not in sys.path:
     sys.path.insert(0, script_dir)
 
-from config_utils import gen_config, get_build_type
+from config_utils import gen_config, get_build_type, BuildType
 from launch import launch
 from flash import flash
 from fetch import fetch_command
@@ -93,11 +93,70 @@ def create_parser() -> argparse.ArgumentParser:
         help="Target name for the SDV IVI build. Example: cluster_cf_x86_64_auto_ds-trunk_staging-userdebug",
     )
 
+    parent_parser.add_argument(
+        "-b",
+        "--boot-mode",
+        "--boot_mode",
+        action="store",
+        dest="boot_mode",
+        choices=["locked", "unlocked"],
+        default="unlocked",
+        help="SDV Boot Mode. Either locked or unlocked. Default: unlocked.",
+    )
+    parent_parser.add_argument(
+        "--enable-mode-test-harness",
+        "--enable_mode_test_harness",
+        action="store_true",
+        dest="enable_mode_test_harness",
+        default=False,
+        help="Enable test harness mode for Harry/SDV Media.",
+    )
+    parent_parser.add_argument(
+        "--enable-mode-dev",
+        "--enable_mode_dev",
+        action="store_true",
+        dest="enable_mode_dev",
+        default=False,
+        help="Enable developer mode (Harry RW data) for Harry/SDV Media.",
+    )
+
+    # Parser for host tools argument, allowed only for launch and gen_config
+    host_tools_parser = argparse.ArgumentParser(add_help=False)
+    host_tools_parser.add_argument(
+        "-ht",
+        "--host_tools",
+        "--host-tools",
+        action="store",
+        dest="host_tools",
+        required=False,
+        default=None,
+        help="Path to the host tools directory. Allowed only when at least one build is not an AB build.",
+    )
+
     # Launch command
-    subparsers.add_parser("launch", help="Launch the CVDs.", parents=[parent_parser])
+    subparsers.add_parser(
+        "launch", help="Launch the CVDs.", parents=[parent_parser, host_tools_parser]
+    )
 
     # Flash command
-    subparsers.add_parser("flash", help="Flash the CVDs.", parents=[parent_parser])
+    flash_parser = subparsers.add_parser(
+        "flash", help="Flash the CVDs.", parents=[parent_parser]
+    )
+    flash_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        dest="dry_run",
+        default=False,
+        help="Print the flash command without executing it.",
+    )
+    flash_parser.add_argument(
+        "--host-trace",
+        "--host_trace",
+        action="store_true",
+        dest="host_trace",
+        default=False,
+        help="Enable host tracing on QNX when flashing.",
+    )
 
     # Fetch command
     fetch_parser = subparsers.add_parser("fetch", help="Fetch artifacts for AB builds.")
@@ -190,7 +249,9 @@ def create_parser() -> argparse.ArgumentParser:
 
     # Gen_config command
     gen_config_parser = subparsers.add_parser(
-        "gen_config", help="Generate the configuration file.", parents=[parent_parser]
+        "gen_config",
+        help="Generate the configuration file.",
+        parents=[parent_parser, host_tools_parser],
     )
     gen_config_parser.add_argument(
         "--mode",
@@ -214,6 +275,17 @@ def main():
 
     sdv_ivi_build_type = get_build_type(args.sdv_ivi_build)
     sdv_media_build_type = get_build_type(args.sdv_media_build)
+
+    if args.command in ["launch", "gen_config"]:
+        if getattr(args, "host_tools", None):
+            if (
+                sdv_ivi_build_type == BuildType.AB_BUILD_ID
+                and sdv_media_build_type == BuildType.AB_BUILD_ID
+            ):
+                print(
+                    "Error: --host_tools is only allowed when at least one build is not an AB build."
+                )
+                sys.exit(1)
 
     if args.command == "launch":
         launch(args, sdv_ivi_build_type, sdv_media_build_type)

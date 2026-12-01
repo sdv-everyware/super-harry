@@ -21,9 +21,30 @@ filegroup {
     name: "har_assets",
     srcs: [
         "common/**/*",
+        "sdv/config/base-config.json",
         "sdv/config/harry-audio-device-config.json",
         "sdv/config/harry-camera-config-android.json",
         "sdv/config/harry-chimes-config.json",
         "sdv/config/cluster_display/harry-config.json",
+    ],
+}
+
+filegroup {
+    name: "harry_app_document_test_assets",
+    srcs: [
+        "common/figma/splash.dcf",
+        "common/figma/cluster_main.dcf",
+        "common/config/**/*.json",
+        "common/localization/locales/**/*.protobuf",
+        "sdv/config/**/*.json",
+    ],
+}
+
+filegroup {
+    name: "harry_app_core_test_configs",
+    srcs: [
+        "common/config/**/*.json",
+        "sdv/config/**/*.json",
+        "linux/config/**/*.json",
     ],
 }

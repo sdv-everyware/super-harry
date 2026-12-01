@@ -16,14 +16,22 @@
 
 //! Provides display list data structures
 
+use har_graphics_types::Color;
+use har_graphics_types::StrokeCap;
 use har_types::resources::ResourceToken;
-use har_types::Color;
 use squoosh::drawable::bounds::Rect;
-use squoosh::drawable::shape::StrokeCap;
 use squoosh::drawable::shape::VectorPath;
 use squoosh::drawable::style::Style;
-use squoosh::drawable::text::StyledTextRun;
 use squoosh::drawable::transform::Transform;
+
+/// Borrowed version of `StyledTextRun` for the display list, avoiding heap allocations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyledTextRunRef<'a> {
+    /// The text content of this run.
+    pub text: std::borrow::Cow<'a, str>,
+    /// The style applied to this run of text.
+    pub style: squoosh::drawable::text::TextStyle,
+}
 
 /// Clip Regions which can be applied.
 /// To apply a clip region, a PushClipRegion is added to the display list, followed by
@@ -103,7 +111,7 @@ pub type DisplayListXform = Transform;
 /// The display list is created by walking the view tree and creating an entry for each view.
 /// This list has no hierarchy, instead using global coordinates and transforms.
 #[derive(Clone, Debug)]
-pub enum DisplayListAppearance {
+pub enum DisplayListAppearance<'a> {
     /// A simple rectangle.
     Rect {
         /// The geometry of the rectangle.
@@ -127,7 +135,7 @@ pub enum DisplayListAppearance {
         /// The bounding area for the text.
         area: Rect,
         /// The string content of the text.
-        text: String,
+        text: std::borrow::Cow<'a, str>,
         /// The style to apply to the text.
         style: Style,
     },
@@ -136,7 +144,7 @@ pub enum DisplayListAppearance {
         /// The bounding area for the text.
         area: Rect,
         /// A list of text runs, each with its own style.
-        text: Vec<StyledTextRun>,
+        text: std::borrow::Cow<'a, [StyledTextRunRef<'a>]>,
         /// The base style to apply to the text block.
         style: Style,
     },
@@ -236,7 +244,7 @@ pub enum DisplayListAppearance {
     /// Typically nothing will be drawn and a warning issued.
     ExternalImage {
         /// String tag describing an image.
-        tag: String,
+        tag: std::borrow::Cow<'a, str>,
         /// The rectangle where the external image should be drawn.
         rect: Rect,
         /// The opacity of the external image (0.0 to 1.0).
@@ -253,7 +261,7 @@ pub enum DisplayListAppearance {
 
 /// Represents a single item in the display list.
 #[derive(Debug, Clone)]
-pub struct DisplayListEntry {
+pub struct DisplayListEntry<'a> {
     /// Bounds for the entry as calculated by the layout engine (e.g., Design Compose).
     /// This field is primarily for informational or debugging purposes and might not be directly
     /// used for rendering by all backends.
@@ -261,9 +269,9 @@ pub struct DisplayListEntry {
     /// Contains the node's actual position on the display.
     pub absolute_bounds: Rect,
     /// Properties to render the entry.
-    pub appearance: DisplayListAppearance,
+    pub appearance: DisplayListAppearance<'a>,
     /// Display name of the entry, mainly used for debugging.
-    pub name: Option<String>,
+    pub name: Option<std::borrow::Cow<'a, str>>,
     /// If the node is expected to receive user inputs (mainly touches and clicks).
     pub interactive: bool,
 }
@@ -273,24 +281,42 @@ pub struct DisplayListEntry {
 /// `DisplayList` serves as a container for drawing commands and visual elements that
 /// make up the rendered output. It provides methods to construct and iterate over
 /// these elements.
-#[derive(Debug, Clone, Default)]
-pub struct DisplayList {
-    entries: Vec<DisplayListEntry>,
+///
+/// The entries are stored in a `rustutils::bump::VecRef` which is allocated in a
+/// `Bump` arena. If the memory capacity is exceeded, an OOM flag is set.
+#[derive(Debug)]
+pub struct DisplayList<'bump> {
+    entries: rustutils::bump::VecRef<'bump, DisplayListEntry<'bump>>,
+    oom: bool,
 }
 
-impl DisplayList {
-    /// Creates a new, empty `DisplayList`.
-    pub const fn new() -> Self {
-        Self { entries: Vec::new() }
+impl<'bump> DisplayList<'bump> {
+    /// Creates a new `DisplayList` with the given pre-allocated vector ref.
+    pub fn new(entries: rustutils::bump::VecRef<'bump, DisplayListEntry<'bump>>) -> Self {
+        Self { entries, oom: false }
     }
 
     /// Adds a new entry to the end of the display list.
-    pub fn push(&mut self, entry: DisplayListEntry) {
-        self.entries.push(entry);
+    pub fn push(&mut self, entry: DisplayListEntry<'bump>) {
+        if self.oom {
+            return;
+        }
+        if self.entries.push(entry).is_err() {
+            log::error!(
+                "DisplayList exceeded bump allocator memory capacity ({})",
+                self.entries.len()
+            );
+            self.oom = true;
+        }
+    }
+
+    /// Returns `true` if the display list exceeded its capacity.
+    pub fn has_oom(&self) -> bool {
+        self.oom
     }
 
     /// Returns an iterator over the entries in the display list.
-    pub fn iter(&self) -> std::slice::Iter<'_, DisplayListEntry> {
+    pub fn iter(&self) -> std::slice::Iter<'_, DisplayListEntry<'bump>> {
         self.entries.iter()
     }
 
@@ -305,32 +331,17 @@ impl DisplayList {
     }
 }
 
-impl From<Vec<DisplayListEntry>> for DisplayList {
-    fn from(entries: Vec<DisplayListEntry>) -> Self {
-        Self { entries }
-    }
-}
-
-impl IntoIterator for DisplayList {
-    type Item = DisplayListEntry;
-    type IntoIter = std::vec::IntoIter<Self::Item>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a DisplayList {
-    type Item = &'a DisplayListEntry;
-    type IntoIter = std::slice::Iter<'a, DisplayListEntry>;
+impl<'a, 'bump> IntoIterator for &'a DisplayList<'bump> {
+    type Item = &'a DisplayListEntry<'bump>;
+    type IntoIter = std::slice::Iter<'a, DisplayListEntry<'bump>>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-impl std::ops::Deref for DisplayList {
-    type Target = [DisplayListEntry];
+impl<'bump> std::ops::Deref for DisplayList<'bump> {
+    type Target = [DisplayListEntry<'bump>];
 
     fn deref(&self) -> &Self::Target {
         &self.entries

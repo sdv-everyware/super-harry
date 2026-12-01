@@ -17,10 +17,10 @@
 use crate::direct_rendering::drm_card::DrmCard;
 use crate::direct_rendering::drm_card::GbmDevice;
 use crate::direct_rendering::HarDirectRenderingContext;
-use crate::pbuffer_surface::HarPbufferSurfaceContext;
+use crate::surfaceless_context::HarSurfacelessContext;
 use har_platform_api::graphics::{
     GLContext, GLContextError, GlContextFactory, HarDirectRenderingContextId,
-    HarPbufferSurfaceContextId,
+    HarSurfacelessContextId, HarWindowContextId,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,11 +38,11 @@ pub struct DefaultHarGlContextFactory {
 
 #[cfg_attr(test, automock)]
 impl GlContextFactory for DefaultHarGlContextFactory {
-    fn create_pbuffer_context(
+    fn create_surfaceless_context(
         &self,
-        pbuffer_context_id: &HarPbufferSurfaceContextId,
+        surfaceless_context_id: &HarSurfacelessContextId,
     ) -> Result<Box<dyn GLContext>, GLContextError> {
-        HarPbufferSurfaceContext::init_boxed(pbuffer_context_id).map_err(|e| e.into())
+        HarSurfacelessContext::init_boxed(surfaceless_context_id).map_err(|e| e.into())
     }
 
     fn create_direct_rendering_context(
@@ -77,6 +77,13 @@ impl GlContextFactory for DefaultHarGlContextFactory {
         // # Safety: The gbm_device provided to init_boxed is valid, otherwise
         // the above call to `DrmCard::open_as_gbm_device` would have failed.
         HarDirectRenderingContext::init_boxed(context_id, gbm_device).map_err(|e| e.into())
+    }
+
+    fn create_window_context(
+        &self,
+        id: &HarWindowContextId,
+    ) -> Result<Box<dyn GLContext>, GLContextError> {
+        crate::window_surface::HarWindowSurfaceContext::init_boxed(id).map_err(|e| e.into())
     }
 }
 

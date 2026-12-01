@@ -1,9 +1,23 @@
 {
-  "splash_document_id": "gPaCyNTQX2UmZnRA1gahDk",
-  "document_id": "CuF1b1eAIukB6YszX6B5OZ",
+  "base_config_path": "common/config/base-config.json",
   "displays": [
     {
       "id": 1,
+      "name": "main",
+      "display_params": {
+        "path": "/dev/dri/card0"
+      },
+      "width": 1920,
+      "height": 1080,
+      "dpi": 160,
+      "root_node_id": "#HAR-stage-display-ivi"
+    },
+    {
+      "id": 2,
+      "name": "cluster",
+      "display_params": {
+        "path": "/dev/dri/card0"
+      },
       "width": 1920,
       "height": 720,
       "dpi": 160,
@@ -13,14 +27,13 @@
   "external_scenes": [
     {
       "id": "#cluster/ego-car",
-      "width": 1000,
+      "width": 1920,
       "height": 720
     }
   ],
-  "rpc_server_addresses": ["0.0.0.0:50051", "0.0.0.0:7001"],
-  "camera_config_file_path": "service/harry-prebuilt/data/assets/linux/config/harry-camera-config-linux.json",
-  "chimes_config_file_path": "service/harry-prebuilt/data/assets/linux/config/harry-chimes-config.json",
-  "locales_path": "service/harry-prebuilt/data/assets/common/localization/locales",
-  "resources_path": "",
-  "fonts_path": "service/harry-prebuilt/data/assets/common/localization/fonts"
+  "enable_internal_simulation": true,
+  "camera_config_file_path": "linux/config/harry-camera-config-linux.json",
+  "chimes_config_file_path": "linux/config/harry-chimes-config.json",
+  "locales_path": "common/localization/locales",
+  "fonts_path": "common/localization/fonts"
 }

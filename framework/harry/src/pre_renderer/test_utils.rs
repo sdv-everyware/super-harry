@@ -83,7 +83,7 @@ pub mod tests {
             None
         }
 
-        fn get_debug_outline(&self) -> Option<har_types::Color> {
+        fn get_debug_outline(&self) -> Option<har_graphics_types::Color> {
             None
         }
     }
@@ -156,6 +156,7 @@ pub mod tests {
             Arc::new(Mutex::new(MockLocalizedContentProvider)),
             None,
             squoosh_repository,
+            Arc::new(Mutex::new(HashMap::new())),
         )
     }
 }

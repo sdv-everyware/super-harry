@@ -15,9 +15,9 @@
 syntax = "proto3";
 
 // This is similar to SDV VSIDL Examples. See examples at:
-// system/software_defined_vehicle/core_services/samples/vsidl/stable/catalog/tire.proto
+// system/software_defined_vehicle/samples/vsidl/stable/catalog/tire.proto
 
-package com.sdv.google.display_safety;
+package com.google.sdv.display_safety;
 import "sdv/vsidl/v1/annotations.proto";
 
 message TirePressure {

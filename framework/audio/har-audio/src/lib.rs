@@ -31,6 +31,7 @@ pub mod metadata;
 
 pub use audio_manager::AudioManager;
 pub use audio_manager::AudioManagerConfig;
+pub use audio_manager::AudioManagerHealthReport;
 pub use audio_manager::PlaybackResult;
 pub use playback::health;
 pub use playback::FadeOutConfig;

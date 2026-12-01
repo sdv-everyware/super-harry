@@ -22,6 +22,7 @@ use crate::drawable::style_bindings::{BindingTarget, VariableBinding};
 use crate::drawable::style_override::StyleOverride;
 use crate::drawable::transform::Transform;
 use crate::overrides::SquooshComponentInfo;
+use crate::repository::SquooshVariantRepository;
 use crate::transform::DecomposedMatrix2D;
 use crate::transitions::{create_transition_animation, FadeInAnimationParams};
 use crate::view_params::SquooshViewParams;
@@ -88,12 +89,13 @@ impl Default for SquooshViewBuilder {
 impl SquooshViewBuilder {
     /// Creates a new `SquooshViewBuilder` with default values.
     pub fn new() -> Self {
+        let style = Style { opacity: 1.0, ..Style::default() };
         SquooshViewBuilder {
             node_name: "".to_string(),
             unique_id: 0,
             variant: None,
             drawable: Drawable::Nothing,
-            style: Style::default(),
+            style,
             children: Vec::with_capacity(0),
             default_animation_spec: None,
             layout_params: SquooshViewParams::empty(),
@@ -296,9 +298,21 @@ impl SquooshView {
         }
     }
 
-    /// Selects and return the child sub-tree by node name.
-    pub fn enter_child(&mut self, child_node_name: &String) -> Option<&mut SquooshView> {
-        self.children_mut().find(|item| &item.node_name == child_node_name)
+    /// Returns a mutable reference to a child node by its name, if it exists.
+    pub fn enter_child(&mut self, child_node_name: &str) -> Option<&mut SquooshView> {
+        if let Some(pos) = self.children_mut().position(|item| item.node_name == child_node_name) {
+            return self.children_mut().nth(pos);
+        }
+        if child_node_name.contains('=') {
+            let target_prefix = child_node_name.split('=').next()?;
+            if let Some(pos) = self.children_mut().position(|item| {
+                item.node_name.contains('=')
+                    && item.node_name.split('=').next() == Some(target_prefix)
+            }) {
+                return self.children_mut().nth(pos);
+            }
+        }
+        None
     }
 
     /// Apply bindings for this view only (non-recursive).
@@ -329,11 +343,9 @@ impl SquooshView {
                                         }
                                     }
                                 }
-                                Shape::Arc { corner_radius, .. } => {
-                                    if index == 0 {
-                                        if let Some(Value::Number(n)) = &value.Value {
-                                            *corner_radius = *n;
-                                        }
+                                Shape::Arc { corner_radius, .. } if index == 0 => {
+                                    if let Some(Value::Number(n)) = &value.Value {
+                                        *corner_radius = *n;
                                     }
                                 }
                                 _ => {}
@@ -374,6 +386,13 @@ impl SquooshView {
     /// - `layout_bounds`: Boundaries for this view calculated by the layout pass.
     /// - `effective_override`: Resolves the combined animation override parameters (e.g. initial
     ///   delay) by traversing up the view hierarchy.
+    /// - `inherited_spec`: The base animation specification inherited from parent views or
+    ///   component sets.
+    ///
+    /// Returns a tuple containing `(Option<AnimationOverride>, Option<AnimationSpec>)`:
+    /// - The resolved effective animation override to pass down to child views.
+    /// - The resolved base animation specification to pass down to child views.
+    #[allow(clippy::too_many_arguments)]
     pub fn animate_changes(
         &mut self,
         now: Instant,
@@ -382,7 +401,24 @@ impl SquooshView {
         view_customization: Option<&impl Customized>,
         layout_bounds: &Rect,
         effective_override: &Option<AnimationOverride>,
-    ) {
+        inherited_spec: &Option<AnimationSpec>,
+    ) -> (Option<AnimationOverride>, Option<AnimationSpec>) {
+        let (custom_timeline, figma_spec) =
+            extract_animation_data(self.component_info(), inherited_spec, &self.variant);
+
+        let from_variant = previous_view.as_ref().and_then(|v| v.variant().as_ref());
+        let to_variant = self.variant.as_ref();
+
+        let final_override = get_animation_spec(
+            effective_override.as_ref(),
+            figma_spec.as_ref(),
+            &self.default_animation_spec,
+            &self.node_name,
+            custom_timeline.clone(),
+            from_variant,
+            to_variant,
+        );
+
         if let Some(ref mut previous_view) = previous_view {
             // This node has animations running already.
             // Move the animations from the last frame to the current animations map, so they will
@@ -404,7 +440,6 @@ impl SquooshView {
                 })
                 .unwrap_or(false);
 
-            // Check if the list size or content changed since the last frame.
             let list_changed = previous_view.children.len() != self.children.len()
                 || previous_view.list_data != self.list_data;
 
@@ -413,9 +448,7 @@ impl SquooshView {
                 // don't apply it here.
                 let target_opacity = view_customization.get_opacity().unwrap_or(self.style.opacity);
 
-                let custom_animation = view_customization.get_animation_customization().cloned();
-                let animation_to_start =
-                    get_animation_spec(custom_animation.clone(), &self.default_animation_spec);
+                let animation_to_start = final_override.clone();
 
                 if let Some(animation_to_start) = animation_to_start {
                     let target_backgrounds = self.style.background.clone();
@@ -429,7 +462,6 @@ impl SquooshView {
                         self.style.transform.as_ref().map(Into::into);
                     let to_layout_params = SquooshViewParams::new(
                         Some(*layout_bounds),
-                        // TODO: Use get_view_size and get_view_transform?
                         Some(self.style.node_size),
                         target_xform,
                         Some(target_opacity),
@@ -449,21 +481,13 @@ impl SquooshView {
                         } else {
                             previous_view.layout_params().clone()
                         };
-                    log::trace!(
-                        "Interpolate {:?}@({:?}, {:?}) to {:?}, {:?}. Animation: {:?}",
-                        &self.node_name,
-                        from_layout_params.bounds(),
-                        from_layout_params.view_size(),
-                        to_layout_params.bounds(),
-                        to_layout_params.view_size(),
-                        animation_to_start
-                    );
 
                     let animation = create_transition_animation(
                         now,
                         from_layout_params,
                         to_layout_params,
                         animation_to_start.clone(),
+                        self.node_name.clone(),
                     );
                     self.running_animation.replace(animation);
 
@@ -483,14 +507,10 @@ impl SquooshView {
             let target_stroke = &self.style.stroke;
             let target_shape =
                 if let Drawable::Shape { shape } = &self.drawable { Some(shape) } else { None };
-            let custom_animation = view_customization.get_animation_customization().cloned();
             let target_size = &self.style.node_size;
             let target_transform = self.style.transform.as_ref().map(Into::into);
 
-            let animation_to_start = get_animation_spec(
-                effective_override.clone().or_else(|| custom_animation.clone()),
-                &self.default_animation_spec,
-            );
+            let animation_to_start = final_override.clone();
 
             if let Some(animation_spec) = animation_to_start {
                 // Create the fade-in animation.
@@ -499,17 +519,23 @@ impl SquooshView {
                     now,
                     animation_spec,
                     target_opacity,
+                    target_bounds: Some(*layout_bounds),
                     target_background: Some(backgrounds),
                     target_stroke: Some(target_stroke),
                     target_shape,
                     target_size: Some(target_size),
                     target_transform: target_transform.as_ref(),
+                    node_name: self.node_name.clone(),
                 });
-                self.running_animation.replace(animation);
+                self.running_animation = Some(animation);
+
+                self.should_animate_children = true;
             }
         }
 
         self.update_animations(now);
+
+        (effective_override.clone(), final_override)
     }
 
     /// Adjusts animated parameters according to ongoing animations and any assigned
@@ -538,7 +564,8 @@ impl SquooshView {
 
         // TODO(b/418246702): layout_bounds may contain the results of a resize of this node or
         // a parent container. view_customization can tell if the current node was resized.
-        // At that point, the existing layout_params.bounds() is obsolete and we need to use the new bounds.
+        // At that point, the existing layout_params.bounds() is obsolete and we need to use
+        // the new bounds.
 
         // Update the node's bounds to include the animated value or default
         // to the provided bounds if none.
@@ -655,7 +682,7 @@ impl SquooshView {
             Some(final_opacity),
             Some(out_background),
             Some(out_stroke),
-            out_shape,
+            out_shape.clone(),
         );
 
         // Update the view's animated parameters.
@@ -663,6 +690,12 @@ impl SquooshView {
 
         // Update the view's style to match the current animation state.
         self.style = customized_style;
+
+        if let Some(shape) = out_shape {
+            if matches!(self.drawable, Drawable::Shape { .. }) {
+                self.drawable = Drawable::Shape { shape };
+            }
+        }
     }
 
     /// Recursively updates this view's animation update request from its children.
@@ -812,7 +845,6 @@ impl SquooshView {
     }
 
     /// Applies a style override to the view's current style.
-
     pub fn apply_style_override(&mut self, style_override: StyleOverride) {
         if let Some(layout_override) = style_override.layout {
             if let Some(display) = layout_override.display {
@@ -1005,7 +1037,7 @@ impl SquooshView {
     /// Replaces the content of this view with a clone of the provided variant,
     /// while preserving layout-critical properties (transform, layout style, node size)
     /// and identity (unique_id, node_name) of the original view.
-    pub fn swap_with_variant(&mut self, variant: &SquooshView) {
+    pub fn swap_with_variant(&mut self, variant: &SquooshView, has_parent_component: bool) {
         // 1. Capture properties from self (the "old" view) that must be preserved.
         // We need to preserve the transform because it's relative to the parent,
         // and the variant definition doesn't know about the instance's position.
@@ -1018,17 +1050,10 @@ impl SquooshView {
         // While Figma allows instance overrides for size, we cannot distinguish a manual override
         // from a default value here. To ensure the new variant renders correctly (e.g. adhering to
         // a Fixed size required by the design), we must adopt the variant's size definition.
-        let original_layout = &self.style.layout;
-        let original_display = original_layout.display;
-        let original_position_type = original_layout.position_type;
-        let original_position = original_layout.position.clone();
-        let original_margin = original_layout.margin.clone();
-        let original_flex_grow = original_layout.flex_grow;
-        let original_flex_shrink = original_layout.flex_shrink;
-        let original_flex_basis = original_layout.flex_basis;
-        let original_align_self = original_layout.align_self;
+        let original_layout = self.style.layout.clone();
+        let original_opacity = self.style.opacity;
 
-        // We MUST preserve the unique_id and node_name to maintain identity for animations and state.
+        // We MUST preserve unique_id and node_name to maintain identity for animations and state.
         let original_id = self.unique_id;
         let original_name = self.node_name.clone();
         let original_component_info = self.component_info.clone();
@@ -1039,21 +1064,46 @@ impl SquooshView {
 
         // 3. Restore the preserved extrinsic properties onto the new variant instance.
         self.layout_params.transform = original_transform;
-
-        // Restore extrinsic layout fields from the original instance.
-        self.style.layout.display = original_display;
-        self.style.layout.position_type = original_position_type;
-        self.style.layout.position = original_position;
-        self.style.layout.margin = original_margin;
-        self.style.layout.flex_grow = original_flex_grow;
-        self.style.layout.flex_shrink = original_flex_shrink;
-        self.style.layout.flex_basis = original_flex_basis;
-        self.style.layout.align_self = original_align_self;
+        self.restore_extrinsic_layout(&original_layout);
+        // Preserve the parent variant's style opacity override if this view is nested
+        // within a parent component instance. In Figma/Squoosh, opacity is the primary
+        // non-layout style attribute used by parent variants to control nested visibility.
+        if has_parent_component {
+            self.style.opacity = original_opacity;
+        }
 
         // Ensure the struct field reflects the ID and name.
         self.unique_id = original_id;
         self.node_name = original_name;
-        self.component_info = original_component_info;
+
+        // Merge the component_info overrides
+        // The original instance contains instance overrides that must be preserved.
+        // The variant contains variant-specific interaction timelines (e.g. its
+        // own name) that must also be preserved.
+        let mut merged_component_info = original_component_info.clone();
+        if let Some(ref mut orig_info) = merged_component_info {
+            if let Some(ref variant_info) = self.component_info {
+                for (key, override_val) in &variant_info.overrides_table {
+                    // Variant's timeline takes precedence!
+                    orig_info.overrides_table.insert(key.clone(), override_val.clone());
+                }
+            }
+        } else {
+            merged_component_info = self.component_info.clone();
+        }
+        self.component_info = merged_component_info;
+    }
+
+    /// Restores extrinsic layout fields from the original instance.
+    fn restore_extrinsic_layout(&mut self, original_layout: &crate::drawable::layout::Layout) {
+        self.style.layout.display = original_layout.display;
+        self.style.layout.position_type = original_layout.position_type;
+        self.style.layout.position = original_layout.position.clone();
+        self.style.layout.margin = original_layout.margin.clone();
+        self.style.layout.flex_grow = original_layout.flex_grow;
+        self.style.layout.flex_shrink = original_layout.flex_shrink;
+        self.style.layout.flex_basis = original_layout.flex_basis;
+        self.style.layout.align_self = original_layout.align_self;
     }
 
     /// Sets the unique ID for this view.
@@ -1067,35 +1117,139 @@ impl SquooshView {
     }
 }
 
-/// Resolves which `AnimationSpec` to apply by checking for an override before using a default.
+/// Extracts the `custom_timeline` and an optional Figma-defined `AnimationSpec` for a view.
+/// This checks in the following fallback order:
+/// 1. The local `AnimationOverride` (`result_override`).
+/// 2. The local `default_animation_spec` parameter (from `SquooshView`).
+/// 3. The `SquooshComponentInfo` associated with the current variant name.
+fn extract_animation_data(
+    component_info: Option<&crate::overrides::SquooshComponentInfo>,
+    inherited_spec: &Option<AnimationSpec>,
+    target_variant: &Option<String>,
+) -> (Option<std::sync::Arc<dc_squoosh_animation::PropertyLookup>>, Option<AnimationOverride>) {
+    let mut custom_timeline = None;
+    let mut figma_spec = None;
+
+    if let Some(info) = component_info {
+        let target_name = target_variant.as_ref().unwrap_or(&info.name);
+        let norm_target_name = target_name.rsplit('=').next().unwrap_or(target_name);
+        let overrides_opt = info
+            .overrides_table
+            .get(target_name)
+            .or_else(|| info.overrides_table.get(norm_target_name));
+        if let Some(overrides) = overrides_opt {
+            if let Some(tl) = &overrides.custom_timeline {
+                custom_timeline = Some(tl.clone());
+            }
+            if let Some(spec) = &overrides.animation_override {
+                figma_spec = Some(spec.clone());
+            }
+        } else {
+            for overrides in info.overrides_table.values() {
+                if custom_timeline.is_none() {
+                    if let Some(tl) = &overrides.custom_timeline {
+                        custom_timeline = Some(tl.clone());
+                    }
+                }
+                if figma_spec.is_none() {
+                    if let Some(spec) = &overrides.animation_override {
+                        figma_spec = Some(spec.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if figma_spec.is_none() {
+        if let Some(spec) = inherited_spec {
+            figma_spec = Some(AnimationOverride::Custom(spec.clone()));
+        }
+    }
+
+    if custom_timeline.is_none() {
+        if let Some(spec) = inherited_spec {
+            if let Some(tl) = &spec.custom_timeline {
+                custom_timeline = Some(tl.clone());
+            }
+        }
+    }
+
+    (custom_timeline, figma_spec)
+}
+
+/// Resolves which `AnimationSpec` to apply by checking for overrides and Figma configurations.
 ///
-/// This function establishes a precedence for animation behavior. It first checks the
-/// `animation_override`. If present, it will either apply a custom animation or disable it
-/// entirely. If no override exists, it falls back to the `default_animation`.
+/// This function establishes a precedence for animation behavior:
+/// 1. Custom code-level overrides (`animation_override`).
+/// 2. Figma-defined specifications (`figma_spec`).
+/// 3. Standard default animations (`default_animation`).
 ///
 /// # Arguments
 ///
 /// * `animation_override`: An optional value to either force a specific animation (`Custom`)
-///   or explicitly disable it (`DisableAnimation`).
-/// * `default_animation`: The animation to apply if no override is provided.
+///   or explicitly disable it (`DisableAnimation`). Takes precedence over all others.
+/// * `default_animation`: The standard animation to apply if no other specifications are provided.
+/// * `figma_spec`: An optional animation specification extracted from Figma component data.
+///   Takes precedence over the `default_animation`.
 ///
 /// # Returns
 ///
 /// An `Option<AnimationSpec>` containing the animation to use. A `None` value signifies
 /// that no animation should occur, either because it was disabled or no default was available.
+#[allow(clippy::too_many_arguments)]
 pub fn get_animation_spec(
-    animation_override: Option<AnimationOverride>,
+    animation_override: Option<&AnimationOverride>,
+    figma_spec: Option<&AnimationOverride>,
     default_animation: &Option<AnimationSpec>,
+    _node_name: &str,
+    custom_timeline: Option<std::sync::Arc<dc_squoosh_animation::PropertyLookup>>,
+    from_variant: Option<&String>,
+    to_variant: Option<&String>,
 ) -> Option<AnimationSpec> {
-    match animation_override {
-        Some(AnimationOverride::Custom(spec)) => Some(spec),
-        Some(AnimationOverride::DisableAnimation) => None,
-        None => {
-            // TODO(b/431281126): return a spec from the figma squoosh plugin
-            // No animation was specified for this node. Try using the given default.
-            default_animation.clone()
+    let mut explicit_name = None;
+    let mut direct_spec = None;
+
+    if let Some(over) = animation_override {
+        match over {
+            AnimationOverride::DisableAnimation => return None,
+            AnimationOverride::Custom(spec) => direct_spec = Some(Some(spec.clone())),
+            AnimationOverride::Matrix(matrix) => {
+                direct_spec = Some(SquooshVariantRepository::resolve_transition_spec(
+                    matrix,
+                    from_variant.map(|s| s.as_str()),
+                    to_variant.map(|s| s.as_str()),
+                    None,
+                ));
+            }
+            AnimationOverride::PlayNamed(name) => explicit_name = Some(name.as_ref()),
         }
     }
+
+    let mut final_spec = if let Some(spec) = direct_spec {
+        spec
+    } else {
+        match figma_spec {
+            Some(AnimationOverride::Matrix(matrix)) => {
+                SquooshVariantRepository::resolve_transition_spec(
+                    matrix,
+                    from_variant.map(|s| s.as_str()),
+                    to_variant.map(|s| s.as_str()),
+                    explicit_name,
+                )
+            }
+            Some(AnimationOverride::Custom(spec)) => Some(spec.clone()),
+            Some(AnimationOverride::DisableAnimation) => None,
+            _ => default_animation.clone(),
+        }
+    };
+
+    if let Some(spec) = &mut final_spec {
+        if spec.custom_timeline.is_none() {
+            spec.custom_timeline = custom_timeline;
+        }
+    }
+
+    final_spec
 }
 
 #[cfg(test)]
@@ -1177,12 +1331,20 @@ mod tests {
         let custom_animation = Some(AnimationOverride::Custom(custom_spec.clone()));
 
         assert_eq!(
-            get_animation_spec(custom_animation.clone(), &Some(default_spec.clone())),
+            get_animation_spec(
+                custom_animation.as_ref(),
+                None,
+                &Some(default_spec.clone()),
+                "test",
+                None,
+                None,
+                None
+            ),
             Some(custom_spec.clone()),
             "Custom spec should be used over default spec"
         );
         assert_eq!(
-            get_animation_spec(custom_animation, &None),
+            get_animation_spec(custom_animation.as_ref(), None, &None, "test", None, None, None),
             Some(custom_spec),
             "Custom spec should be used when no default"
         );
@@ -1194,7 +1356,15 @@ mod tests {
         let default_spec = create_custom_spec(200);
 
         assert_eq!(
-            get_animation_spec(custom_disabled.clone(), &Some(default_spec)),
+            get_animation_spec(
+                custom_disabled.as_ref(),
+                None,
+                &Some(default_spec),
+                "test",
+                None,
+                None,
+                None
+            ),
             None,
             "A disable animation request should take precedence"
         );
@@ -1205,14 +1375,84 @@ mod tests {
         let custom_disabled = Some(AnimationOverride::DisableAnimation);
 
         assert_eq!(
-            get_animation_spec(custom_disabled.clone(), &None),
+            get_animation_spec(custom_disabled.as_ref(), None, &None, "test", None, None, None),
             None,
             "Should be None when custom and default are disabled"
         );
         assert_eq!(
-            get_animation_spec(None, &None),
+            get_animation_spec(None, None, &None, "test", None, None, None),
             None,
             "Should be None when no custom and default is disabled"
+        );
+    }
+
+    #[test]
+    fn test_get_animation_spec_figma_spec_takes_precedence_over_default() {
+        let default_spec = create_custom_spec(200);
+        let figma_spec = create_custom_spec(500);
+        let figma_override = AnimationOverride::Custom(figma_spec.clone());
+
+        assert_eq!(
+            get_animation_spec(
+                None,
+                Some(&figma_override),
+                &Some(default_spec.clone()),
+                "test",
+                None,
+                None,
+                None
+            ),
+            Some(figma_spec.clone()),
+            "Figma spec should override the system-wide default spec when no custom override is present"
+        );
+    }
+
+    #[test]
+    fn test_get_animation_spec_custom_takes_precedence_over_figma() {
+        let custom_spec = create_custom_spec(100);
+        let default_spec = create_custom_spec(200);
+        let figma_spec = create_custom_spec(500);
+        let custom_override = AnimationOverride::Custom(custom_spec.clone());
+        let figma_override = AnimationOverride::Custom(figma_spec.clone());
+
+        assert_eq!(
+            get_animation_spec(
+                Some(&custom_override),
+                Some(&figma_override),
+                &Some(default_spec),
+                "test",
+                None,
+                None,
+                None
+            ),
+            Some(custom_spec),
+            "Developer custom spec should override Figma spec"
+        );
+    }
+
+    #[test]
+    fn test_get_animation_spec_fallback_cascade_instant_swap() {
+        use customizations::AnimationMatrix;
+
+        let matrix = AnimationMatrix::new(vec![]);
+        let from_variant = "FromState".to_string();
+        let to_variant = "ToState".to_string();
+
+        let matrix_override = AnimationOverride::Matrix(matrix);
+
+        let resolved = get_animation_spec(
+            Some(&matrix_override),
+            None,
+            &None,
+            "test_node",
+            None,
+            Some(&from_variant),
+            Some(&to_variant),
+        );
+
+        assert_eq!(
+            resolved, None,
+            "When no animation key exists in matrix, get_animation_spec must safely return None (triggering instant swap) without panicking"
         );
     }
 
@@ -1249,7 +1489,7 @@ mod tests {
             .build();
 
         // Swap
-        instance.swap_with_variant(&variant);
+        instance.swap_with_variant(&variant, false);
 
         // Assertions:
         // 1. Extrinsic should be preserved from Instance
@@ -1287,7 +1527,7 @@ mod tests {
         assert_eq!(instance.style.overflow, StyleOverflow::Visible);
 
         // Perform swap
-        instance.swap_with_variant(&variant);
+        instance.swap_with_variant(&variant, false);
 
         // After swap, overflow should be Hidden (from variant)
         assert_eq!(instance.style.overflow, StyleOverflow::Hidden);
@@ -1318,7 +1558,7 @@ mod tests {
 
         // 2. Create an instance and swap it with the variant.
         let mut instance = SquooshViewBuilder::new().build();
-        instance.swap_with_variant(&variant);
+        instance.swap_with_variant(&variant, false);
         assert_eq!(instance.style.overflow, StyleOverflow::Hidden);
 
         // 3. Simulate an instance override where overflow is VISIBLE (the Figma default).
@@ -1336,6 +1576,172 @@ mod tests {
             StyleOverflow::Hidden,
             "Variant's Hidden overflow should not be overwritten by instance's default Visible \
                      override"
+        );
+    }
+
+    #[test]
+    fn test_animate_changes_extracts_custom_timeline_from_component_info() {
+        use crate::drawable::bounds::Rect;
+        use crate::overrides::{SquooshComponentInfo, SquooshComponentOverrides};
+        use std::collections::HashMap;
+
+        // Create a custom timeline for opacity: 0.0 -> 0.2, 1.0 -> 0.8
+        let mut custom_keyframe_data = HashMap::new();
+        let json_payload = r#"{"targetEasing":"Linear","keyframes":[{"fraction":0.0,"value":0.2,"easing":"Linear"},{"fraction":1.0,"value":0.8,"easing":"Linear"}]}"#;
+        custom_keyframe_data.insert("Scene-opacity".to_string(), json_payload.to_string());
+
+        let parsed_timeline = std::sync::Arc::new(
+            dc_squoosh_parser::PropertyLookup::from_map(&custom_keyframe_data).into_inner(),
+        );
+
+        let mut overrides_table = HashMap::new();
+        let overrides = SquooshComponentOverrides {
+            custom_timeline: Some(parsed_timeline),
+            ..Default::default()
+        };
+        overrides_table.insert("closed".to_string(), overrides);
+
+        let component_info = SquooshComponentInfo {
+            id: "1:1".to_string(),
+            name: "closed".to_string(),
+            component_set_name: "SceneGroup".to_string(),
+            overrides_table,
+        };
+
+        let anim_spec = customizations::AnimationSpec {
+            initial_delay: None,
+            animation: harry_animation::animations::Animations::Smooth(SmoothAnimation::new(
+                std::time::Duration::from_millis(100),
+                harry_animation::api::RepeatType::NoRepeat,
+                harry_animation::smooth_animation::Easing::linear(),
+            )),
+            interrupt_type: None,
+            custom_timeline: None,
+        };
+
+        // Create the current view with the new variant
+        let mut current_view = SquooshViewBuilder::new()
+            .node_name("Scene".to_string())
+            .variant(Some("closed".to_string()))
+            .component_info(Some(component_info))
+            .default_animation_spec(Some(anim_spec))
+            .build();
+        current_view.style.opacity = 1.0;
+
+        // Create the previous view with a different variant
+        let mut prev_view = SquooshViewBuilder::new()
+            .node_name("Scene".to_string())
+            .variant(Some("open".to_string()))
+            .build();
+        prev_view.style.opacity = 0.0;
+        prev_view.layout_params.opacity = Some(0.0);
+
+        let now = Instant::now();
+        let layout_bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+
+        // Animate changes (this should extract the custom timeline and create an animation)
+        let mut prev_opt = Some(&mut prev_view);
+        current_view.animate_changes(
+            now,
+            &mut prev_opt,
+            false,
+            None::<&customizations::render_customizations::RenderCustomizationCollection>,
+            &layout_bounds,
+            &None,
+            &None,
+        );
+
+        // Since the timeline says at 0.0 the opacity is 0.2, evaluate it at `now + 1ms`
+        current_view.update_animations(now + std::time::Duration::from_millis(1));
+        current_view.apply_customization(
+            None::<&customizations::render_customizations::RenderCustomizationCollection>,
+            1.0,
+            &layout_bounds,
+        );
+
+        // At t > 0, opacity should be near 0.2 as per the custom timeline.
+        assert!(
+            current_view.style.opacity > 0.19 && current_view.style.opacity < 0.21,
+            "Opacity should match custom timeline at t>0, but got: {}",
+            current_view.style.opacity
+        );
+    }
+    #[test]
+    fn test_animate_changes_new_view_uses_inherited_spec_to_create_fade_in() {
+        let now = Instant::now();
+        let layout_bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+
+        let inherited_spec = create_custom_spec(500); // 500ms duration
+
+        let mut current_view = SquooshViewBuilder::new().node_name("TestNode".to_string()).build();
+        current_view.style.opacity = 1.0;
+
+        let mut prev_opt = None;
+        current_view.animate_changes(
+            now,
+            &mut prev_opt,
+            true, // animate_all_changes
+            None::<&customizations::render_customizations::RenderCustomizationCollection>,
+            &layout_bounds,
+            &None,
+            &Some(inherited_spec),
+        );
+
+        assert!(
+            current_view.running_animation.is_some(),
+            "Animation should have been created using inherited_spec"
+        );
+
+        current_view.update_animations(now + std::time::Duration::from_millis(250));
+        current_view.apply_customization(
+            None::<&customizations::render_customizations::RenderCustomizationCollection>,
+            1.0,
+            &layout_bounds,
+        );
+
+        let opacity = current_view.style.opacity;
+        assert!(
+            opacity > 0.49 && opacity < 0.51,
+            "Opacity should be 0.5 at halfway point, but got: {}",
+            opacity
+        );
+    }
+
+    #[test]
+    fn test_animate_changes_fade_in_dynamically_tracks_layout_bounds() {
+        let now = Instant::now();
+        let initial_bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let resized_bounds = Rect::new(0.0, 0.0, 250.0, 250.0);
+
+        let inherited_spec = create_custom_spec(500);
+
+        let mut current_view = SquooshViewBuilder::new().node_name("TestNode".to_string()).build();
+        current_view.style.opacity = 1.0;
+
+        let mut prev_opt = None;
+        current_view.animate_changes(
+            now,
+            &mut prev_opt,
+            true,
+            None::<&customizations::render_customizations::RenderCustomizationCollection>,
+            &initial_bounds,
+            &None,
+            &Some(inherited_spec),
+        );
+
+        assert!(current_view.running_animation.is_some());
+
+        current_view.update_animations(now + Duration::from_millis(250));
+        current_view.apply_customization(
+            None::<&customizations::render_customizations::RenderCustomizationCollection>,
+            1.0,
+            &resized_bounds,
+        );
+
+        assert_eq!(
+            current_view.layout_params.bounds(),
+            Some(&resized_bounds),
+            "Fade-in animation without custom bounds timeline should dynamically track resized container bounds (TODO(b/418246702))"
         );
     }
 }

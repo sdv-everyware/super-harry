@@ -43,7 +43,7 @@ pub struct FakeNonBlockingApi<PlatformPlaybackMetadata> {
     _platform_playback_metadata: PhantomData<PlatformPlaybackMetadata>,
 }
 
-impl<PlatformPlaybackMetadata: PlaybackMetadata + Debug>
+impl<PlatformPlaybackMetadata: PlaybackMetadata + Debug + Send + Sync>
     FakeNonBlockingApi<PlatformPlaybackMetadata>
 {
     pub fn new(config: FakeApiConfig) -> Self {

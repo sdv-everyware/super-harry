@@ -55,12 +55,13 @@ pub struct RenderModel {
 }
 impl RenderModel {
     pub(crate) fn new_collection(
-        resource: impl Read,
+        mut resource: impl Read,
         gl: &mut GlShadow,
         shaders: &mut HashMap<u64, GlShader>,
-    ) -> bincode::Result<Vec<RenderModel>> {
+    ) -> Result<Vec<RenderModel>, bincode::error::DecodeError> {
         // Load our model collection
-        let model_collection: model::ModelCollection = bincode::deserialize_from(resource)?;
+        let model_collection: model::ModelCollection =
+            bincode::serde::decode_from_std_read(&mut resource, bincode::config::legacy())?;
 
         // This operation shows correct data for all toolchains
         // for vertex in model_collection.vertices.iter() {

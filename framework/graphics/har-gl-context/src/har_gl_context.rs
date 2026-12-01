@@ -18,7 +18,8 @@ use crate::har_gl_error::HarGlError;
 use crate::har_gl_metrics::HarGlStats;
 use har_platform_api::graphics::GLContext;
 use har_platform_api::graphics::HarDirectRenderingContextId;
-use har_platform_api::graphics::HarPbufferSurfaceContextId;
+use har_platform_api::graphics::HarSurfacelessContextId;
+use har_platform_api::graphics::HarWindowContextId;
 
 /// Trait for HAR-specific GL context operations, extending the base GLContext.
 pub trait HarGlContext: GLContext {
@@ -44,8 +45,10 @@ pub trait HarGlContext: GLContext {
 pub enum HarGlContextId {
     /// Direct rendering context.
     DirectRendering(HarDirectRenderingContextId),
-    /// Pbuffer context.
-    Pbuffer(HarPbufferSurfaceContextId),
+    /// Surfaceless context.
+    Surfaceless(HarSurfacelessContextId),
+    /// Window surface context.
+    Window(HarWindowContextId),
 }
 
 #[cfg(test)]
@@ -109,10 +112,10 @@ mod tests {
     #[allow(deprecated)]
     fn test_har_gl_context_id_variants() {
         let direct_id = HarDirectRenderingContextId {
-            interface_type: None,
+            path: "".to_string(),
+            connector_interface: None,
             interface_id: None,
             edid_hash: None,
-            path: "".to_string(),
             color_format: None,
             samples: None,
             width: None,
@@ -124,25 +127,25 @@ mod tests {
         };
         let ctx_id_direct = HarGlContextId::DirectRendering(direct_id.clone());
 
-        let pbuffer_id = HarPbufferSurfaceContextId { unique_id: None, width: 100, height: 100 };
-        let ctx_id_pbuffer = HarGlContextId::Pbuffer(pbuffer_id.clone());
+        let surfaceless_id = HarSurfacelessContextId { unique_id: None, width: 100, height: 100 };
+        let ctx_id_surfaceless = HarGlContextId::Surfaceless(surfaceless_id.clone());
 
         match ctx_id_direct {
             HarGlContextId::DirectRendering(id) => assert_eq!(id.width, direct_id.width),
             _ => panic!("Expected DirectRendering variant"),
         }
 
-        match ctx_id_pbuffer {
-            HarGlContextId::Pbuffer(id) => assert_eq!(id.width, pbuffer_id.width),
-            _ => panic!("Expected Pbuffer variant"),
+        match ctx_id_surfaceless {
+            HarGlContextId::Surfaceless(id) => assert_eq!(id.width, surfaceless_id.width),
+            _ => panic!("Expected Surfaceless variant"),
         }
     }
 
     #[test]
     fn test_har_gl_context_id_traits() {
-        let pbuffer_id = HarPbufferSurfaceContextId { unique_id: None, width: 100, height: 100 };
-        let ctx1 = HarGlContextId::Pbuffer(pbuffer_id.clone());
-        let ctx2 = HarGlContextId::Pbuffer(pbuffer_id.clone());
+        let surfaceless_id = HarSurfacelessContextId { unique_id: None, width: 100, height: 100 };
+        let ctx1 = HarGlContextId::Surfaceless(surfaceless_id.clone());
+        let ctx2 = HarGlContextId::Surfaceless(surfaceless_id.clone());
 
         // Test Clone and Eq
         assert_eq!(ctx1, ctx2);

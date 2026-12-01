@@ -16,9 +16,7 @@
 
 package com.android.car.displaysafety.camera;
 
-import androidx.annotation.NonNull;
 
-import android.os.RemoteException;
 
 import io.grpc.ManagedChannel;
 import io.grpc.StatusException;
@@ -27,16 +25,16 @@ import io.grpc.StatusException;
  * Abstracts SDV connection manager.
  */
 public interface SdvConnectionManager {
-    final static class ChannelInfo {
+    final class ChannelInfo {
         public String host;
         public int port;
     }
 
-    public boolean initSdvComms(byte[] identityKey, String packageName, String appName);
+    boolean initSdvComms(byte[] identityKey, String packageName, String appName);
 
-    public String getVersionString();
+    String getVersionString();
 
-    public ManagedChannel obtainManagedChannel(
+    ManagedChannel obtainManagedChannel(
             String sdvName, String packageName, String bundleName, String unitName)
             throws StatusException;
 }

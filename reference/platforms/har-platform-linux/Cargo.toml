@@ -19,7 +19,7 @@ edition = "2021"
 
 [features]
 default = ["windowed"]
-windowed = ["dep:glutin", "dep:winit", "dep:glutin-winit", "dep:raw-window-handle", "dep:glob"]
+windowed = ["dep:glob"]
 headless = []
 platform-test-support = [ "har-platform-api/platform-test-support", "dep:lazy_static" ]
 memory-profile = [ "memory-stats" ]
@@ -31,23 +31,27 @@ external-image = { workspace = true }
 har-gl-context = { workspace = true }
 har-platform-api = { workspace = true }
 har_monitoring = { workspace = true }
+har-graphics-types = { workspace = true }
 har-types = { workspace = true }
 impeller-renderer = { workspace = true }
 lazy_static = { workspace = true, optional = true }
 log = { workspace = true }
 serde_json = { workspace = true }
+squoosh = { workspace = true }
 tinyalsa-audio = { workspace = true }
 vehicle-data-scripts = { workspace = true }
-
-glutin = { workspace = true, default-features = false, features = ["x11", "wayland", "egl"], optional = true }
-winit = { workspace = true, default-features = false, features = ["x11", "wayland", "mint"], optional = true }
-glutin-winit = { workspace = true, features = ["x11", "wayland", "egl"], default-features = false, optional = true }
-raw-window-handle = { workspace = true, optional = true }
 chrono = { workspace = true }
+x11rb = "0.13"
+khronos-egl = { workspace = true }
 
 v4l2r = "0.0.7"
 nix = "0.29.0"
 glam.workspace = true
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
+wayland-egl = { workspace = true }
+wayland-cursor = { workspace = true }
+zbus = { workspace = true }
 
 #linux - headless and offscreen rendering.
 glob = { workspace = true, default-features = false, optional = true }

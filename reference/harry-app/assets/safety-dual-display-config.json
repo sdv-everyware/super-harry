@@ -1,5 +1,5 @@
 {
-  "document_id": "CuF1b1eAIukB6YszX6B5OZ",
+  "document_id": "cluster_main.dcf",
   "documents" : [
     {
     "root_node_id" : "#Stage",
@@ -27,13 +27,13 @@
   ,
   "displays": [
     {
-      "document_id": "CuF1b1eAIukB6YszX6B5OZ",
+      "document_id": "cluster_main.dcf",
       "id": 0,
       "width": 1920,
       "height": 720
     },
     {
-      "document_id": "CuF1b1eAIukB6YszX6B5OZ",
+      "document_id": "cluster_main.dcf",
       "id": 1,
       "width": 1920,
       "height": 720

@@ -18,7 +18,16 @@ import re
 import sys
 from enum import Enum
 from datetime import datetime
-from constants import SDV_MEDIA_INDEX, SDV_IVI_INDEX, DEFAULT_LOCAL_BUILD_DIR, MODES
+from constants import (
+    SDV_MEDIA_INDEX,
+    SDV_IVI_INDEX,
+    DEFAULT_LOCAL_BUILD_DIR,
+    MODES,
+    HBK_INSTANCE1,
+    HBK_INSTANCE2,
+    HBK_INSTANCE3,
+    FACTORY_TRUST,
+)
 
 
 class BuildType(Enum):
@@ -26,9 +35,24 @@ class BuildType(Enum):
     LOCAL_BUILD_DIR = 2
     DEFAULT_LOCAL_BUILD_DIR = 3
     INVALID = 4
+    NONE = 5
 
 
 def get_build_type(arg_value: str | None) -> BuildType:
+    """Deduces the BuildType from the provided command-line argument.
+
+    Args:
+        arg_value: The argument value provided for the build (e.g., '123', '/path/to/build', or None).
+
+    Returns:
+        BuildType.NONE if the argument was omitted (None).
+        BuildType.DEFAULT_LOCAL_BUILD_DIR if the argument was passed without a value (empty string).
+        BuildType.AB_BUILD_ID if the argument matches an Android Build ID.
+        BuildType.LOCAL_BUILD_DIR if the argument matches an existing local path.
+        BuildType.INVALID otherwise.
+    """
+    if arg_value is None:
+        return BuildType.NONE
     if not arg_value:
         return BuildType.DEFAULT_LOCAL_BUILD_DIR
 
@@ -128,27 +152,37 @@ def update_instance_config(
     instance_index: int,
     ab_target: str,
     local_build_default: str,
+    host_tools: str | None = None,
 ) -> None:
     """Updates the configuration for a single CVD instance based on build type.
 
     Args:
         config: The loaded configuration dictionary.
         build_type: The BuildType (AB_BUILD_ID or LOCAL_BUILD_DIR) for this instance.
-        build_val: The build value provided for the build (e.g., '123, 'P123' or '/path/to/build').
+        build_val: The build value provided for the build (e.g., '123', 'P123' or '/path/to/build').
         repo_root_path: The resolved ANDROID_BUILD_TOP path, or None if not applicable.
         instance_index: The index of the instance in the config['instances'] list (0 for media, 1 for IVI).
         ab_target: The target path for the @ab/ build.
         local_build_default: The default for the local build path.
+        host_tools: Optional explicit path for host tools directory.
     """
     if build_type == BuildType.AB_BUILD_ID:
         config["instances"][instance_index]["disk"][
             "default_build"
         ] = f"@ab/{build_val}/{ab_target}"
     elif build_type == BuildType.LOCAL_BUILD_DIR:
-        config["common"]["host_package"] = f"{build_val}"
+        if not host_tools:
+            if "/target/product/" in build_val:
+                out_dir_path = build_val.split("/target/product/")[0]
+                config["common"]["host_package"] = os.path.join(
+                    out_dir_path, "host", "linux-x86"
+                )
+            else:
+                config["common"]["host_package"] = f"{build_val}"
         config["instances"][instance_index]["disk"]["default_build"] = f"{build_val}"
     elif build_type == BuildType.DEFAULT_LOCAL_BUILD_DIR:
-        config["common"]["host_package"] = f"{repo_root_path}/out/host/linux-x86"
+        if not host_tools:
+            config["common"]["host_package"] = f"{repo_root_path}/out/host/linux-x86"
         config["instances"][instance_index]["disk"][
             "default_build"
         ] = f"{repo_root_path}/{local_build_default}"
@@ -157,6 +191,47 @@ def update_instance_config(
         # adding "else" as a safeguard
         print(f"Error: Local build path not resolved for instance {instance_index}.")
         sys.exit(1)
+
+
+def get_extra_bootconfig_args(
+    instance_name: str,
+    virt_address: int,
+    boot_mode: str,
+    enable_mode_test_harness: bool = False,
+    enable_mode_dev: bool = False,
+) -> str:
+    """Constructs the extra_bootconfig_args string for an instance."""
+    args = [
+        f"androidboot.sdv.instance_name={instance_name}",
+        f"androidboot.virt.address={virt_address}",
+        f"androidboot.sdv.boot_mode={boot_mode}",
+    ]
+    if instance_name == "instance1":
+        if enable_mode_test_harness:
+            args.append("androidboot.sdv.harplatform.test_harness=1")
+        if enable_mode_dev:
+            args.append("androidboot.sdv.har.enable_harry_rw_data=true")
+
+    if boot_mode == "locked":
+        args.append("androidboot.sdv.preprovisioned_vvmtruststore=etc")
+        args.append(
+            f"androidboot.sdv.init_open_dice.sample_file=dice_handover_{instance_name}"
+        )
+
+        hbk = ""
+        if instance_name == "instance1":
+            hbk = HBK_INSTANCE1
+        elif instance_name == "instance2":
+            hbk = HBK_INSTANCE2
+        elif instance_name == "instance3":
+            hbk = HBK_INSTANCE3
+
+        if hbk:
+            args.append(f"androidboot.sdv.keymint.rpc.hbk={hbk}")
+        args.append(f"androidboot.sdv.vvmfactorytrust={FACTORY_TRUST}")
+        args.append("androidboot.sdv.ignore_avb_state=true")
+
+    return " ".join(args)
 
 
 def gen_config(
@@ -190,11 +265,33 @@ def gen_config(
     # Determine ANDROID_BUILD_TOP for local build validation and path resolution.
     repo_root_path = os.environ.get("ANDROID_BUILD_TOP")
 
+    # If neither build was explicitly specified, default both to local build directory
+    # to support launching both VMs from local build outputs.
+    if sdv_ivi_build_type == BuildType.NONE and sdv_media_build_type == BuildType.NONE:
+        sdv_ivi_build_type = BuildType.DEFAULT_LOCAL_BUILD_DIR
+        sdv_media_build_type = BuildType.DEFAULT_LOCAL_BUILD_DIR
+
     # Validate the build environment, ensuring necessary paths are set.
     validate_build_environment(sdv_ivi_build_type, sdv_media_build_type, repo_root_path)
 
     # Load the JSON content into a mutable dictionary.
     config = json.loads(json_content_str)
+
+    # Update bootconfig for both instances based on requested boot mode.
+    boot_mode = getattr(args, "boot_mode", "unlocked")
+    enable_mode_test_harness = getattr(args, "enable_mode_test_harness", False) is True
+    enable_mode_dev = getattr(args, "enable_mode_dev", False) is True
+    for instance in config.get("instances", []):
+        if "boot" not in instance:
+            instance["boot"] = {}
+        if instance["name"] == "vm0":
+            instance["boot"]["extra_bootconfig_args"] = get_extra_bootconfig_args(
+                "instance1", 3, boot_mode, enable_mode_test_harness, enable_mode_dev
+            )
+        elif instance["name"] == "vm1":
+            instance["boot"]["extra_bootconfig_args"] = get_extra_bootconfig_args(
+                "instance2", 4, boot_mode
+            )
 
     # Select defaults based on the operation mode (launch/CVD vs flash/hardware).
     mode_config = MODES.get(mode.upper(), MODES["LAUNCH"])
@@ -223,27 +320,52 @@ def gen_config(
         else f"{DEFAULT_LOCAL_BUILD_DIR}/{mode_config['SDV_IVI']['LOCAL_TARGET']}"
     )
 
-    # Update configuration for Media instance (vm0)
-    update_instance_config(
-        config,
-        sdv_media_build_type,
-        args.sdv_media_build,
-        repo_root_path,
-        SDV_MEDIA_INDEX,
-        media_ab_target,
-        media_local_build_default,
-    )
+    # Extract optional host tools argument if provided.
+    host_tools = getattr(args, "host_tools", None)
 
-    # Update configuration for IVI instance (vm1)
-    update_instance_config(
-        config,
-        sdv_ivi_build_type,
-        args.sdv_ivi_build,
-        repo_root_path,
-        SDV_IVI_INDEX,
-        ivi_ab_target,
-        ivi_local_build_default,
-    )
+    # Update configuration for Media instance (vm0) only if Media build is provided.
+    if sdv_media_build_type != BuildType.NONE:
+        update_instance_config(
+            config,
+            sdv_media_build_type,
+            args.sdv_media_build,
+            repo_root_path,
+            SDV_MEDIA_INDEX,
+            media_ab_target,
+            media_local_build_default,
+            host_tools,
+        )
+
+    # Update configuration for IVI instance (vm1) only if IVI build is provided.
+    if sdv_ivi_build_type != BuildType.NONE:
+        update_instance_config(
+            config,
+            sdv_ivi_build_type,
+            args.sdv_ivi_build,
+            repo_root_path,
+            SDV_IVI_INDEX,
+            ivi_ab_target,
+            ivi_local_build_default,
+            host_tools,
+        )
+
+    # If host tools argument was explicitly provided, ensure it populates host_package
+    if host_tools and "common" in config:
+        config["common"]["host_package"] = host_tools
+
+    # Dynamically prune unrequested VM instances from the multi-cvd configuration
+    # to support single VM launch environments.
+    if sdv_ivi_build_type == BuildType.NONE:
+        del config["instances"][SDV_IVI_INDEX]
+    elif sdv_media_build_type == BuildType.NONE:
+        del config["instances"][SDV_MEDIA_INDEX]
+        if (
+            "graphics" in config["instances"][0]
+            and "displays" in config["instances"][0]["graphics"]
+        ):
+            for display in config["instances"][0]["graphics"]["displays"]:
+                if "overlays" in display:
+                    del display["overlays"]
 
     # If both build args are numerical, remove the "common" section.
     if (

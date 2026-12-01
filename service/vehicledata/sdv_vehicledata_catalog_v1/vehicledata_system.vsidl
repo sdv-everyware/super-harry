@@ -12,10 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-package: "com.sdv.google.display_safety"
+package: "com.google.sdv.display_safety"
 
 sdv_service_bundle {
     name: "HarSdvVehicleDataPublisher"
+
+    publisher {
+        type: "RangeRemaining"
+        topic: "range-remaining"
+        capacity: 10
+    }
+
 
     publisher {
         type: "TirePressure"
@@ -58,6 +65,8 @@ sdv_service_bundle {
         topic: "max-speed-displayed"
         topic: "speed-limit-displayed"
         topic: "emergency-light"
+        topic: "open-doors"
+        topic: "open-trunk"
         capacity: 10
     }
 
@@ -77,6 +86,12 @@ sdv_service_bundle {
 
 sdv_service_bundle {
     name: "HarSdvServiceBundle"
+
+    subscriber {
+        type: "RangeRemaining"
+        topic: "range-remaining"
+    }
+
 
     server {
         interface: "DriverUIService"
@@ -123,6 +138,8 @@ sdv_service_bundle {
         topic: "max-speed-displayed"
         topic: "speed-limit-displayed"
         topic: "emergency-light"
+        topic: "open-doors"
+        topic: "open-trunk"
     }
 
     subscriber {

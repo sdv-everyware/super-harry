@@ -20,8 +20,11 @@ package {
 rust_defaults {
     name: "libharry_app_utils_defaults",
     crate_name: "harry_app_utils",
-    srcs: ["src/lib.rs"],
-    vendor_available: true,
+    srcs: [
+        "src/lib.rs",
+        ":harry_inter_bold_font_rs",
+    ],
+    product_available: true,
     rustlibs: [
         "libdc_bundle",
         "libdisplay_list",

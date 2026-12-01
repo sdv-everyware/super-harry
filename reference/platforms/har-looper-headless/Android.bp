@@ -55,7 +55,7 @@ rust_library {
         "//apex_available:anyapex",
     ],
     vendor: false,
-    vendor_available: true,
+    product_available: true,
     min_sdk_version: "29",
     arch: {
         riscv64: {

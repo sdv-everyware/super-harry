@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use gl::types::GLuint;
@@ -75,6 +75,11 @@ pub struct SharedSurface {
 }
 
 impl SharedSurface {
+    /// Returns the EGLImage associated with this surface.
+    pub fn as_egl_image(&self) -> khronos_egl::Image {
+        self.image
+    }
+
     /// Returns the width of this surface.
     pub fn width(&self) -> usize {
         self.width
@@ -113,16 +118,55 @@ impl Default for SharedSurface {
 // # Safety: EGLImages are not thread-specific and are safe to use across threads.
 unsafe impl Send for SharedSurface {}
 
+/// An RAII guard that captures the current EGL context state upon creation
+/// and restores it when dropped.
+struct ContextGuard {
+    prev_display: Option<khronos_egl::Display>,
+    prev_context: Option<khronos_egl::Context>,
+    prev_draw: Option<khronos_egl::Surface>,
+    prev_read: Option<khronos_egl::Surface>,
+    fallback_display: khronos_egl::Display,
+}
+
+impl ContextGuard {
+    /// Creates a new guard, capturing the thread's current EGL state.
+    ///
+    /// If no EGL context is current when the guard is dropped, it will use
+    /// `fallback_display` to clear the thread's EGL state.
+    fn new(fallback_display: khronos_egl::Display) -> Self {
+        Self {
+            prev_display: EGL.get_current_display(),
+            prev_context: EGL.get_current_context(),
+            prev_draw: EGL.get_current_surface(khronos_egl::DRAW),
+            prev_read: EGL.get_current_surface(khronos_egl::READ),
+            fallback_display,
+        }
+    }
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        if let Some(prev_disp) = self.prev_display {
+            let _ = EGL.make_current(prev_disp, self.prev_draw, self.prev_read, self.prev_context);
+        } else {
+            let _ = EGL.make_current(self.fallback_display, None, None, None);
+        }
+    }
+}
+
 /// A pool of OpenGL ES rendering surfaces that can be shared among rendering contexts.
 pub struct SurfacePool {
     /// EGL Display used to create and manage shared surfaces.
     display: Arc<Display>,
 
+    /// The EGL Context used to allocate surfaces.
+    context: khronos_egl::Context,
+
     /// Queue of surfaces available to be used for rendering.
     surface_queue: VecDeque<LocalSurface>,
 
     /// Surfaces that are currently shared to other threads.
-    shared_local_surfaces: VecDeque<LocalSurface>,
+    shared_local_surfaces: HashMap<khronos_egl::Image, LocalSurface>,
 
     /// Requested width of each surface.
     width: usize,
@@ -135,41 +179,43 @@ impl SurfacePool {
     /// Creates a new SurfacePool with the given number of surfaces at the given dimensions.
     pub fn new(
         display: Arc<Display>,
-        context: &khronos_egl::Context,
+        context: khronos_egl::Context,
         width: usize,
         height: usize,
         count: usize,
     ) -> Result<SurfacePool, HarGlError> {
         let mut pool = SurfacePool {
             display,
+            context,
             surface_queue: VecDeque::new(),
-            shared_local_surfaces: VecDeque::new(),
+            shared_local_surfaces: HashMap::new(),
             width,
             height,
         };
-        pool.create_surfaces(context, width, height, count)?;
+        pool.create_surfaces(width, height, count)?;
         Ok(pool)
     }
 
-    /// Creates `count` surfaces of size `width` x `height` identified by `tag`.
+    /// Creates `count` surfaces of size `width` x `height`.
     ///
     /// The surfaces will be generated and placed in the internal surface queue.
     fn create_surfaces(
         &mut self,
-        context: &khronos_egl::Context,
         width: usize,
         height: usize,
         count: usize,
     ) -> Result<(), HarGlError> {
-        EGL.make_current(self.display.as_egl_display(), None, None, Some(*context))?;
+        let _guard = ContextGuard::new(self.display.as_egl_display());
+
+        EGL.make_current(self.display.as_egl_display(), None, None, Some(self.context))?;
 
         log::trace!("display: {:?}", self.display.as_egl_display());
-        log::trace!("context: {:?}", context);
+        log::trace!("context: {:?}", self.context);
 
         // Create a set of GL texture objects.
         let mut textures: Vec<GLuint> = vec![0; count];
 
-        // # Safety: The context is made current above.
+        // SAFETY: The context is made current above.
         unsafe {
             gl::GenTextures(count as i32, textures.as_mut_ptr());
             gl_check_error()?;
@@ -179,7 +225,7 @@ impl SurfacePool {
         for texture in textures.iter().take(count) {
             let image: khronos_egl::Image;
 
-            // # Safety: The context is made current and `count` texture objects
+            // SAFETY: The context is made current and `count` texture objects
             // were generated above.
             unsafe {
                 log::trace!("Binding texture {:?} to GL_TEXTURE_2D", texture);
@@ -219,7 +265,7 @@ impl SurfacePool {
                 image = EGL
                     .create_image(
                         self.display.as_egl_display(),
-                        *context,
+                        self.context,
                         khronos_egl::GL_TEXTURE_2D as khronos_egl::Enum,
                         buffer,
                         &[khronos_egl::ATTRIB_NONE],
@@ -233,6 +279,7 @@ impl SurfacePool {
             log::trace!("Queueing surface for texture {:?}", texture);
             self.surface_queue.push_back(LocalSurface { texture: *texture, image: Some(image) });
         }
+
         Ok(())
     }
 
@@ -248,55 +295,76 @@ impl SurfacePool {
         self.surface_queue.pop_front()
     }
 
-    /// Converts the given LocalSurface into a SharedSurface for sharing across threads.
+    /// Shares a `LocalSurface` by taking ownership of its underlying `EGLImage`
+    /// and returning a `SharedSurface`.
+    ///
+    /// The `SharedSurface` can be safely sent across threads. To reclaim it back
+    /// into the pool, it must be returned via `unshare_surface`.
     pub fn share_surface(&mut self, mut local_surface: LocalSurface) -> SharedSurface {
         let image =
             local_surface.image.take().expect("Tried to share surface that's already shared");
 
         let shared_surface = SharedSurface { image, width: self.width, height: self.height };
-        self.shared_local_surfaces.push_back(local_surface);
+        self.shared_local_surfaces.insert(image, local_surface);
 
         shared_surface
     }
 
     /// Reclaims a previously shared surface as a local surface.
-    ///
-    /// # Safety
-    ///
-    /// Requires that the OpenGL ES context that generated this pool's internal
-    /// surfaces is current on this thread.
-    pub unsafe fn unshare_surface(
-        &mut self,
-        shared_surface: SharedSurface,
-    ) -> Result<(), HarGlError> {
-        if let Some(mut local_surface) = self.shared_local_surfaces.pop_front() {
-            // SAFETY: The caller ensures that a valid OpenGL ES context is current on the
-            // calling thread.
-            unsafe {
-                gl::BindTexture(gl::TEXTURE_2D, local_surface.texture);
-                GLEXT.egl_image_target_texture_2d_oes(gl::TEXTURE_2D, shared_surface.image);
-            }
+    pub fn unshare_surface(&mut self, shared_surface: SharedSurface) -> Result<(), HarGlError> {
+        if let Some(mut local_surface) = self.shared_local_surfaces.remove(&shared_surface.image) {
+            // Reclaim the EGLImage from the shared surface.
+            local_surface.image = Some(shared_surface.image);
 
-            // SAFETY: The caller ensures that a valid OpenGL ES context is current on the
-            // calling thread.
-            match unsafe { gl_check_error() } {
-                Ok(_) => {
-                    // Reclaim the EGLImage from the shared surface.
-                    local_surface.image = Some(shared_surface.image);
-
-                    // Return the surface to the pool for later use.
-                    self.surface_queue.push_back(local_surface);
-                    return Ok(());
-                }
-                Err(e) => {
-                    // Failed to reclaim the surface, leave it in the shared queue.
-                    self.shared_local_surfaces.push_front(local_surface);
-                    return Err(e)
-                        .map_err(HarGlError::prefixed_with("Failed to reclaim shared surface"));
-                }
-            };
+            // Return the surface to the pool for later use.
+            self.surface_queue.push_back(local_surface);
+            Ok(())
+        } else {
+            Err(HarGlError::new(ErrorKind::Egl, "Surface not found in shared pool"))
         }
-        Err(HarGlError::new(ErrorKind::Unknown, "No shared surfaces available to reclaim"))
+    }
+}
+
+impl Drop for SurfacePool {
+    fn drop(&mut self) {
+        let egl_display = self.display.as_egl_display();
+
+        let _guard = ContextGuard::new(egl_display);
+
+        // Make the pool's context current on the display to delete textures.
+        let made_current = EGL.make_current(egl_display, None, None, Some(self.context)).is_ok();
+
+        let mut textures_to_delete = Vec::new();
+
+        // Drain and destroy all surfaces in the queue.
+        while let Some(surface) = self.surface_queue.pop_front() {
+            textures_to_delete.push(surface.texture);
+            if let Some(image) = surface.image {
+                // SAFETY: The display connection is open and active, and the EGLImage handle is valid.
+                if let Err(err) = EGL.destroy_image(egl_display, image) {
+                    log::error!("Failed to destroy EGLImage: {:?}", err);
+                }
+            }
+        }
+
+        // Drain and destroy all shared surfaces.
+        let shared_surfaces: Vec<(khronos_egl::Image, LocalSurface)> =
+            self.shared_local_surfaces.drain().collect();
+        for (image, surface) in shared_surfaces {
+            textures_to_delete.push(surface.texture);
+            // SAFETY: The display connection is open and active, and the EGLImage
+            // handle is valid.
+            if let Err(err) = EGL.destroy_image(egl_display, image) {
+                log::error!("Failed to destroy EGLImage: {:?}", err);
+            }
+        }
+
+        if made_current && !textures_to_delete.is_empty() {
+            // SAFETY: The context is current on the calling thread.
+            unsafe {
+                gl::DeleteTextures(textures_to_delete.len() as i32, textures_to_delete.as_ptr());
+            }
+        }
     }
 }
 
@@ -374,8 +442,9 @@ mod tests {
 
         let shared_surface = pool.share_surface(surface);
         assert_eq!(pool.shared_local_surfaces.len(), 1);
-        assert_ne!(pool.shared_local_surfaces[0].texture, 0);
-        assert_eq!(pool.shared_local_surfaces[0].image, None);
+        let local_surface = pool.shared_local_surfaces.get(&shared_surface.image).unwrap();
+        assert_ne!(local_surface.texture, 0);
+        assert_eq!(local_surface.image, None);
         assert!(!shared_surface.image.as_ptr().is_null());
     }
 
@@ -394,11 +463,7 @@ mod tests {
         // Share the surface, then unshare it.
         let shared_surface = pool.share_surface(surface);
 
-        // Safety: The GL context is created and made current in setup(), so it's safe to
-        // unshare the surface here.
-        unsafe {
-            pool.unshare_surface(shared_surface).expect("Failed to unshare shared surface");
-        }
+        pool.unshare_surface(shared_surface).expect("Failed to unshare shared surface");
 
         // The surface at the back of the queue should be exactly the same as the original
         // local surface.

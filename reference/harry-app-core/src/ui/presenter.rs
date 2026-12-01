@@ -18,9 +18,12 @@ use crate::audio::assets::AppAudioAsset;
 use crate::state::actions::CustomActions;
 use crate::state::app_state::{ActiveAlert, GuestState, State};
 use crate::state::side_effects::CustomSideEffects;
+use crate::ui::ivi_model::{
+    ButtonState, DotsSequenceVariant, HeartbeatIndicatorVariant, HeatLevelVariant,
+};
 use crate::ui::model::{
-    CarViewVariant, GearVariant, HarUIStyle, HeartbeatVariant, NotificationVariant, TextContentInt,
-    UiModel, ViewModeVariant,
+    AnimationControl, CarViewVariant, ErrorDisplay, GearVariant, HarUIStyle, HeartbeatVariant,
+    NotificationVariant, TextContentInt, UiModel, ViewModeVariant,
 };
 
 //TODO this will only show UTC time building out of Android.
@@ -32,17 +35,20 @@ use chrono::Utc;
 use customizations::render_customizations::{NodePositionOverride, NodeSizeOverride};
 use customizations::ImageContentData;
 use har_platform_api::audio::v2::AudioBus;
+use har_types::animation::AnimationName;
 use harry::presentation::Presenter;
 use harry::reducer::Actions;
 use harry::ui_model::HarUiModel;
 use harry_animation::animations::Animations;
 use harry_animation::api::{AnimationMarker, Animator, RepeatType};
 use harry_animation::smooth_animation::{Easing, SmoothAnimation};
-use log::{debug, info, warn};
+use log::{debug, info};
 use std::f32;
 use std::time::{Duration, Instant};
 
 const CAMERA_HEARTBEAT_TIMEOUT: Duration = Duration::new(0, 100_000_000);
+const SPEED_SLIDER_TRACK_WIDTH: f32 = 420.0;
+const VEHICLE_MAX_SPEED: f32 = 220.0;
 
 // Implement any presentation related logic here. Examples:
 // - converting, combining, overriding app state values for the UI
@@ -65,13 +71,29 @@ impl Presenter<State, UiModel> for UiModelPresenter {
             _ => HeartbeatVariant::False,
         };
 
-        model.gear = match state.vehicle.gear.as_str() {
+        // Helper closure that resolves per-node or global animation overrides for custom
+        // SDV component transitions. If a specific node has an override in
+        // `animation_overrides`, we use it; otherwise, if no per-node overrides are configured,
+        // we fall back to any globally requested animation name.
+        let resolve_override = |node_id: &str| -> Option<AnimationName> {
+            state.settings.animation_overrides.get(node_id).cloned().or_else(|| {
+                if state.settings.animation_overrides.is_empty() {
+                    state.settings.animation_name.clone()
+                } else {
+                    None
+                }
+            })
+        };
+
+        let gear_variant = match state.vehicle.gear.as_str() {
             "P" => GearVariant::P,
             "R" => GearVariant::R,
             "N" => GearVariant::N,
             "D" => GearVariant::D,
             _ => GearVariant::P,
         };
+        model.gear =
+            AnimationControl { variant: gear_variant, animation_name: resolve_override("Prnd") };
 
         model.carview = match state.vehicle.gear.as_str() {
             "P" => CarViewVariant::Parked,
@@ -113,7 +135,7 @@ impl Presenter<State, UiModel> for UiModelPresenter {
         };
 
         // Redesign Cluster uses HARVariants to update current UI
-        model.har_ui_style = if state.vehicle.gear == "R" {
+        let variant = if state.vehicle.gear == "R" {
             match state.settings.ui_style {
                 HarUIStyle::Modern => HarUIStyle::ModernCamera,
                 HarUIStyle::Retro => HarUIStyle::RetroCamera,
@@ -121,23 +143,22 @@ impl Presenter<State, UiModel> for UiModelPresenter {
                 HarUIStyle::Medium => HarUIStyle::MediumCamera,
                 HarUIStyle::Thin => HarUIStyle::ThinCamera,
                 HarUIStyle::Maps => HarUIStyle::MapsCamera,
+                HarUIStyle::ModernADAS => HarUIStyle::ModernADAS,
+                HarUIStyle::RetroADAS => HarUIStyle::RetroADAS,
                 // Default to RetroCamera as Retro is default HAR style.
                 _ => HarUIStyle::RetroCamera,
             }
         } else {
-            #[cfg(feature = "ego-car")]
-            {
-                match state.settings.ui_style {
-                    HarUIStyle::Modern => HarUIStyle::ModernADAS,
-                    HarUIStyle::Retro => HarUIStyle::RetroADAS,
-                    _ => state.settings.ui_style.clone(),
-                }
-            }
-            #[cfg(not(feature = "ego-car"))]
-            {
-                state.settings.ui_style.clone()
-            }
+            state.settings.ui_style.clone()
         };
+
+        model.har_ui_style = AnimationControl {
+            variant: variant.clone(),
+            animation_name: resolve_override("#HAR-UI"),
+        };
+
+        model.ego_car =
+            matches!(variant, HarUIStyle::ModernADAS | HarUIStyle::RetroADAS | HarUIStyle::Compact);
 
         model.har_ui_wrapper_variant = state.settings.wrapper_variant.clone();
 
@@ -150,8 +171,9 @@ impl Presenter<State, UiModel> for UiModelPresenter {
                         Some(size_override.height as _),
                     ))
                 }
+                2 => {} // Ignore resize for display 2 silently to avoid log spam
                 _ => {
-                    warn!("Not handling resize of display {display_id:?}");
+                    debug!("Not handling resize of display {display_id:?}");
                 }
             }
         }
@@ -189,12 +211,13 @@ impl Presenter<State, UiModel> for UiModelPresenter {
             state.settings.variable_mode.variable_mode();
         model.design_tokens_and_variables.variable_source =
             state.settings.variable_source.to_variable_source();
+        model.design_tokens_and_variables.color_tokens = state.settings.color_tokens.clone();
 
         model.set_locale(&state.settings.locale);
 
         model.max_speed_displayed = state.vehicle.telltales.max_speed_displayed;
         model.max_speed = TextContentInt(state.vehicle.telltales.max_speed);
-        model.speed_limit_displayed = state.vehicle.telltales.speed_limit_displayed;
+        model.speed_limit_displayed = true;
         model.speed_limit = TextContentInt(state.vehicle.telltales.speed_limit);
 
         model.telltales.low_tire_pressure = state.vehicle.telltales.low_tire_pressure.value();
@@ -206,6 +229,8 @@ impl Presenter<State, UiModel> for UiModelPresenter {
         model.telltales.park_lights = state.vehicle.telltales.park_lights;
         model.telltales.hibeam = state.vehicle.telltales.hibeam;
         model.telltales.lowbeam = state.vehicle.telltales.lowbeam;
+        model.telltales.open_doors = state.vehicle.telltales.open_doors;
+        model.telltales.open_trunk = state.vehicle.telltales.open_trunk;
 
         model.remaining_range = state.vehicle.ev_battery_level.remaining_range;
         model.battery_level = TextContentInt(state.vehicle.ev_battery_level.percentage);
@@ -218,12 +243,23 @@ impl Presenter<State, UiModel> for UiModelPresenter {
                 .buggy
                 .map(|buggy| NodePositionOverride::new(buggy.x(), buggy.y())),
         };
+        model.buggy_visible =
+            state.settings.debug_state.is_enabled() && state.settings.debug_state.buggy.is_some();
 
-        model.debug_outlines = if state.settings.debug_state.is_enabled() {
-            state.settings.debug_state.node_outlines.clone()
+        model.debug_outlines =
+            if state.settings.debug_state.is_enabled() && state.settings.show_sm_outlines {
+                state.settings.debug_state.node_outlines.clone()
+            } else {
+                std::collections::HashMap::new()
+            };
+
+        if let Some(ref err_msg) = state.display_error {
+            model.error_message_visible = ErrorDisplay::ErrorDisplayed;
+            model.error_message = err_msg.clone();
         } else {
-            std::collections::HashMap::new()
-        };
+            model.error_message_visible = ErrorDisplay::ErrorNotDisplayed;
+            model.error_message = String::new();
+        }
 
         let now = Instant::now();
         if state.vehicle.telltales.emergency_light
@@ -306,7 +342,7 @@ impl Presenter<State, UiModel> for UiModelPresenter {
                             AudioBus::Default,
                             AppAudioAsset::SeatbeltAlert,
                         )) {
-                            warn!("Error playing seat belt chime: {:?}", err);
+                            debug!("Error playing seat belt chime: {:?}", err);
                         }
                     }
                 }
@@ -319,8 +355,8 @@ impl Presenter<State, UiModel> for UiModelPresenter {
         state.vehicle.current_alert.on_change(|active_alert| {
             if let Some(active_alert) = active_alert {
                 // Find the right variant for this alert.
-                model.notification.variant = if model.har_ui_style == HarUIStyle::Thin
-                    || model.har_ui_style == HarUIStyle::ThinCamera
+                model.notification.variant = if model.har_ui_style.variant == HarUIStyle::Thin
+                    || model.har_ui_style.variant == HarUIStyle::ThinCamera
                 {
                     NotificationVariant::None
                 } else {
@@ -349,6 +385,356 @@ impl Presenter<State, UiModel> for UiModelPresenter {
             };
             info!("Updated notification. Variant={:?}", model.notification.variant);
         });
+
+        // Update the IVI display
+        let heartbeat_active = matches!(
+            state.instrument_cluster.state,
+            crate::state::app_state::GuestState::Running(_)
+        );
+        let debug_visible = state.settings.debug_menu_visible;
+
+        use crate::ui::ivi_model::IviWelcomeUiVariant;
+        model.ivi.stage.welcome_ui = match (heartbeat_active, debug_visible) {
+            (true, true) => IviWelcomeUiVariant::AllActive,
+            (true, false) => IviWelcomeUiVariant::HeartbeatOnly,
+            (false, true) => IviWelcomeUiVariant::DebugOnly,
+            (false, false) => IviWelcomeUiVariant::Default,
+        };
+
+        // Update on-screen debug menu buttons selections states (Radio Groups)
+        use crate::state::app_state::DebugPanelTabSetting;
+        use crate::state::app_state::HarryVariableMode;
+        use crate::ui::ivi_model::DebugPanelTab;
+        use crate::ui::ivi_model::ToggleButtonState;
+
+        model.ivi.stage.debug_panel_tab = match state.settings.debug_panel_tab {
+            DebugPanelTabSetting::Theme => DebugPanelTab::Theme,
+            DebugPanelTabSetting::SafetyMonitor => DebugPanelTab::SafetyMonitor,
+        };
+
+        model.ivi.stage.debug_tab_theme_btn.state = match state.settings.debug_panel_tab {
+            DebugPanelTabSetting::Theme => ToggleButtonState::OnDefault,
+            _ => ToggleButtonState::OffDefault,
+        };
+        model.ivi.stage.debug_tab_sm_btn.state = match state.settings.debug_panel_tab {
+            DebugPanelTabSetting::SafetyMonitor => ToggleButtonState::OnDefault,
+            _ => ToggleButtonState::OffDefault,
+        };
+
+        model.ivi.stage.debug_enable_debug_mode_btn.state =
+            if state.settings.debug_state.is_enabled() {
+                ToggleButtonState::OnDefault
+            } else {
+                ToggleButtonState::OffDefault
+            };
+
+        model.ivi.stage.debug_telltales_temp_btn.state = if state.vehicle.telltales.engine_temp {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_telltales_doors_btn.state = if state.vehicle.telltales.open_doors {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_telltales_lowbeam_btn.state = if state.vehicle.telltales.lowbeam {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_telltales_hibeam_btn.state = if state.vehicle.telltales.hibeam {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_telltales_fog_lights_btn.state = if state.vehicle.telltales.fog_lights
+        {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_telltales_park_lights_btn.state =
+            if state.vehicle.telltales.park_lights {
+                ToggleButtonState::OnDefault
+            } else {
+                ToggleButtonState::OffDefault
+            };
+        model.ivi.stage.debug_telltales_traction_btn.state = if state.vehicle.telltales.traction {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_telltales_left_blinker_btn.state =
+            if state.vehicle.telltales.turn_signal_left {
+                ToggleButtonState::OnDefault
+            } else {
+                ToggleButtonState::OffDefault
+            };
+        model.ivi.stage.debug_telltales_right_blinker_btn.state =
+            if state.vehicle.telltales.turn_signal_right {
+                ToggleButtonState::OnDefault
+            } else {
+                ToggleButtonState::OffDefault
+            };
+        model.ivi.stage.debug_telltales_brake_btn.state = if state.vehicle.telltales.brake {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_telltales_abs_btn.state = if state.vehicle.telltales.abs {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_telltales_low_pressure_btn.state =
+            if state.vehicle.telltales.low_tire_pressure.value() {
+                ToggleButtonState::OnDefault
+            } else {
+                ToggleButtonState::OffDefault
+            };
+        model.ivi.stage.debug_telltales_airbag_btn.state = if state.vehicle.telltales.airbag {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_telltales_trunk_btn.state = if state.vehicle.telltales.open_trunk {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_telltales_no_seatbelt_btn.state =
+            if state.vehicle.telltales.seatbelt_sign.value() {
+                ToggleButtonState::OnDefault
+            } else {
+                ToggleButtonState::OffDefault
+            };
+        model.ivi.stage.debug_telltales_battery_btn.state =
+            if state.vehicle.telltales.charging_failure {
+                ToggleButtonState::OnDefault
+            } else {
+                ToggleButtonState::OffDefault
+            };
+        model.ivi.stage.debug_telltales_range_btn.state = if state.vehicle.telltales.adas {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+
+        model.ivi.stage.heartbeat_text = "Enable Heartbeat".to_string();
+        model.ivi.stage.always_heartbeat_btn.state = if state.settings.always_heartbeat_enabled {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+
+        model.ivi.stage.ignore_vehicle_data_btn.state = if state.settings.ignore_vehicle_data {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.debug_ignore_show_sm_outlines_btn.state =
+            if !state.settings.show_sm_outlines {
+                ToggleButtonState::OnDefault
+            } else {
+                ToggleButtonState::OffDefault
+            };
+        model.ivi.stage.theme_light_btn.state = match state.settings.variable_mode {
+            HarryVariableMode::Light => ToggleButtonState::OnDefault,
+            _ => ToggleButtonState::OffDefault,
+        };
+        model.ivi.stage.theme_dark_btn.state = match state.settings.variable_mode {
+            HarryVariableMode::Dark => ToggleButtonState::OnDefault,
+            _ => ToggleButtonState::OffDefault,
+        };
+
+        model.ivi.stage.var_compact_btn.state = if state.settings.ui_style == HarUIStyle::Compact {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.var_thin_btn.state = if state.settings.ui_style == HarUIStyle::Thin {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.var_modern_btn.state = if state.settings.ui_style == HarUIStyle::Modern {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.var_retro_btn.state = if state.settings.ui_style == HarUIStyle::Retro {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.var_retroadas_btn.state =
+            if state.settings.ui_style == HarUIStyle::RetroADAS {
+                ToggleButtonState::OnDefault
+            } else {
+                ToggleButtonState::OffDefault
+            };
+        model.ivi.stage.var_modernadas_btn.state =
+            if state.settings.ui_style == HarUIStyle::ModernADAS {
+                ToggleButtonState::OnDefault
+            } else {
+                ToggleButtonState::OffDefault
+            };
+        model.ivi.stage.prnd_p_btn.state = if state.vehicle.gear == "P" {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.prnd_r_btn.state = if state.vehicle.gear == "R" {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.prnd_n_btn.state = if state.vehicle.gear == "N" {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        model.ivi.stage.prnd_d_btn.state = if state.vehicle.gear == "D" {
+            ToggleButtonState::OnDefault
+        } else {
+            ToggleButtonState::OffDefault
+        };
+        let speed_val = if state.vehicle.speed < 0.05 { 0.0 } else { state.vehicle.speed };
+        model.ivi.stage.debug_controls_speed_value = format!("{:.0} mph", speed_val);
+
+        let active_ratio = state.vehicle.speed / VEHICLE_MAX_SPEED;
+        let target_x = active_ratio * SPEED_SLIDER_TRACK_WIDTH;
+
+        model.ivi.stage.debug_controls_speed_knob =
+            Some(NodePositionOverride::new(Some(target_x), None));
+
+        model.ivi.stage.debug_controls_speed_progress = active_ratio * 100.0;
+
+        if !heartbeat_active {
+            model.ivi.stage.dots_sequence = match (state.welcome_animation_step / 4) % 3 {
+                0 => DotsSequenceVariant::State1,
+                1 => DotsSequenceVariant::State2,
+                _ => DotsSequenceVariant::State3,
+            };
+            model.ivi.stage.heartbeat_indicator = HeartbeatIndicatorVariant::Off;
+        } else {
+            // Heartbeat is On.
+            // It loops between On and Received variants based on animation step.
+            model.ivi.stage.heartbeat_indicator = match state.welcome_animation_step % 2 {
+                0 => HeartbeatIndicatorVariant::On,
+                _ => HeartbeatIndicatorVariant::Received,
+            };
+        }
+
+        if let Some(ref _err_msg) = state.display_error {
+            model.ivi.stage.error_display = ErrorDisplay::ErrorDisplayed;
+        } else {
+            model.ivi.stage.error_display = ErrorDisplay::ErrorNotDisplayed;
+        }
+
+        model.ivi.stage.hvac_control.ac_button.state =
+            match (state.vehicle.hvac.ac_on, state.vehicle.hvac.ac_pressed) {
+                (true, true) => ToggleButtonState::OnPressed,
+                (true, false) => ToggleButtonState::OnDefault,
+                (false, true) => ToggleButtonState::OffPressed,
+                (false, false) => ToggleButtonState::OffDefault,
+            };
+
+        model.ivi.stage.hvac_control.fan_button.state =
+            match (state.vehicle.hvac.fan_on, state.vehicle.hvac.fan_pressed) {
+                (true, true) => ToggleButtonState::OnPressed,
+                (true, false) => ToggleButtonState::OnDefault,
+                (false, true) => ToggleButtonState::OffPressed,
+                (false, false) => ToggleButtonState::OffDefault,
+            };
+
+        model.ivi.stage.hvac_control.vent_defrost_button.state =
+            match (state.vehicle.hvac.vent_defrost_on, state.vehicle.hvac.vent_defrost_pressed) {
+                (true, true) => ToggleButtonState::OnPressed,
+                (true, false) => ToggleButtonState::OnDefault,
+                (false, true) => ToggleButtonState::OffPressed,
+                (false, false) => ToggleButtonState::OffDefault,
+            };
+
+        model.ivi.stage.hvac_control.vent_face_button.state =
+            match (state.vehicle.hvac.vent_face_on, state.vehicle.hvac.vent_face_pressed) {
+                (true, true) => ToggleButtonState::OnPressed,
+                (true, false) => ToggleButtonState::OnDefault,
+                (false, true) => ToggleButtonState::OffPressed,
+                (false, false) => ToggleButtonState::OffDefault,
+            };
+
+        model.ivi.stage.hvac_control.vent_feet_button.state =
+            match (state.vehicle.hvac.vent_feet_on, state.vehicle.hvac.vent_feet_pressed) {
+                (true, true) => ToggleButtonState::OnPressed,
+                (true, false) => ToggleButtonState::OnDefault,
+                (false, true) => ToggleButtonState::OffPressed,
+                (false, false) => ToggleButtonState::OffDefault,
+            };
+
+        let left_seat_heat_on = state.vehicle.hvac.left_seat_heat_level > 0;
+        model.ivi.stage.hvac_control.left_seat_heat_button.state =
+            match (left_seat_heat_on, state.vehicle.hvac.left_seat_heat_pressed) {
+                (true, true) => ToggleButtonState::OnPressed,
+                (true, false) => ToggleButtonState::OnDefault,
+                (false, true) => ToggleButtonState::OffPressed,
+                (false, false) => ToggleButtonState::OffDefault,
+            };
+
+        let right_seat_heat_on = state.vehicle.hvac.right_seat_heat_level > 0;
+        model.ivi.stage.hvac_control.right_seat_heat_button.state =
+            match (right_seat_heat_on, state.vehicle.hvac.right_seat_heat_pressed) {
+                (true, true) => ToggleButtonState::OnPressed,
+                (true, false) => ToggleButtonState::OnDefault,
+                (false, true) => ToggleButtonState::OffPressed,
+                (false, false) => ToggleButtonState::OffDefault,
+            };
+
+        model.ivi.stage.hvac_control.left_seat_heat_level =
+            match state.vehicle.hvac.left_seat_heat_level {
+                1 => HeatLevelVariant::Level1,
+                2 => HeatLevelVariant::Level2,
+                3 => HeatLevelVariant::Level3,
+                _ => HeatLevelVariant::Level0,
+            };
+
+        model.ivi.stage.hvac_control.decrease_left_temp.state =
+            if state.vehicle.hvac.left_temp_minus_pressed {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Default
+            };
+        model.ivi.stage.hvac_control.increase_left_temp.state =
+            if state.vehicle.hvac.left_temp_plus_pressed {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Default
+            };
+        model.ivi.stage.hvac_control.decrease_right_temp.state =
+            if state.vehicle.hvac.right_temp_minus_pressed {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Default
+            };
+        model.ivi.stage.hvac_control.increase_right_temp.state =
+            if state.vehicle.hvac.right_temp_plus_pressed {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Default
+            };
+
+        model.ivi.stage.hvac_control.left_temp_value = format!("{}", state.vehicle.hvac.left_temp);
+        model.ivi.stage.hvac_control.right_temp_value =
+            format!("{}", state.vehicle.hvac.right_temp);
+
+        model.ivi.stage.hvac_control.right_seat_heat_level =
+            match state.vehicle.hvac.right_seat_heat_level {
+                1 => HeatLevelVariant::Level1,
+                2 => HeatLevelVariant::Level2,
+                3 => HeatLevelVariant::Level3,
+                _ => HeatLevelVariant::Level0,
+            };
     }
 }
 
@@ -363,6 +749,83 @@ impl UiModelPresenter {
                 RepeatType::LoopForever,
                 Easing::linear(),
             )),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::app_state::State;
+    use crate::ui::model::UiModel;
+    use customizations::ImageContentData;
+    use har_types::animation::AnimationName;
+    use harry_app_i18n::localized_content_provider::HarryLocalizedContentProvider;
+    use std::collections::HashMap;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    fn make_anim_name(s: &str) -> AnimationName {
+        AnimationName::from(s)
+    }
+
+    #[test]
+    fn test_cross_component_animation_override_no_contamination() {
+        let (tx_actions, _rx_actions) = mpsc::channel();
+        let (tx_side_effects, _rx_side_effects) = mpsc::channel();
+        let mut state = State::empty_state(
+            crate::state::timer::DelayedActions::new(
+                task_scheduler::TaskScheduler::default(),
+                tx_actions,
+            ),
+            crate::test_log::TestLog::default(),
+        );
+        let mut model = UiModel::new(
+            HashMap::new(),
+            tx_side_effects,
+            Arc::new(Mutex::new(HarryLocalizedContentProvider::default())),
+            None,
+            ImageContentData {
+                id: har_types::resources::ResourceToken::new(1, 3),
+                width: 10,
+                height: 10,
+            },
+        );
+
+        // Simulate animation override intended for "Prnd"
+        state
+            .settings
+            .animation_overrides
+            .insert("Prnd".to_string(), make_anim_name("GearShiftAnim"));
+
+        UiModelPresenter::present(&mut model, &state);
+
+        assert_eq!(
+            model.gear.animation_name,
+            Some(make_anim_name("GearShiftAnim")),
+            "Prnd node should receive intended animation override"
+        );
+        assert_eq!(
+            model.har_ui_style.animation_name, None,
+            "#HAR-UI node should NOT be contaminated by Prnd animation override (R4.4)"
+        );
+
+        // Simulate animation override intended for "#HAR-UI"
+        state.settings.animation_overrides.clear();
+        state
+            .settings
+            .animation_overrides
+            .insert("#HAR-UI".to_string(), make_anim_name("ThemeTransitionAnim"));
+
+        UiModelPresenter::present(&mut model, &state);
+
+        assert_eq!(
+            model.har_ui_style.animation_name,
+            Some(make_anim_name("ThemeTransitionAnim")),
+            "#HAR-UI node should receive intended animation override"
+        );
+        assert_eq!(
+            model.gear.animation_name, None,
+            "Prnd node should NOT be contaminated by #HAR-UI animation override (R4.4)"
         );
     }
 }

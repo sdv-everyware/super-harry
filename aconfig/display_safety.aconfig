@@ -1,0 +1,18 @@
+package: "com.android.car.displaysafety"
+container: "com.google.sdv.display_safety.har"
+
+
+flag {
+    name: "sm_dynamic_roi_enabled"
+    namespace: "car_display_safety"
+    description: "Enable dynamic ROI updates in Safety Monitor"
+    bug: "522855934"
+}
+
+flag {
+    name: "webp_sideload_enabled"
+    namespace: "car_display_safety"
+    description: "Enable WebP sideloading support in HAR"
+    bug: "533351401"
+    is_fixed_read_only: true
+}

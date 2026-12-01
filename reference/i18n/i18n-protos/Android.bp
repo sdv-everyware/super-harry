@@ -29,7 +29,6 @@ rust_protobuf {
     ],
     source_stem: "locale_resources",
     product_available: true,
-    vendor_available: true,
     host_supported: true,
     min_sdk_version: "29",
     arch: {
@@ -60,7 +59,6 @@ rust_library {
         "//apex_available:anyapex",
     ],
     product_available: true,
-    vendor_available: true,
     host_supported: true,
     min_sdk_version: "29",
     arch: {

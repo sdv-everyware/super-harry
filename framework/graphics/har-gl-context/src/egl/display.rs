@@ -16,9 +16,31 @@
 
 use crate::HarGlError;
 use crate::EGL;
+use gl::types::GLuint;
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use std::sync::OnceLock;
+
+/// EGL enumeration for the Mesa surfaceless platform.
+#[cfg(not(target_os = "android"))]
+const EGL_PLATFORM_SURFACELESS_MESA: GLuint = 0x31DD;
+
+/// EGL enumeration for the Android platform.
+#[cfg(target_os = "android")]
+const EGL_PLATFORM_ANDROID_KHR: GLuint = 0x3141;
+
+static DISPLAY_REF_COUNTS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+
+fn get_display_counts() -> &'static Mutex<HashMap<usize, usize>> {
+    DISPLAY_REF_COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A reference-counted connection wrapper around an EGL display.
+///
+/// Automatically terminates the EGL display connection on drop when the
+/// reference count reaches zero.
 #[derive(Debug, Clone)]
 pub struct Display {
     display: khronos_egl::Display,
@@ -29,6 +51,8 @@ impl Display {
     ///
     /// Assumes that the provided egl_display is valid.
     pub fn from_egl_display(egl_display: khronos_egl::Display) -> Arc<Display> {
+        let ptr = egl_display.as_ptr() as usize;
+        *get_display_counts().lock().unwrap().entry(ptr).or_insert(0) += 1;
         Arc::new(Display { display: egl_display })
     }
 
@@ -36,13 +60,9 @@ impl Display {
     /// surface) using either the Mesa or Android native platform.
     pub fn create_surfaceless() -> Result<Arc<Display>, HarGlError> {
         #[cfg(not(target_os = "android"))]
-        return crate::egl::display::Display::create_platform(
-            /*EGL_PLATFORM_SURFACELESS_MESA*/ 0x31DD,
-        );
+        return crate::egl::display::Display::create_platform(EGL_PLATFORM_SURFACELESS_MESA);
         #[cfg(target_os = "android")]
-        return crate::egl::display::Display::create_platform(
-            /* EGL_KHR_platform_android */ 0x3141,
-        );
+        return crate::egl::display::Display::create_platform(EGL_PLATFORM_ANDROID_KHR);
     }
 
     /// Creates a Display for the given NativeDisplayType.
@@ -52,8 +72,10 @@ impl Display {
     ///
     /// On Android, falls back to the Android platform display if the given NativeDisplayType
     /// fails to open.
+    ///
     /// # Safety
-    /// The caller has to ensure that the provided native_display is valid.
+    ///
+    /// The caller must ensure that the provided native_display is valid.
     pub unsafe fn create_native(
         native_display: khronos_egl::NativeDisplayType,
     ) -> Result<Arc<Display>, HarGlError> {
@@ -72,9 +94,7 @@ impl Display {
             log::info!(
                 "Error getting EGL display from GBM Device, Trying Android platform extension"
             );
-            crate::egl::display::Display::create_platform(
-                /* EGL_KHR_platform_android */ 0x3141,
-            )
+            crate::egl::display::Display::create_platform(EGL_PLATFORM_ANDROID_KHR)
         }
 
         #[cfg(not(target_os = "android"))]
@@ -101,6 +121,26 @@ impl Display {
         }
     }
 
+    /// Creates a Display from a specific native display pointer for the given platform.
+    pub fn create_platform_with_display(
+        platform: khronos_egl::Enum,
+        native_display: har_platform_api::looper::HarGlDisplay,
+    ) -> Result<Arc<Display>, HarGlError> {
+        // SAFETY: The caller guarantees validity via the HarGlDisplay unforgeable token.
+        unsafe {
+            let platform_display = EGL
+                .get_platform_display(
+                    platform,
+                    native_display.as_ptr() as *mut c_void,
+                    &[khronos_egl::ATTRIB_NONE],
+                )
+                .map_err(HarGlError::prefixed_with("Unable to get platform display"))?;
+            let display = Display::from_egl_display(platform_display);
+            display.initialize()?;
+            Ok(display)
+        }
+    }
+
     fn initialize(&self) -> Result<(), HarGlError> {
         let (major, minor) = EGL
             .initialize(self.display)
@@ -109,10 +149,12 @@ impl Display {
         Ok(())
     }
 
+    /// Returns the underlying raw EGL display handle.
     pub fn as_egl_display(&self) -> khronos_egl::Display {
         self.display
     }
 
+    /// Returns the underlying raw EGL display pointer as a C void pointer.
     pub fn as_ptr(&self) -> *const c_void {
         self.display.as_ptr()
     }
@@ -120,9 +162,21 @@ impl Display {
 
 impl Drop for Display {
     fn drop(&mut self) {
-        match EGL.terminate(self.display) {
-            Ok(()) => log::info!("Terminated EGL display connection"),
-            Err(error) => log::error!("Failed to terminate EGL Display connection, {}", error),
+        let ptr = self.display.as_ptr() as usize;
+        let mut counts = get_display_counts().lock().unwrap();
+        if let Some(count) = counts.get_mut(&ptr) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&ptr);
+                match EGL.terminate(self.display) {
+                    Ok(()) => log::info!("Terminated EGL display connection"),
+                    Err(error) => {
+                        log::error!("Failed to terminate EGL Display connection, {}", error)
+                    }
+                }
+            } else {
+                log::debug!("EGL display reference count decremented to {}", count);
+            }
         }
     }
 }

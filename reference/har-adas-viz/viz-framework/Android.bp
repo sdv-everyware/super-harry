@@ -1,0 +1,62 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_aaos_display_safety_triage",
+}
+
+rust_defaults {
+    name: "libviz_framework_defaults",
+    crate_name: "viz_framework",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    srcs: [
+        "README.md",
+        "src/lib.rs",
+    ],
+    edition: "2024",
+    rustlibs: [
+        "libadas_renderer",
+        "libglam",
+        "liblyon_tessellation",
+        "libserde",
+        "libsmallvec",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+    product_available: true,
+    min_sdk_version: "29",
+}
+
+rust_library {
+    name: "libviz_framework",
+    defaults: ["libviz_framework_defaults"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}
+
+rust_test {
+    name: "viz_framework_tests",
+    defaults: ["libviz_framework_defaults"],
+    test_suites: [
+        "display-safety-unit-tests",
+    ],
+    auto_gen_config: true,
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+    visibility: [
+        "//vendor:__subpackages__",
+        "//packages/services/display_safety:__subpackages__",
+    ],
+}

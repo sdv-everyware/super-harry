@@ -30,3 +30,4 @@ mod rounded_rect;
 mod shader_meta;
 pub(crate) mod text;
 pub(crate) mod utils;
+pub(crate) mod webp;

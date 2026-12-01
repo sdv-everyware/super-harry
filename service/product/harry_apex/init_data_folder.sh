@@ -14,33 +14,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# TODO: Load config from RO folder, documents from another folder.
-# This needs a Harry-prebuild update.
+SOURCE_DIR="/apex/com.google.sdv.display_safety.har/etc/harry"
+DATA_DIR="/data/com.google.sdv.display_safety.har"
 
-SOURCE_DIR="/apex/com.google.display_safety.har/etc/harry"
-DATA_DIR="/data/vendor/com.google.display_safety.har"
+# Generate fingerprint of the source assets using file names and sizes.
+# Timestamps are ignored because they are stable (1970-01-01) in APEX.
+if [ -d "$SOURCE_DIR" ]; then
+  CURRENT_FINGERPRINT=$(ls -lR $SOURCE_DIR | md5sum | cut -d' ' -f1)
+else
+  CURRENT_FINGERPRINT="source_missing"
+fi
 
-# This script is executed at boot by init.rc.
-# Copy all files first, then create a .installed file to flag
-# the installation process was successful.
-# File creation is atomic in terms of creating the .installed file
-# will either succeed and be persisted at a reboot or it will not exist.
-# This rules out the possibility for a reboot to break the installation.
-if [ ! -f "$DATA_DIR/.installed" ]; then
+INSTALLED_FINGERPRINT=""
+if [ -f "$DATA_DIR/.installed" ]; then
+  INSTALLED_FINGERPRINT=$(cat $DATA_DIR/.installed)
+fi
+
+if [ "$CURRENT_FINGERPRINT" != "$INSTALLED_FINGERPRINT" ]; then
+  echo "HAR assets update detected (old: $INSTALLED_FINGERPRINT, new: $CURRENT_FINGERPRINT). Installing..."
+
   # Create the data folder if it doesn't exist.
   if [ ! -d "$DATA_DIR" ]; then
     mkdir -p ${DATA_DIR}
   fi
-  # Create a directory for sockets with access for the graphics group.
-  mkdir -p ${DATA_DIR}/sockets
-  chown root:graphics ${DATA_DIR}/sockets
-  chmod 770 ${DATA_DIR}/sockets
-  chcon u:object_r:vendor_harplatform_socket:s0 ${DATA_DIR}/sockets
+
+  # Clean up old assets to avoid stale files
+  rm -rf $DATA_DIR/assets
+
   # Copy all resources
   cp -rf $SOURCE_DIR/* $DATA_DIR
-  # Create the .installed file to mark the installation as successful.
-  touch $DATA_DIR/.installed
-  echo "${DATA_DIR} was installed."
+
+  # Store the new fingerprint in the .installed file
+  echo "$CURRENT_FINGERPRINT" > $DATA_DIR/.installed
+  echo "${DATA_DIR} was installed with fingerprint ${CURRENT_FINGERPRINT}."
 else
-  echo "${DATA_DIR/.installed} was found, HAR resources are already installed."
+  echo "HAR resources are already up-to-date (fingerprint: ${INSTALLED_FINGERPRINT})."
 fi

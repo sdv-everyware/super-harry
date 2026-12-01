@@ -22,28 +22,26 @@
 use crate::channel::build_channel;
 use crate::debug_service::DebugGrpcioService;
 use crate::driver_ui_service::DriverUiGrpcioService;
-use crate::legacy_vehicle_data_service::LegacyVehicleDataService;
 use grpcio::EnvBuilder;
 use grpcio::ResourceQuota;
 use grpcio::Server;
 use grpcio::ServerBuilder;
 use grpcio::ServerCredentials;
 use grpcio::Service;
-use harry_app_core::data_channel::DataCallback;
 use harry_control_api::server::DataService;
 use harry_control_api::server::ServiceStatus;
 use harry_control_api::server::ServiceToken;
+use harry_control_api::DataCallback;
 use harry_vehicle_data_grpc::debug_grpc::create_debug_service;
 use harry_vehicle_data_grpc::driverui_grpc::create_driver_ui_service;
-use harry_vehicle_data_grpc::legacy_vehicledata_grpc::create_vehicle_data_service;
 use harry_vehicle_data_grpc::vehicledata_grpc_service_grpc::create_sdv_vehicle_data_grpc;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use vehicle_data_service::VehicleDataGrpcioService;
 
+mod adas_mapper;
 mod debug_service;
 mod driver_ui_service;
-mod legacy_vehicle_data_service;
 mod vehicle_data_service;
 
 /// A channel builder.
@@ -82,7 +80,6 @@ impl HarGrpcioServer {
     ) -> Vec<Service> {
         vec![
             create_sdv_vehicle_data_grpc(VehicleDataGrpcioService::new(callback.clone())),
-            create_vehicle_data_service(LegacyVehicleDataService::new(callback.clone())),
             create_driver_ui_service(DriverUiGrpcioService::new(callback.clone())),
             create_debug_service(DebugGrpcioService::new(callback)),
         ]
@@ -149,4 +146,17 @@ impl ServiceToken for GrpcioServiceToken {
     fn check_status(&mut self) -> Result<ServiceStatus, String> {
         Ok(ServiceStatus::Running)
     }
+}
+
+/// Unmangled entry point for dynamic loading via libloading / dlopen.
+#[no_mangle]
+pub fn start_grpc_plugin_entry(
+    listening_ports: Vec<SocketAddr>,
+    callback: Arc<dyn DataCallback + Send + Sync>,
+) -> Result<Box<dyn ServiceToken>, String> {
+    log::info!("Dynamic gRPC Plugin: Initializing with {:?}...", listening_ports);
+    let server = HarGrpcioServer::new(listening_ports)?;
+    let token = server.start(callback)?;
+    log::info!("Dynamic gRPC Plugin: Server started successfully.");
+    Ok(token)
 }

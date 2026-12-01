@@ -25,11 +25,12 @@ use har_platform_api::error::Error;
 
 use crate::audio::assets::AppAudioAsset;
 
-/// Plays the welcome chime on all available audio devices (mostly to test & verify multi-device playback).
+/// Plays the welcome chime on all available audio devices (mostly to test & verify
+/// multi-device playback).
 pub fn play_welcome_chime<
     PlatformAudioDevice: BaseAudioDevice + Debug + Send + Sync + 'static,
-    PlatformFlushCompletionToken: Debug,
-    PlatformPlaybackMetadata: PlaybackMetadata + Debug,
+    PlatformFlushCompletionToken: Debug + 'static,
+    PlatformPlaybackMetadata: PlaybackMetadata + Debug + 'static,
     PerformanceMonitor: HarPerformanceMonitor + 'static,
     PlatformPlaybackMetadataProvider: PlaybackMetadataProvider<PlatformPlaybackMetadata>,
 >(

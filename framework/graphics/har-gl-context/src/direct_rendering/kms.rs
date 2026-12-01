@@ -47,6 +47,8 @@ pub(crate) struct KernelModeSetting {
 /// Information about an available display connector.
 #[derive(Debug, Clone)]
 pub struct DisplayInfo {
+    /// The connector's name (e.g., "Virtual-1", "HDMI-A-1").
+    pub name: String,
     /// The connector's interface type (e.g., HDMI-A, DisplayPort).
     pub interface_type: connector::Interface,
     /// The interface ID.
@@ -80,7 +82,14 @@ pub fn get_available_displays<D: Device + ControlDevice>(
                 edid_bytes = bytes;
             }
 
+            let name = format!(
+                "{}-{}",
+                connector_info.interface().as_str(),
+                connector_info.interface_id()
+            );
+
             displays.push(DisplayInfo {
+                name,
                 interface_type: connector_info.interface(),
                 interface_id: connector_info.interface_id(),
                 state: connector_info.state(),
@@ -95,9 +104,10 @@ pub fn get_available_displays<D: Device + ControlDevice>(
 }
 
 /// Selects an appropriate mode, connector and CRTC to use for the given interface.
+#[allow(clippy::too_many_arguments)]
 pub fn get_kernel_mode_setting<D: Device + ControlDevice>(
     drm_device: &D,
-    interface_type: Option<u32>,
+    connector_interface: Option<&str>,
     interface_id: Option<u32>,
     edid_hash: Option<u64>,
     size: Option<(u16, u16)>,
@@ -108,7 +118,7 @@ pub fn get_kernel_mode_setting<D: Device + ControlDevice>(
     let connector = get_connector(
         drm_device,
         &resource_handles,
-        interface_type,
+        connector_interface,
         interface_id,
         edid_hash,
         size,
@@ -118,8 +128,8 @@ pub fn get_kernel_mode_setting<D: Device + ControlDevice>(
     let mode = get_mode_for_connector(&connector, size, use_preferred_mode)?;
 
     log::debug!(
-        "DRM connector: if:{:?}  id:{:?}  size:{:?}",
-        connector.interface(),
+        "DRM connector: if:{:?} id:{:?} size:{:?}",
+        connector.interface().as_str(),
         connector.interface_id(),
         connector.size()
     );
@@ -132,48 +142,59 @@ pub fn get_kernel_mode_setting<D: Device + ControlDevice>(
 fn get_connector<D: Device + ControlDevice>(
     drm_device: &D,
     resource_handles: &ResourceHandles,
-    interface_type: Option<u32>,
+    connector_interface: Option<&str>,
     interface_id: Option<u32>,
     edid_hash: Option<u64>,
     size: Option<(u16, u16)>,
     use_preferred_mode: bool,
 ) -> Result<connector::Info, HarGlError> {
-    resource_handles
-        .connectors()
-        .iter()
-        .filter_map(|&con| drm_device.get_connector(con, true).ok())
-        .filter(|connector_info| {
-            interface_type.is_none_or(|t| connector_info.interface() == t.into())
-        })
-        .filter(|connector_info| interface_id.is_none_or(|id| connector_info.interface_id() == id))
-        .filter(|connector_info| {
-            edid_hash.is_none_or(|expected_hash| {
-                let (hash, _) = get_edid_info(drm_device, connector_info.handle());
-                hash == Some(expected_hash)
+    let find_matching_connector = |force: bool| {
+        resource_handles
+            .connectors()
+            .iter()
+            .filter_map(|&con| drm_device.get_connector(con, force).ok())
+            .filter(|connector_info| {
+                connector_interface.is_none_or(|expected_if| {
+                    connector_info.interface().as_str().eq_ignore_ascii_case(expected_if)
+                })
             })
-        })
-        .filter(|connector_info| connector_info.state() == connector::State::Connected)
-        .find(|connector_info| {
-            connector_info.modes().iter().any(|mode| {
-                let size_matches = size.is_none_or(|(w, h)| is_exact_size(mode, w, h));
-                let preferred_matches = !use_preferred_mode || is_preferred_mode(mode);
-                size_matches && preferred_matches
+            .filter(|connector_info| {
+                interface_id.is_none_or(|id| connector_info.interface_id() == id)
             })
-        })
-        .ok_or_else(|| {
-            HarGlError::new(
-                ErrorKind::NotFound,
-                format!(
-                    "Unable to find connected connector for interface type {}, id {}, edid {}, size {}",
-                    interface_type.map_or("(UNSPECIFIED)".to_string(), |t| {
-                        drm::control::connector::Interface::from(t).as_str().to_string()
-                    }),
-                    interface_id.map_or("(UNSPECIFIED)".to_string(), |id| id.to_string()),
-                    edid_hash.map_or("(UNSPECIFIED)".to_string(), |h| format!("{:016x}", h)),
-                    size.map_or("(UNSPECIFIED)".to_string(), |size| format!("{:?}", size)),
-                ),
-            )
-        })
+            .filter(|connector_info| {
+                edid_hash.is_none_or(|expected_hash| {
+                    let (hash, _) = get_edid_info(drm_device, connector_info.handle());
+                    hash == Some(expected_hash)
+                })
+            })
+            .filter(|connector_info| connector_info.state() == connector::State::Connected)
+            .find(|connector_info| {
+                connector_info.modes().iter().any(|mode| {
+                    let size_matches = size.is_none_or(|(w, h)| is_exact_size(mode, w, h));
+                    let preferred_matches = !use_preferred_mode || is_preferred_mode(mode);
+                    size_matches && preferred_matches
+                })
+            })
+    };
+
+    if let Some(con) = find_matching_connector(false) {
+        return Ok(con);
+    }
+    // Fallback: If not found without force_probe, force hardware probe
+    if let Some(con) = find_matching_connector(true) {
+        return Ok(con);
+    }
+
+    Err(HarGlError::new(
+        ErrorKind::NotFound,
+        format!(
+            "Unable to find connected connector for connector_interface {}, interface_id {}, edid {}, size {}",
+            connector_interface.unwrap_or("(UNSPECIFIED)"),
+            interface_id.map_or("(UNSPECIFIED)".to_string(), |id| id.to_string()),
+            edid_hash.map_or("(UNSPECIFIED)".to_string(), |h| format!("{:016x}", h)),
+            size.map_or("(UNSPECIFIED)".to_string(), |size| format!("{:?}", size)),
+        ),
+    ))
 }
 
 /// Helper to fetch and hash the EDID for a given connector.

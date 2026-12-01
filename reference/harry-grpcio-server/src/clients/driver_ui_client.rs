@@ -163,6 +163,7 @@ impl DriverUiCallback for DriverUiClient {
         let grpc_req = grpc::ChangeVariantRequest {
             node_id: request.node_id,
             variant_spec: request.variant_spec,
+            animation_name: request.animation_name.unwrap_or_default(),
             ..Default::default()
         };
         let response = self.client.change_variant(&grpc_req).map_err(|e| e.to_string())?;

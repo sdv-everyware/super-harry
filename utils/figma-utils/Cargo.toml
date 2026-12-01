@@ -24,6 +24,6 @@ path = "src/fetch-figma-doc.rs"
 [dependencies]
 clap = { workspace = true }
 dc_bundle = { workspace = true }
-figma_import = { workspace = true, features = ["fetch"] }
+dc_figma_import = { workspace = true, features = ["fetch"] }
 image = { workspace = true, features = ["png", "jpeg"] }
 ktx-utils = { workspace = true }

@@ -17,8 +17,8 @@
 use har_platform_api::error::Error;
 use har_platform_api::graphics::FontInfo;
 use har_platform_api::looper::LayoutHelper;
+use har_platform_api::looper::TextMeasurement;
 use impeller_renderer::entry_measuring::EntryMeasuringContext;
-use squoosh::drawable::bounds::Size;
 use std::collections::HashSet;
 
 /// Helper to measure elements using Impeller.
@@ -56,7 +56,7 @@ impl LayoutHelper for ParityLayoutHelper {
     fn measure_appearance(
         &self,
         appearance: &display_list::DisplayListAppearance,
-    ) -> Result<Option<Size>, Error> {
+    ) -> Result<Option<TextMeasurement>, Error> {
         self.context.measure_appearance(appearance).map_err(|e| Error::Msg(format!("{:?}", e)))
     }
 }

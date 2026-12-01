@@ -14,9 +14,8 @@
  * limitations under the License.
  */
 
-use crate::runner::RenderingParityRunnerArgs;
 use crate::tests::ParityTest;
-use figma_import::ProxyConfig;
+use dc_figma_import::ProxyConfig;
 use har_platform_api::error::Error;
 use image::DynamicImage;
 use serde::Deserialize;
@@ -24,7 +23,6 @@ use std::collections::HashMap;
 use std::env;
 use std::io::Cursor;
 use std::io::Write;
-use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 use ureq::Response;
@@ -141,12 +139,9 @@ fn get_image_url(doc_id: &str, node_id: &str) -> Result<String, Error> {
     }
 }
 
-pub fn download_image(
-    args: &RenderingParityRunnerArgs,
-    test: &ParityTest,
-) -> Result<PathBuf, Error> {
-    let image_file_path = args.figma_screenshots_out.join(test.image_filename());
+use std::path::Path;
 
+pub fn download_image(output_image_path: &Path, test: &ParityTest) -> Result<(), Error> {
     // Downloading images is tough.
     // 1. we need the node "id" which is not the node "name".
     // Usually in figma we're dealing with (possibly ambiguous) node names, but node IDs are unique.
@@ -163,10 +158,10 @@ pub fn download_image(
     let image_url = get_image_url(test.doc_id, node_id)?;
     let (_, bytes) = http_fetch_image(image_url)?;
 
-    let mut image_file = std::fs::File::create(&image_file_path)?;
+    let mut image_file = std::fs::File::create(output_image_path)?;
     image_file.write_all(bytes.as_slice())?;
 
-    Ok(image_file_path)
+    Ok(())
 }
 
 fn http_fetch_image(url: impl ToString) -> Result<(DynamicImage, Vec<u8>), Error> {

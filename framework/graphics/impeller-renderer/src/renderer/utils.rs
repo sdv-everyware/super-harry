@@ -17,9 +17,35 @@
 use squoosh::drawable::bounds::Rect;
 use squoosh::drawable::transform::Transform;
 
+use har_graphics_types::AffineTransform;
+
 /// Convert a Squoosh Rect into an ImpellerRect.
 pub fn squoosh_rect_2_impeller(rect: &Rect) -> impeller::ImpellerRect {
     impeller::ImpellerRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+}
+
+/// Convert an AffineTransform matrix into an ImpellerMatrix.
+pub fn transform_2d_to_impeller(transform: &AffineTransform) -> impeller::ImpellerMatrix {
+    impeller::ImpellerMatrix {
+        m: [
+            transform.m11, // a (m11)
+            transform.m12, // b (m12)
+            0.0,
+            0.0,
+            transform.m21, // c (m21)
+            transform.m22, // d (m22)
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            transform.m31, // e (dx)
+            transform.m32, // f (dy)
+            0.0,
+            1.0,
+        ],
+    }
 }
 
 /// Convert a Squoosh 4x4 matrix into an ImpellerMatrix.

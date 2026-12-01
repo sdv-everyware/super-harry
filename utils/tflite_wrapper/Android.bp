@@ -22,7 +22,7 @@ rust_bindgen {
     crate_name: "tflite_wrapper_bindgen",
     source_stem: "bindings",
     device_supported: true,
-    vendor_available: true,
+    product_available: true,
     min_sdk_version: "34",
 
     // Dependencies to ensure headers are available
@@ -77,7 +77,7 @@ cc_library_static {
         "flatbuffer_headers",
     ],
     cpp_std: "c++17",
-    vendor_available: true,
+    product_available: true,
     min_sdk_version: "34",
 }
 
@@ -96,6 +96,6 @@ rust_library {
         "libclang_rt.ubsan_minimal",
     ],
     device_supported: true,
-    vendor_available: true,
+    product_available: true,
     min_sdk_version: "34",
 }

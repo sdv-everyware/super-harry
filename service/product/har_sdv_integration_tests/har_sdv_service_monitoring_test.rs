@@ -30,7 +30,7 @@ mod tests {
     use sdv::mw::Communicate;
     use sdv::mw::SdvComms;
     use sdv::mw::SubscribeOptions;
-    use sdv_mw_rs_com_sdv_google_display_safety_har_sdv_service_bundle as bundle;
+    use sdv_mw_rs_com_google_sdv_display_safety_har_sdv_service_bundle as bundle;
     use sdv_status_rs::SdvStatus;
     use std::fmt::Debug;
     use std::sync::Arc;
@@ -44,26 +44,26 @@ mod tests {
 
     #[allow(non_snake_case)]
     #[async_trait::async_trait]
-    impl com_sdv_google_display_safety_driver_ui_service_rpc::Interface for StubDriverUiRpc {}
+    impl com_google_sdv_display_safety_driver_ui_service_rpc::Interface for StubDriverUiRpc {}
 
     #[tokio::test]
     pub async fn test_vehicle_data_publisher_service_bundle_running() {
         // Skip test if harry_app is not started (e.g. on stripped devices)
         if let Ok(Some(val)) =
-            rustutils::android::system_properties::read("vendor.harplatform.grpc.started")
+            rustutils::android::system_properties::read("harplatform.grpc.started")
         {
             if val != "true" {
-                println!("Skipping test: vendor.harplatform.grpc.started is {val}");
+                println!("Skipping test: harplatform.grpc.started is {val}");
                 return;
             }
         } else {
-            println!("Skipping test: vendor.harplatform.grpc.started property not found");
+            println!("Skipping test: harplatform.grpc.started property not found");
             return;
         }
 
         let fqin = ServiceFqin::builder()
             .sdv_vm_name("local-vm")
-            .sdv_package_name("com.sdv.google_display_safety")
+            .sdv_package_name("com.google.sdv.display_safety")
             .service_bundle_name("MonitoringTest")
             .service_instance_name("default")
             .build()
@@ -75,11 +75,12 @@ mod tests {
         // DriverUiSdvRpcProxy implements the SDV RPC server trait.
         let driverui_sdv_rpc: Arc<StubDriverUiRpc> = Arc::new(StubDriverUiRpc {});
 
-        let _subscriber_service =
-            match SdvVehicleDataClient::new(comms.clone(), (driverui_sdv_rpc,)).await {
-                Ok(service) => service,
-                Err(e) => panic!("Error connecting to SDV: {e:?}"),
-            };
+        let _subscriber_service = SdvVehicleDataClient::builder()
+            .set_comms(comms.clone())
+            .set_server_driver_ui_service(driverui_sdv_rpc)
+            .build()
+            .await
+            .expect("Error connecting to SDV");
 
         // call retry_monitor_all with a timeout
         let lookup_timeout = Duration::from_secs(20);
@@ -92,20 +93,20 @@ mod tests {
     pub async fn test_individual_subscription() {
         // Skip test if harry_app is not started (e.g. on stripped devices)
         if let Ok(Some(val)) =
-            rustutils::android::system_properties::read("vendor.harplatform.grpc.started")
+            rustutils::android::system_properties::read("harplatform.grpc.started")
         {
             if val != "true" {
-                println!("Skipping test: vendor.harplatform.grpc.started is {val}");
+                println!("Skipping test: harplatform.grpc.started is {val}");
                 return;
             }
         } else {
-            println!("Skipping test: vendor.harplatform.grpc.started property not found");
+            println!("Skipping test: harplatform.grpc.started property not found");
             return;
         }
 
         let fqin = ServiceFqin::builder()
             .sdv_vm_name("local-vm")
-            .sdv_package_name("com.sdv.google_display_safety")
+            .sdv_package_name("com.google.sdv.display_safety")
             .service_bundle_name("MonitoringTestSpeed")
             .service_instance_name("default")
             .build()
@@ -116,11 +117,12 @@ mod tests {
         // DriverUiSdvRpcProxy implements the SDV RPC server trait.
         let driverui_sdv_rpc: Arc<StubDriverUiRpc> = Arc::new(StubDriverUiRpc {});
 
-        let _subscriber_service =
-            match SdvVehicleDataClient::new(comms.clone(), (driverui_sdv_rpc,)).await {
-                Ok(service) => service,
-                Err(e) => panic!("Error connecting to SDV: {e:?}"),
-            };
+        let _subscriber_service = SdvVehicleDataClient::builder()
+            .set_comms(comms.clone())
+            .set_server_driver_ui_service(driverui_sdv_rpc)
+            .build()
+            .await
+            .expect("Error connecting to SDV");
 
         // Try specifically monitoring just VehicleSpeed, with retry
         let lookup_timeout = Duration::from_secs(20);
@@ -162,11 +164,17 @@ mod tests {
         variants: &'static [&'static Variant<MessageType>],
     ) -> Result<(), SdvStatus> {
         let options = SubscribeOptions::default();
+        let mut last_err = None;
         for variant in variants {
-            sdv::mw::clientlib::create_observer(comms.as_ref(), *variant, &options)
-                .await
-                .map(|_| ())?
+            match sdv::mw::clientlib::create_observer(comms.as_ref(), *variant, &options).await {
+                Ok(_) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
         }
-        Ok(())
+        if let Some(e) = last_err {
+            Err(e)
+        } else {
+            Ok(())
+        }
     }
 }

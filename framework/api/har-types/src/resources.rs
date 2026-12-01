@@ -1,20 +1,22 @@
-// Copyright (C) 2026 The Android Open Source Project
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+/*
+ * Copyright (C) 2026 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 use std::fmt;
-use std::sync::mpsc::Sender;
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
+use std::sync::Arc;
 
 /// A unique identifier for an item in the Arena.
 /// Contains the index in the vector and the generation of that slot.
@@ -59,16 +61,6 @@ impl fmt::Debug for ResourceToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Id({}v{})", self.index, self.generation)
     }
-}
-
-/// Messages used to communicate with the `ResourceManager`.
-#[derive(Debug, Clone)]
-pub enum ResourceManagerMessage {
-    /// A request to load new data. It includes the data and a sender channel for the response.
-    Load(RawImageData, Sender<Result<ResourceToken, ResourceManagerError>>),
-    /// A request to update an existing resource. It includes the token of the resource to update,
-    /// the new data.
-    Update(ResourceToken, RawImageData),
 }
 
 /// A structure that represents an image source

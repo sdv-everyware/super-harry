@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use customizations::CustomizationProvider;
 use gl::types::GLint;
 use gl_helpers::gl_content::GLContent;
 use har_adas_viz::renderer::AdasVizRenderer;
@@ -28,11 +29,13 @@ use har_platform_api::looper::DisplayId;
 use har_platform_api::looper::ExternalRendererMessage;
 use har_platform_api::looper::HarGlDisplay;
 use har_platform_api::looper::LooperMessage;
+use harry::reducer::Actions;
+use harry_app_core::state::actions::CustomActions;
 use std::collections::HashMap;
 use std::sync::mpsc::channel;
-use std::sync::mpsc::SendError;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::TryRecvError;
+use std::sync::Arc;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -46,7 +49,9 @@ use std::time::Duration;
 /// A valid GL context must be current on the calling thread.
 #[inline(always)]
 pub unsafe fn gl_check_error() -> Result<(), Error> {
-    let e = gl::GetError();
+    // SAFETY: The caller of `gl_check_error` has ensured that a valid GL context
+    // is current on the calling thread.
+    let e = unsafe { gl::GetError() };
     if e != gl::NO_ERROR {
         log::error!("GL error: {:?}", e);
         Err(Error::Msg(format!("GL Error: {:?}", e)))
@@ -64,7 +69,7 @@ struct Scene {
     context_height: u32,
     viewport_width: u32,
     viewport_height: u32,
-    content: Box<dyn GLContent>,
+    content: Box<har_adas_viz::renderer::AdasVizRenderer>,
     frame_token: Option<ResolveLatencyToken>,
 }
 
@@ -75,24 +80,26 @@ impl Scene {
         unsafe { context.add_scene(self.tag.clone(), self.context_width, self.context_height) }
     }
 
-    pub fn register_with_looper(
-        &self,
-        tx: &Sender<LooperMessage>,
-    ) -> Result<(), SendError<LooperMessage>> {
+    pub fn register_with_looper(&self, tx: &Sender<LooperMessage>) -> Result<(), Error> {
         let message =
             LooperMessage::RegisterExternalScene(CONTEXT_ID.to_string(), self.tag.clone());
-        tx.send(message)
+        tx.send(message)?;
+        Ok(())
     }
 
     pub fn set_frame_token(&mut self, token: Option<ResolveLatencyToken>) {
         self.frame_token = token;
     }
 
+    pub fn take_frame_token(&mut self) -> Option<ResolveLatencyToken> {
+        self.frame_token.take()
+    }
+
     pub fn share_surface_with_renderer(
         &mut self,
         context: &mut HarExternalRenderContext,
         tx: &Sender<LooperMessage>,
-    ) -> Result<(), SendError<LooperMessage>> {
+    ) -> Result<(), Error> {
         // Get the render buffer in a form in which it can be shared between GL contexts.
         // and send it to the Looper.
         // It's up to the application renderer how it handles incoming images.
@@ -114,8 +121,8 @@ impl Scene {
     pub fn swap_buffers(&self, context: &mut HarExternalRenderContext) -> Result<(), Error> {
         let mut surface_retries = 0;
 
-        //# Safety: This method is only called from the external render service thread, which
-        // never makes any context other than the external render context current.
+        // SAFETY: This method is only called from the external render service thread,
+        // which never makes any context other than the external render context current.
         unsafe {
             context
                 .check_for_returned_surfaces(&self.tag)
@@ -149,8 +156,7 @@ impl Scene {
 
 impl Scene {
     fn set_visible(&mut self, display: &DisplayId, visible: bool) {
-        let v = self.is_visible.get_mut(display).unwrap();
-        *v = visible;
+        self.is_visible.insert(*display, visible);
     }
 }
 
@@ -167,15 +173,24 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
     performance_monitor: PerformanceMonitor,
     resource_path: String,
     external_scenes: Vec<harry_app_core::configuration::ExternalSceneConfig>,
+    actions_tx: Sender<Actions<CustomActions>>,
+    adas_rx: Option<
+        std::sync::mpsc::Receiver<harry_app_core::state::side_effects::CustomSideEffects>,
+    >,
 ) -> Result<JoinHandle<Result<(), Error>>, Error> {
     let offscreen_render_handle = thread::spawn(move || -> Result<(), Error> {
         log::trace!("External application render process started.");
 
         let mut offscreen_render_context = match display_ptr {
-            Some(display_ptr) => HarExternalRenderContext::init_from_display_ptr(
-                CONTEXT_ID.to_string(),
-                display_ptr.as_ptr(),
-            ),
+            Some(display_ptr) => {
+                // SAFETY: The safety contract of `start` guarantees that `display_ptr` contains a valid EGLDisplay pointer.
+                unsafe {
+                    HarExternalRenderContext::init_from_display_ptr(
+                        CONTEXT_ID.to_string(),
+                        display_ptr.as_ptr(),
+                    )
+                }
+            }
             None => HarExternalRenderContext::init(CONTEXT_ID.to_string(), None),
         }
         .map_err(|e| Error::Msg(format!("{:?}", e)))?;
@@ -192,12 +207,12 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
                 tag: config.id,
                 is_visible: HashMap::from_iter([(display_1_id, false), (display_2_id, false)]),
                 content: Box::new(
-                    AdasVizRenderer::init(format!("{resource_path}/run/road_scene")).map_err(
-                        |e| {
+                    // SAFETY: The asset resource path is guaranteed to be valid by the system environment setup.
+                    unsafe { AdasVizRenderer::init(format!("{resource_path}/run/road_scene")) }
+                        .map_err(|e| {
                             log::error!("Failed to create Adas Viz scene: {:?}", e);
                             Error::Msg(format!("GL Helpers Error: {:?}", e))
-                        },
-                    )?,
+                        })?,
                 ),
                 context_width: config.width,
                 context_height: config.height,
@@ -235,42 +250,58 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
             }
         }
 
+        let (customizations_tx, customizations_rx) = channel::<Arc<dyn CustomizationProvider>>();
+        if let Err(e) = actions_tx.send(Actions::RegisterExternalCustomizationReceiver(
+            CONTEXT_ID.to_string(),
+            customizations_tx,
+        )) {
+            log::error!("Failed to register external customizations receiver: {:?}", e);
+            return Err(Error::Msg(format!(
+                "Failed to register external customizations receiver: {:?}",
+                e
+            )));
+        }
+
+        let mut has_pending_render_start = false;
         'external_rendering_loop: loop {
             // Wait for RenderStart.
-            loop {
-                match sync_rx.recv() {
-                    Ok(ExternalRendererMessage::RenderStart) => break,
-                    Ok(ExternalRendererMessage::SceneVisible(
-                        tag,
-                        display,
-                        visible,
-                        width,
-                        height,
-                    )) => {
-                        log::info!(
-                            "External renderer scene '{}' display: {}, visible: {}",
+            if !has_pending_render_start {
+                loop {
+                    match sync_rx.recv() {
+                        Ok(ExternalRendererMessage::RenderStart) => break,
+                        Ok(ExternalRendererMessage::SceneVisible(
                             tag,
                             display,
                             visible,
-                        );
+                            width,
+                            height,
+                        )) => {
+                            log::info!(
+                                "External renderer scene '{}' display: {}, visible: {}",
+                                tag,
+                                display,
+                                visible,
+                            );
 
-                        // If the incoming visibility corresponds to the tag we run we
-                        // must handle the surface readiness for that context.
-                        scenes.iter_mut().filter(|s| s.tag == tag).for_each(|s| {
-                            s.set_visible(&display, visible);
-                            if visible {
-                                s.viewport_width = width;
-                                s.viewport_height = height;
-                            }
-                        });
+                            // If the incoming visibility corresponds to the tag we run we
+                            // must handle the surface readiness for that context.
+                            scenes.iter_mut().filter(|s| s.tag == tag).for_each(|s| {
+                                s.set_visible(&display, visible);
+                                if visible {
+                                    s.viewport_width = width;
+                                    s.viewport_height = height;
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            log::error!("Failed to receive sync message: {:?}", e);
+                            break 'external_rendering_loop;
+                        }
+                        _ => {}
                     }
-                    Err(e) => {
-                        log::error!("Failed to receive sync message: {:?}", e);
-                        break 'external_rendering_loop;
-                    }
-                    _ => {}
                 }
             }
+            has_pending_render_start = false;
 
             for scene in &mut scenes {
                 let performance_token = performance_monitor
@@ -280,7 +311,11 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
                 scene.content.animate();
 
                 if scene.is_visible.values().any(|v| v == &true) {
-                    if let Err(e) = offscreen_render_context.make_scene_current(&scene.tag) {
+                    // SAFETY: The GL context associated with `offscreen_render_context`
+                    // is always current on this thread.
+                    let make_current_result =
+                        unsafe { offscreen_render_context.make_scene_current(&scene.tag) };
+                    if let Err(e) = make_current_result {
                         log::error!(
                             "Failed to make external scene '{}' current: {:?}",
                             scene.tag,
@@ -288,7 +323,7 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
                         );
                     }
 
-                    // # Safety: The external renderer's context is perpetually current, and
+                    // SAFETY: The external renderer's context is perpetually current, and
                     // we just bound the surface for the correct scene, so it's safe to render.
                     unsafe {
                         gl::Viewport(
@@ -314,6 +349,10 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
                         log::error!("Failed to send external image to renderer loop: {:?}", e);
                         break 'external_rendering_loop;
                     }
+                }
+
+                if let Some(token) = scene.take_frame_token() {
+                    token.resolve();
                 }
             }
 
@@ -344,6 +383,9 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
                             }
                         });
                     }
+                    Ok(ExternalRendererMessage::RenderStart) => {
+                        has_pending_render_start = true;
+                    }
                     Ok(_) => {
                         // Ignore all other sync messages.
                     }
@@ -354,6 +396,103 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
                     Err(TryRecvError::Disconnected) => {
                         // The looper has disconnected, stop rendering.
                         break 'external_rendering_loop;
+                    }
+                }
+            }
+
+            // Process any incoming customizations. We only care about the latest one, so we can
+            // drain the channel.
+            let mut latest_customizations = None;
+            loop {
+                match customizations_rx.try_recv() {
+                    Ok(customizations) => {
+                        latest_customizations = Some(customizations);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => break 'external_rendering_loop,
+                }
+            }
+            if let Some(customizations) = latest_customizations {
+                log::trace!("Received new customizations from reducer: {:?}", customizations);
+                // Here is where the specific external renderer would apply the customizations.
+            }
+
+            if let Some(ref rx) = adas_rx {
+                use harry_app_core::state::side_effects::CustomSideEffects;
+                let mut latest_objects = None;
+                let mut latest_splines = None;
+                let mut latest_surfaces = None;
+                let mut latest_system_state = None;
+                let mut latest_parking_sensors = None;
+                let mut latest_ego_state = None;
+                loop {
+                    match rx.try_recv() {
+                        Ok(CustomSideEffects::UpdateAdasObjects(objects)) => {
+                            latest_objects = Some(objects)
+                        }
+                        Ok(CustomSideEffects::UpdateAdasSplines(splines)) => {
+                            latest_splines = Some(splines)
+                        }
+                        Ok(CustomSideEffects::UpdateAdasLaneSurfaces(surfaces)) => {
+                            latest_surfaces = Some(surfaces)
+                        }
+                        Ok(CustomSideEffects::UpdateAdasSystemState(state)) => {
+                            latest_system_state = Some(state)
+                        }
+                        Ok(CustomSideEffects::UpdateAdasParkingSensors(front, rear)) => {
+                            latest_parking_sensors = Some((front, rear))
+                        }
+                        Ok(CustomSideEffects::UpdateEgoState(payload)) => {
+                            latest_ego_state = Some(payload)
+                        }
+                        Ok(_) => {}
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => break 'external_rendering_loop,
+                    }
+                }
+                if let Some(payload) = latest_ego_state {
+                    log::trace!(
+                        "Received latest EgoState: speed {}, gear {}",
+                        payload.speed,
+                        payload.gear
+                    );
+                    for scene in &mut scenes {
+                        scene.content.update_ego_state(
+                            payload.speed,
+                            &payload.gear,
+                            payload.open_doors,
+                            payload.open_trunk,
+                        );
+                    }
+                }
+                if let Some(objects) = latest_objects {
+                    log::trace!("Received latest AdasObjects: {} items", objects.len());
+                    for scene in &mut scenes {
+                        scene.content.update_adas_objects(objects.clone());
+                    }
+                }
+                if let Some(splines) = latest_splines {
+                    log::trace!("Received latest AdasSplines: {} items", splines.len());
+                    for scene in &mut scenes {
+                        scene.content.update_adas_splines(splines.clone());
+                    }
+                }
+                if let Some(surfaces) = latest_surfaces {
+                    log::trace!("Received latest AdasLaneSurfaces: {} items", surfaces.len());
+                    for scene in &mut scenes {
+                        scene.content.update_adas_surfaces(surfaces.clone());
+                    }
+                }
+                if let Some(state) = latest_system_state {
+                    log::trace!("Received latest AdasSystemState");
+                    for scene in &mut scenes {
+                        scene.content.update_adas_system_state(state.clone());
+                    }
+                }
+                if let Some((front, rear)) = latest_parking_sensors {
+                    log::trace!("Received latest AdasParkingSensors");
+                    for scene in &mut scenes {
+                        scene.content.update_adas_parking_sensors(front.clone(), rear.clone());
                     }
                 }
             }

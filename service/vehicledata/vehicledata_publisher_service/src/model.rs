@@ -16,13 +16,14 @@
 
 use harry_vehicle_data_grpc::vehicledata::Gear;
 use harry_vehicle_data_grpc::vehicledata_grpc_service::{
-    PublishCurrentGearRequest, PublishEngineRpmRequest, PublishTelltaleStatusRequest,
-    PublishTirePressureRequest, PublishVehicleSpeedRequest,
+    PublishCurrentGearRequest, PublishEngineRpmRequest, PublishRangeRemainingRequest,
+    PublishTelltaleStatusRequest, PublishTirePressureRequest, PublishVehicleSpeedRequest,
 };
 use oem_harry_vehicle_messages_catalog_v1::vehicle_tire::TirePressure;
 
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::CurrentGear;
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::EngineRpm;
+use oem_harry_vehicle_messages_catalog_v1::vehicledata::RangeRemaining;
 use oem_harry_vehicle_messages_catalog_v1::vehicledata::VehicleSpeed;
 
 use thiserror::Error;
@@ -102,6 +103,23 @@ pub fn engine_rpm_request_to_message(req: PublishEngineRpmRequest) -> Result<Eng
     let mut message = EngineRpm::new();
     message.rpm = req.rpm.rpm;
     Ok(message)
+}
+
+/// Converts the GRPC PublishRangeRemainingRequest to an SDV Data tunnel message.
+#[instrument(skip_all)]
+pub fn range_remaining_request_to_message(
+    request: PublishRangeRemainingRequest,
+) -> Result<(String, RangeRemaining), Error> {
+    let topic = request.topic.clone();
+    let req_status = request
+        .status
+        .0
+        .ok_or_else(|| Error::Protocol("No status present in request".to_string()))?;
+
+    let mut message = RangeRemaining::new();
+    message.remaining_range = req_status.remaining_range;
+
+    Ok((topic, message))
 }
 
 #[cfg(test)]

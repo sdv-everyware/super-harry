@@ -30,7 +30,10 @@ rust_defaults {
     cargo_pkg_version: "0.1.0",
     crate_root: "src/lib.rs",
     edition: "2021",
-    features: ["default"],
+    features: [
+        "default",
+        "force-include-dl-names",
+    ],
     rustlibs: [
         "libchrono",
         "libcustomizations",
@@ -38,6 +41,7 @@ rust_defaults {
         "libdisplay_list",
         "libhar_layout",
         "libhar_platform_api",
+        "libhar_graphics_types",
         "libhar_types",
         "libharry_animation",
         "liblog_rust",
@@ -46,6 +50,8 @@ rust_defaults {
         "libtask_scheduler",
         "libhar_monitoring",
         "libtracing",
+        "libdc_squoosh_parser",
+        "librustutils",
     ],
     host_supported: true,
     visibility: [
@@ -62,7 +68,6 @@ rust_library {
         "//apex_available:anyapex",
     ],
     product_available: true,
-    vendor_available: true,
     min_sdk_version: "29",
     arch: {
         riscv64: {
@@ -82,7 +87,10 @@ rust_test {
         "libhar_ui_model_derive",
     ],
     rustlibs: [],
-    test_suites: ["general-tests"],
+    test_suites: [
+        "display-safety-unit-tests",
+        "general-tests",
+    ],
     auto_gen_config: true,
     test_options: {
         unit_test: true,

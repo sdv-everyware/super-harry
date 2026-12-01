@@ -55,7 +55,7 @@ CLONE_DIR="$BASE_DIR/ffmpeg_source"
 
 mkdir -p "$BASE_DIR"
 
-# 1. Clone or update the repository
+# Clone or update the repository
 if [ -d "$CLONE_DIR" ]; then
     echo "Directory $CLONE_DIR already exists. Checking commit hash..."
     cd "$CLONE_DIR"
@@ -76,7 +76,7 @@ else
     git checkout $COMMIT_ID
 fi
 
-# 2. Set up environment variables for Android NDK
+# Set up environment variables for Android NDK
 # Adjust the NDK path if necessary
 export NDK=$HOME/Android/Sdk/ndk/25.2.9519653
 
@@ -91,7 +91,7 @@ export TOOLCHAIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64
 export SYSROOT=$TOOLCHAIN/sysroot
 
 if [ "$ARCH" == "aarch64" ]; then
-    export API=21
+    export API=33
     export TARGET=aarch64-linux-android
     export ARCH_FLAGS="--arch=aarch64"
     export PREFIX="$BASE_DIR/android/aarch64"
@@ -106,49 +106,44 @@ elif [ "$ARCH" == "x86_64" ]; then
     export HARRY_PREBUILT_ARCH="x86_64"
 fi
 
-# 3. Check for existing binary
-if [ -f "$PREFIX/bin/ffmpeg" ]; then
-    echo "FFmpeg binary already exists at $PREFIX/bin/ffmpeg. Skipping build."
-else
-    # Define toolchain paths
-    export CC=$TOOLCHAIN/bin/$TARGET$API-clang
-    export CXX=$TOOLCHAIN/bin/$TARGET$API-clang++
-    export AR=$TOOLCHAIN/bin/llvm-ar
-    export AS=$CC
-    export NM=$TOOLCHAIN/bin/llvm-nm
-    export RANLIB=$TOOLCHAIN/bin/llvm-ranlib
-    export STRIP=$TOOLCHAIN/bin/llvm-strip
+# Define toolchain paths
+export CC=$TOOLCHAIN/bin/$TARGET$API-clang
+export CXX=$TOOLCHAIN/bin/$TARGET$API-clang++
+export AR=$TOOLCHAIN/bin/llvm-ar
+export AS=$CC
+export NM=$TOOLCHAIN/bin/llvm-nm
+export RANLIB=$TOOLCHAIN/bin/llvm-ranlib
+export STRIP=$TOOLCHAIN/bin/llvm-strip
 
-    # 4. Configure the build
-    echo "Configuring FFmpeg for $ARCH..."
-    make distclean || true
-    ./configure --prefix=$PREFIX \
-                --enable-cross-compile \
-                --target-os=android \
-                $ARCH_FLAGS \
-                --sysroot=$SYSROOT \
-                --enable-shared \
-                --enable-static \
-                --cc=$CC \
-                --cxx=$CXX \
-                --ar=$AR \
-                --as=$AS \
-                --nm=$NM \
-                --ranlib=$RANLIB \
-                --strip=$STRIP \
-                --extra-cflags="-O3 -fPIC" \
-                --extra-ldexeflags="-static" \
-                $EXTRA_FLAGS
+echo "Configuring FFmpeg for $ARCH..."
+ make distclean || true
+./configure --prefix=$PREFIX \
+            --enable-cross-compile \
+            --target-os=android \
+            $ARCH_FLAGS \
+            --sysroot=$SYSROOT \
+            --disable-shared \
+            --enable-static \
+            --cc=$CC \
+            --cxx=$CXX \
+            --ar=$AR \
+            --as=$AS \
+            --nm=$NM \
+            --ranlib=$RANLIB \
+            --strip=$STRIP \
+            --extra-cflags="-O3 -fPIC" \
+            --extra-ldflags="-static" \
+            --pkg-config-flags="--static" \
+            --disable-autodetect \
+            $EXTRA_FLAGS
 
-    # 5. Build and Install
-    echo "Building with $(nproc) cores..."
-    make -j$(nproc)
+echo "Building with $(nproc) cores..."
+make -j$(nproc)
 
-    echo "Installing to $PREFIX..."
-    make install
-fi
+echo "Installing to $PREFIX..."
+make install
 
-# 6. Copy ffmpeg binary to harry-prebuilt
+# Copy ffmpeg binary to harry-prebuilt
 TARGET_DIR="$PROJECT_ROOT/service/harry-prebuilt/$HARRY_PREBUILT_ARCH/bin"
 
 echo "Copying ffmpeg binary to $TARGET_DIR/"

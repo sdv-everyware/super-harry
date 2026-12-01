@@ -26,6 +26,7 @@ fn main() {
 
             for (i, info) in displays.iter().enumerate() {
                 println!("--- Display {} ---", i + 1);
+                println!("  Name:           {}", info.name);
                 println!("  Interface Type: {:?}", info.interface_type);
                 println!("  Interface ID:   {}", info.interface_id);
                 println!("  Status:         {:?}", info.state);

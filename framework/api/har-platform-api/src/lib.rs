@@ -45,11 +45,12 @@ pub mod vehicle_data;
 /// between different parts of the system, often involving client-server
 /// style interactions or message passing.
 pub mod commlib;
+/// Client for host console communication.
+pub mod host_console;
 /// A Resource Manager to handle binary resources.
 pub mod resource_manager;
 
-/// The test-support API is locked off by a feature.
-#[cfg(feature = "platform-test-support")]
+/// The test-support API.
 pub mod test_support;
 
 // TODO(johnoneil): We should better manage the location of commlib.

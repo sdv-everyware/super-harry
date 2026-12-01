@@ -1,5 +1,5 @@
 {
-    "name": "com.google.display_safety.har",
+    "name": "com.google.sdv.display_safety.har",
     "version": 2,
     "requireNativeLibs": [
         ":sphal",
