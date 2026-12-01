@@ -27,6 +27,10 @@ pub mod camera;
 /// Provides a looper for event handling.
 #[cfg(all(target_os = "android", not(feature = "headless")))]
 pub mod looper;
+/// The calls of the Power HAL that `power_hal` makes, without the library that the build
+/// generates from the HAL's interface: that library is not allowed in an APEX.
+#[cfg(all(target_os = "android", feature = "power-hal", not(feature = "headless")))]
+mod power_aidl;
 /// Tells the device's Power HAL of the work of a looper. Only the looper uses it, so it is built
 /// only where the looper is.
 #[cfg(all(target_os = "android", feature = "power-hal", not(feature = "headless")))]

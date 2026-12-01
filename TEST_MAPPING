@@ -95,6 +95,9 @@
       "name": "har_looper_headless_tests"
     },
     {
+      "name": "har_platform_android_power_aidl_test"
+    },
+    {
       "name": "har_safety_monitor_test"
     },
     {
