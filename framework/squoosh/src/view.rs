@@ -1691,9 +1691,9 @@ mod tests {
 
         // At t > 0, opacity should be near 0.2 as per the custom timeline.
         assert!(
-            current_view.style.opacity > 0.19 && current_view.style.opacity < 0.21,
+            current_view.drawn_style().opacity > 0.19 && current_view.drawn_style().opacity < 0.21,
             "Opacity should match custom timeline at t>0, but got: {}",
-            current_view.style.opacity
+            current_view.drawn_style().opacity
         );
     }
     #[test]
@@ -1729,7 +1729,7 @@ mod tests {
             &layout_bounds,
         );
 
-        let opacity = current_view.style.opacity;
+        let opacity = current_view.drawn_style().opacity;
         assert!(
             opacity > 0.49 && opacity < 0.51,
             "Opacity should be 0.5 at halfway point, but got: {}",
