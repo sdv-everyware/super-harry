@@ -35,6 +35,13 @@ use std::collections::HashMap;
 use std::slice::IterMut;
 use std::time::Instant;
 
+/// The next drawn version (`SquooshView::drawn_version`). All views take their numbers from
+/// this one counter, so a number names one drawing of one view, also across trees.
+fn next_drawn_version() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Builder pattern implementation for SquooshView.
 ///
 /// Allows explicit construction of SquooshViews without a gigantic new() ctor.
@@ -193,6 +200,7 @@ impl SquooshViewBuilder {
             should_animate_children: false,
             drawn_style: None,
             drawn_drawable: None,
+            drawn_version: next_drawn_version(),
             update_request: UpdateRequest::None,
             list_data: self.list_data,
             variable_bindings: self.variable_bindings,
@@ -237,6 +245,13 @@ pub struct SquooshView {
     /// The drawable the view is drawn with this frame when an animation changes its shape
     /// (`apply_customization`); `drawable` itself is never written by a frame either.
     drawn_drawable: Option<Drawable>,
+    /// A number that changes whenever the view may draw something else: when the style or
+    /// the drawable it is drawn with changes (`drawn_style`, `drawn_drawable`), and when its
+    /// text does. Whoever keeps what it drew for the view can tell by this number alone that
+    /// the drawing is still good. The numbers of a tree built again are new, so it never
+    /// passes for the tree before it; a copy keeps the number until one of the two changes.
+    /// The layout bounds are not covered: layout and animation both write them in a frame.
+    drawn_version: u64,
     list_data: ListViewData,
     /// Bindings that link style properties to variables.
     variable_bindings: Vec<VariableBinding>,
@@ -272,6 +287,7 @@ impl SquooshView {
             should_animate_children: false,
             drawn_style: None,
             drawn_drawable: None,
+            drawn_version: next_drawn_version(),
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -303,6 +319,7 @@ impl SquooshView {
             should_animate_children: false,
             drawn_style: None,
             drawn_drawable: None,
+            drawn_version: next_drawn_version(),
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -336,6 +353,7 @@ impl SquooshView {
     where
         F: Fn(&str) -> Option<VariableValue>,
     {
+        self.resolved_design_written();
         for binding in &self.variable_bindings {
             if let Some(value) = resolver(&binding.var_id) {
                 match binding.target_field {
@@ -705,15 +723,38 @@ impl SquooshView {
         // Update the view's animated parameters.
         self.layout_params = view_params;
 
-        // The style to draw this frame; the resolved `style` stays as it is.
-        self.drawn_style = Some(customized_style);
-
         // The shape to draw this frame (an animation may change it); the resolved `drawable`
         // stays as it is, like the style.
-        self.drawn_drawable = match (out_shape, &self.drawable) {
+        let drawn_drawable = match (out_shape, &self.drawable) {
             (Some(shape), Drawable::Shape { .. }) => Some(Drawable::Shape { shape }),
             _ => None,
         };
+
+        // A frame that draws the view as the last one did keeps the drawn version: compared
+        // here, where the customizations and the animation have become one style and shape.
+        if self.drawn_style.as_ref() != Some(&customized_style)
+            || self.drawn_drawable != drawn_drawable
+        {
+            self.drawn_version = next_drawn_version();
+        }
+
+        // The style to draw this frame; the resolved `style` stays as it is.
+        self.drawn_style = Some(customized_style);
+        self.drawn_drawable = drawn_drawable;
+    }
+
+    /// See the `drawn_version` field.
+    pub fn drawn_version(&self) -> u64 {
+        self.drawn_version
+    }
+
+    /// The resolved style or drawable is about to be written. Before the first
+    /// `apply_customization` they are what is drawn, so the drawn version changes. After it
+    /// they are drawn only through the next `apply_customization`, which compares.
+    fn resolved_design_written(&mut self) {
+        if self.drawn_style.is_none() {
+            self.drawn_version = next_drawn_version();
+        }
     }
 
     /// The style the view is drawn with: the resolved style with the customizations and the
@@ -830,6 +871,7 @@ impl SquooshView {
     /// overrides. Modifying style directly can have unintended side effects
     /// on layout and rendering behavior.
     pub fn style_mut(&mut self) -> &mut Style {
+        self.resolved_design_written();
         &mut self.style
     }
 
@@ -851,7 +893,11 @@ impl SquooshView {
     /// Sets the text content of the view if it is a text drawable.
     pub fn set_text(&mut self, text: String) {
         if let Drawable::Text { content, .. } = &mut self.drawable {
-            *content = text;
+            // The text is drawn as it is here, no frame resolves it first.
+            if *content != text {
+                *content = text;
+                self.drawn_version = next_drawn_version();
+            }
         }
     }
 
@@ -876,6 +922,7 @@ impl SquooshView {
 
     /// Applies a style override to the view's current style.
     pub fn apply_style_override(&mut self, style_override: StyleOverride) {
+        self.resolved_design_written();
         if let Some(layout_override) = style_override.layout {
             if let Some(display) = layout_override.display {
                 self.style.layout.display = display;
@@ -1773,5 +1820,161 @@ mod tests {
             Some(&resized_bounds),
             "Fade-in animation without custom bounds timeline should dynamically track resized container bounds (TODO(b/418246702))"
         );
+    }
+
+    #[test]
+    fn test_drawn_version_follows_the_style_a_frame_draws() {
+        use customizations::render_customizations::{
+            RenderCustomizationCollection, RenderCustomizations,
+        };
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut view = SquooshViewBuilder::new()
+            .node_name("Node".to_string())
+            .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+            .build();
+        let built = view.drawn_version();
+
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        let drawn = view.drawn_version();
+        assert_ne!(drawn, built, "the first frame makes the drawn style");
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        assert_eq!(view.drawn_version(), drawn, "the same frame again");
+
+        // A customization that changes the drawn style.
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_opacity("Node", 0.5);
+        view.apply_customization(customizations.get("Node"), 1.0, &bounds);
+        let dimmed = view.drawn_version();
+        assert_ne!(dimmed, drawn);
+        view.apply_customization(customizations.get("Node"), 1.0, &bounds);
+        assert_eq!(view.drawn_version(), dimmed);
+
+        // The opacity of the parent is in the drawn style too, and in no customization of
+        // this view.
+        view.apply_customization(customizations.get("Node"), 0.5, &bounds);
+        assert_ne!(view.drawn_version(), dimmed);
+    }
+
+    #[test]
+    fn test_drawn_version_changes_with_every_frame_of_an_animation() {
+        use customizations::render_customizations::RenderCustomizationCollection;
+        let now = Instant::now();
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut view = SquooshViewBuilder::new().node_name("TestNode".to_string()).build();
+        view.style.opacity = 1.0;
+
+        // A fade-in of 500 ms.
+        view.animate_changes(
+            now,
+            &mut None,
+            true,
+            None::<&RenderCustomizationCollection>,
+            &bounds,
+            &None,
+            &Some(create_custom_spec(500)),
+        );
+        let mut frame = |millis: u64| {
+            view.update_animations(now + Duration::from_millis(millis));
+            view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+            view.drawn_version()
+        };
+
+        let early = frame(100);
+        let later = frame(250);
+        assert_ne!(early, later, "the animation moved on: another drawing");
+        // The animation is over: the frames draw the same.
+        let done = frame(600);
+        assert_ne!(later, done);
+        assert_eq!(frame(700), done);
+    }
+
+    #[test]
+    fn test_drawn_version_follows_the_text_and_the_resolved_style() {
+        use customizations::render_customizations::RenderCustomizationCollection;
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut view = SquooshViewBuilder::new()
+            .node_name("Clock".to_string())
+            .drawable(Drawable::Text { content: "07:30".to_string(), res_name: None })
+            .build();
+
+        let built = view.drawn_version();
+        view.set_text("07:30".to_string());
+        assert_eq!(view.drawn_version(), built, "the same text");
+        view.set_text("07:31".to_string());
+        let minute_later = view.drawn_version();
+        assert_ne!(minute_later, built);
+
+        // Before the first frame the resolved style is what is drawn: whatever writes it
+        // changes the drawing.
+        view.style_mut().opacity = 0.5;
+        let restyled = view.drawn_version();
+        assert_ne!(restyled, minute_later);
+        view.apply_style_override(StyleOverride { opacity: Some(0.75), ..Default::default() });
+        let overridden = view.drawn_version();
+        assert_ne!(overridden, restyled);
+        view.apply_variable_bindings(&|_: &str| None);
+        assert_ne!(view.drawn_version(), overridden);
+
+        // After it the resolved style is drawn through the next frame only.
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        let drawn = view.drawn_version();
+        view.style_mut().opacity = 0.25;
+        assert_eq!(view.drawn_version(), drawn, "not drawn yet");
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        let redrawn = view.drawn_version();
+        assert_ne!(redrawn, drawn);
+        // A write that changes nothing, as the layout pass does every frame.
+        view.style_mut().opacity = 0.25;
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        assert_eq!(view.drawn_version(), redrawn);
+    }
+
+    #[test]
+    fn test_drawn_version_follows_the_shape_a_frame_draws() {
+        use customizations::render_customizations::RenderCustomizationCollection;
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut view = SquooshViewBuilder::new()
+            .drawable(Drawable::Shape {
+                shape: Shape::RoundRect {
+                    corner_radii: [0.0, 0.0, 0.0, 0.0],
+                    corner_smoothing: 0.0,
+                    is_mask: false,
+                },
+            })
+            .variable_bindings(vec![VariableBinding {
+                var_id: "radius".to_string(),
+                target_field: BindingTarget::CornerRadius(0),
+            }])
+            .build();
+
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        let drawn = view.drawn_version();
+
+        // A variable rounds a corner of the resolved shape. The style stays as it is.
+        view.apply_variable_bindings(&|_: &str| {
+            Some(VariableValue { Value: Some(Value::Number(10.0)), ..Default::default() })
+        });
+        assert_eq!(view.drawn_version(), drawn, "not drawn yet");
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        let rounded = view.drawn_version();
+        assert_ne!(rounded, drawn);
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        assert_eq!(view.drawn_version(), rounded);
+    }
+
+    #[test]
+    fn test_drawn_version_is_new_for_a_built_view_and_kept_by_a_copy() {
+        let text = || {
+            SquooshViewBuilder::new()
+                .drawable(Drawable::Text { content: "07:30".to_string(), res_name: None })
+                .build()
+        };
+        let view = text();
+        assert_ne!(view.drawn_version(), text().drawn_version(), "built again: new numbers");
+
+        let mut copy = view.clone();
+        assert_eq!(copy.drawn_version(), view.drawn_version(), "a copy draws the same");
+        copy.set_text("07:31".to_string());
+        assert_ne!(copy.drawn_version(), view.drawn_version());
     }
 }

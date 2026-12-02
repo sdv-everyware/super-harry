@@ -211,6 +211,24 @@ pub enum DisplayListAppearance<'a> {
         /// The nesting level of the clip region to pop.
         level: i32,
     },
+    /// The start of a picture: the entries up to the matching `EndPicture` draw one subtree of
+    /// the view tree in its own coordinates (its position is in the transform pushed before).
+    /// A renderer may keep what it drew for a picture and draw that again in place of the
+    /// entries while the `content_hash` of the `EndPicture` is the same. The entries are
+    /// complete either way, so hit testing needs no renderer. Pictures nest.
+    BeginPicture {
+        /// The subtree: the unique id of its root view, stable from frame to frame.
+        id: u32,
+    },
+    /// The end of the picture `id`.
+    EndPicture {
+        /// The picture that ends.
+        id: u32,
+        /// A hash of what the entries of the picture draw. It is on the end marker because
+        /// the list is written in one walk of the tree: the hash is known when the subtree
+        /// is done.
+        content_hash: u64,
+    },
     /// An embedded image.
     Image {
         /// An identifier for the image.

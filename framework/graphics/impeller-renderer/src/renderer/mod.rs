@@ -22,6 +22,7 @@ mod debug;
 mod image;
 mod paints;
 mod path;
+mod pictures;
 mod rect;
 #[cfg(test)]
 mod rect_tests;

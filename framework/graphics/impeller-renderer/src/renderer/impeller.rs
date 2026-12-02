@@ -25,6 +25,7 @@ use crate::renderer::image::update_texture;
 use crate::renderer::path;
 use crate::renderer::path::build_impeller_path;
 use crate::renderer::path::render_path;
+use crate::renderer::pictures::{PictureCache, PictureStep, PictureWalk};
 use crate::renderer::rect::render_rect;
 use crate::renderer::resources::Image;
 use crate::renderer::resources::Resources;
@@ -86,12 +87,15 @@ pub struct ImpellerRenderer {
     height: u32,
     fbo: Option<gl::types::GLint>,
     typography_context: impeller::TypographyContext,
+    /// The pictures of the last frame, drawn again while their content is the same.
+    pictures: PictureCache<impeller::DisplayList>,
     dpi: f32,
     display_rotation: DisplayRotation,
     screenshot: Option<Vec<u8>>,
     debug_actions: DebugActions,
     /// The external images that a display plane shows this frame (`ExternalImage::on_plane`):
-    /// drawn as transparent holes.
+    /// drawn as transparent holes. A change of the set drops the kept pictures, so that the
+    /// ones with such an image are recorded again, with the hole or with the image.
     holes: HashSet<String>,
 }
 
@@ -168,6 +172,7 @@ impl Default for ImpellerRenderer {
             height: 0,
             fbo: None,
             typography_context: impeller::TypographyContext::default(),
+            pictures: PictureCache::default(),
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::default(),
             screenshot: None,
@@ -188,6 +193,8 @@ impl Drop for ImpellerRenderer {
                 log::error!("Failed to make GL context current during Renderer drop: {:?}", e);
             }
         }
+        // The kept pictures hold textures: they go first, while the context is there.
+        self.pictures.clear();
         self.resources = Resources::default();
         self.raw_image_storage = ResourceManager::default();
         self.typography_context = impeller::TypographyContext::default();
@@ -259,6 +266,7 @@ impl ImpellerRenderer {
             height: 0,
             fbo: None,
             typography_context: impeller::TypographyContext::new(),
+            pictures: PictureCache::default(),
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::CW0,
             screenshot: None,
@@ -524,6 +532,8 @@ impl Renderer for ImpellerRenderer {
             unsafe { self.typography_context.register_font(&mapping, std::ptr::null_mut(), None) };
 
         if result {
+            // A kept picture has its texts in the fonts that were there when it was recorded.
+            self.pictures.clear();
             Ok(())
         } else {
             Err(HarError::Msg("Failed to register font".to_string()))
@@ -532,6 +542,7 @@ impl Renderer for ImpellerRenderer {
 
     fn clear_fonts(&mut self) -> Result<(), HarError> {
         self.typography_context = impeller::TypographyContext::new();
+        self.pictures.clear();
         Ok(())
     }
 
@@ -583,6 +594,7 @@ impl Renderer for ImpellerRenderer {
         }
         if holes != self.holes {
             log::info!("External images on display planes: {holes:?}");
+            self.pictures.clear();
             self.holes = holes;
         }
 
@@ -613,8 +625,38 @@ impl Renderer for ImpellerRenderer {
         );
 
         let build_span = tracing::info_span!("build ImpellerDisplayList").entered();
+        // A picture (display_list BeginPicture) that an earlier frame drew the same is drawn
+        // from what that frame recorded, and its entries are skipped. Any other picture is
+        // recorded into a builder of its own and kept: `dlb` is that builder until the picture
+        // ends, and the builders of the pictures around it wait in `outer_builders`.
+        self.pictures.begin_frame(display_list);
+        let mut walk = PictureWalk::default();
+        let mut outer_builders = Vec::new();
         for entry in display_list {
+            match walk.step(&self.pictures, &entry.appearance) {
+                PictureStep::Draw => {}
+                PictureStep::Skip => continue,
+                PictureStep::DrawKept(picture) => {
+                    dlb.draw_display_list(picture, 1.0);
+                    continue;
+                }
+                PictureStep::BeginRecording => {
+                    outer_builders.push(std::mem::replace(&mut dlb, DisplayListBuilder::new(None)));
+                    continue;
+                }
+                PictureStep::EndRecording { id, content_hash } => {
+                    let recorded = dlb.create_display_list();
+                    if let Some(outer) = outer_builders.pop() {
+                        dlb = outer;
+                    }
+                    dlb.draw_display_list(self.pictures.insert(id, content_hash, recorded), 1.0);
+                    continue;
+                }
+            }
             match &entry.appearance {
+                // The picture markers draw nothing, and the walk above has taken them.
+                DisplayListAppearance::BeginPicture { .. }
+                | DisplayListAppearance::EndPicture { .. } => {}
                 DisplayListAppearance::PushTransform3D { transform, .. } => {
                     dlb.save();
                     let t = squoosh_transform_2_impeller_rowmatrix4(transform);
@@ -1003,6 +1045,8 @@ impl Renderer for ImpellerRenderer {
         self.dpi = dpi;
         self.width = width;
         self.height = height;
+        // The kept pictures were recorded for the old surface.
+        self.pictures.clear();
 
         // Resize the Impeller surface.
         let size = ImpellerISize { width: self.width as i64, height: self.height as i64 };
@@ -1280,6 +1324,7 @@ impl Renderer for ImpellerRenderer {
                     "Failed to attach backing to existing texture: {:?}. Recreating texture...",
                     e
                 );
+                self.pictures.clear();
                 return create_and_bind_new_texture(
                     &mut self.resources,
                     self.impeller_context.as_ref().expect("Impeller context missing"),
@@ -1296,6 +1341,8 @@ impl Renderer for ImpellerRenderer {
             Ok(())
         } else {
             log::trace!("Creating external image: {} {}x{}", &tag, width, height);
+            // A kept picture that draws the tag holds the old texture, or none: recorded again.
+            self.pictures.clear();
             create_and_bind_new_texture(
                 &mut self.resources,
                 self.impeller_context.as_ref().expect("Impeller context missing"),

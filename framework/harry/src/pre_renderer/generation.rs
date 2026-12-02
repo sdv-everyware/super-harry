@@ -38,6 +38,8 @@ use squoosh::drawable::style::Style;
 use squoosh::drawable::transform::Transform;
 use squoosh::transform::DecomposedMatrix2D;
 use squoosh::view::SquooshView;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 /// Helper macro to conditionally include a name in DisplayListEntry.
 /// The name is included if `_override` is true, if debug assertions are enabled or
@@ -86,6 +88,7 @@ impl<'a> PreRenderer<'a> {
             0,
             parent_absolute_bounds,
             allocator,
+            &mut PictureHashes::default(),
         )
     }
 
@@ -99,6 +102,7 @@ impl<'a> PreRenderer<'a> {
         level: i32,
         parent_absolute_bounds: Option<Rect>,
         allocator: &mut rustutils::bump::Bump<'bump>,
+        pictures: &mut PictureHashes,
     ) -> Result<(), rustutils::bump::AllocError> {
         let view_name = view.node_name();
         let Some(bounds) = view.layout_params().bounds().copied() else {
@@ -177,13 +181,34 @@ impl<'a> PreRenderer<'a> {
             name: get_name!(allocator, format!("{}_PushTransform", view_name), false),
             interactive: false,
         });
-        trailing_entries.push(DisplayListEntry {
+        let pop_transform = DisplayListEntry {
             bounds,
             absolute_bounds,
             appearance: DisplayListAppearance::PopTransform3D { level },
             name: get_name!(allocator, format!("{}_PopTransform", view_name), false),
             interactive: false,
-        });
+        };
+
+        // A picture: the subtree in its own coordinates (the transform above stays outside),
+        // so a renderer can keep what it drew for it and draw that again while the content is
+        // the same, wherever the subtree moved to (display_list BeginPicture). Pictures are
+        // the children of the root and the rows of lists, which a scrolling list moves with
+        // position overrides.
+        let is_picture = level == 1 || view_name.contains("@$List-");
+        // Where a position override puts the node is in the transform above: it belongs to
+        // the pictures around the node, not to its own.
+        pictures.add(view_customization.get_node_position_override());
+        if is_picture {
+            dl.push(DisplayListEntry {
+                bounds,
+                absolute_bounds,
+                appearance: DisplayListAppearance::BeginPicture { id: view.unique_id() },
+                name: get_name!(allocator, format!("{}_BeginPicture", view_name), false),
+                interactive: false,
+            });
+            pictures.begin();
+        }
+        pictures.add(node_content_hash(view, &bounds, view_customization));
 
         // Check for a rotation-style meter customization here.
         if let Some(xform) = maybe_get_rotation_meter(style, view_customization) {
@@ -557,6 +582,9 @@ impl<'a> PreRenderer<'a> {
                     .create_text_appearance(view_name, style, &bounds, res_name, content);
                 let final_appearance = match appearance {
                     DisplayListAppearance::Text { area, text, style } => {
+                        // The text as it is drawn: a customization or the locale may have
+                        // replaced the view's own.
+                        pictures.add(&*text);
                         let text_allocated = allocator.alloc_str(text.as_ref())?;
                         DisplayListAppearance::Text {
                             area,
@@ -579,6 +607,11 @@ impl<'a> PreRenderer<'a> {
                 let final_appearance = self
                     .text_helper
                     .create_styled_text_appearance(style, &bounds, res_name, content, allocator)?;
+                if let DisplayListAppearance::StyledText { text, .. } = &final_appearance {
+                    for run in text.iter() {
+                        pictures.add(&*run.text);
+                    }
+                }
                 dl.push(DisplayListEntry {
                     bounds,
                     absolute_bounds,
@@ -694,6 +727,8 @@ impl<'a> PreRenderer<'a> {
 
         let current_trailing_index = trailing_entries.len();
         if row_group_shift.abs() > LAYOUT_EPSILON {
+            // The shifts of a baseline row come from measured baselines, not from the views.
+            pictures.add(row_group_shift.to_bits());
             let group_xform = Transform::make_translate(0.0, row_group_shift, 0.0);
             dl.push(DisplayListEntry {
                 bounds,
@@ -725,6 +760,7 @@ impl<'a> PreRenderer<'a> {
 
             let child_shift = child_shifts.get(&child_idx).copied().unwrap_or(0.0);
             if child_shift.abs() > LAYOUT_EPSILON {
+                pictures.add(child_shift.to_bits());
                 let xform = Transform::make_translate(0.0, child_shift, 0.0);
                 dl.push(DisplayListEntry {
                     bounds,
@@ -780,6 +816,7 @@ impl<'a> PreRenderer<'a> {
                 child_level,
                 Some(absolute_bounds),
                 allocator,
+                pictures,
             );
 
             if child_customization.is_some() {
@@ -844,9 +881,67 @@ impl<'a> PreRenderer<'a> {
         while let Some(entry) = trailing_entries.pop() {
             dl.push(entry);
         }
+        if is_picture {
+            dl.push(DisplayListEntry {
+                bounds,
+                absolute_bounds,
+                appearance: DisplayListAppearance::EndPicture {
+                    id: view.unique_id(),
+                    content_hash: pictures.end(),
+                },
+                name: get_name!(allocator, format!("{}_EndPicture", view_name), false),
+                interactive: false,
+            });
+        }
+        dl.push(pop_transform);
 
         Ok(())
     }
+}
+
+/// The hashes of the pictures the walk is inside of, the innermost last. A picture is drawn
+/// with the pictures nested in it, so what a node draws goes into all of them.
+#[derive(Default)]
+struct PictureHashes(Vec<DefaultHasher>);
+
+impl PictureHashes {
+    /// Starts the hash of a picture inside the open ones.
+    fn begin(&mut self) {
+        self.0.push(DefaultHasher::new());
+    }
+
+    /// Ends the innermost picture and returns its hash.
+    fn end(&mut self) -> u64 {
+        self.0.pop().map_or(0, |hasher| hasher.finish())
+    }
+
+    /// Adds `value` to the hash of every open picture.
+    fn add(&mut self, value: impl Hash) {
+        for hasher in &mut self.0 {
+            value.hash(hasher);
+        }
+    }
+}
+
+/// A hash of what `view` draws in its own coordinates: its drawn version (squoosh: the style
+/// and the drawable it is drawn with), its layout bounds and the customizations that the
+/// display list reads for it. A few words per node instead of a hash of its entries, and as
+/// good as long as the entries are made from these alone; what else they are made from is
+/// added where it is read.
+fn node_content_hash(
+    view: &SquooshView,
+    bounds: &Rect,
+    customization: Option<&impl Customized>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    view.unique_id().hash(&mut hasher);
+    view.drawn_version().hash(&mut hasher);
+    [bounds.x, bounds.y, bounds.width, bounds.height].map(f32::to_bits).hash(&mut hasher);
+    customization.get_meter_value().map(f32::to_bits).hash(&mut hasher);
+    customization.get_image_content().hash(&mut hasher);
+    customization.get_external_image_content().hash(&mut hasher);
+    customization.get_debug_outline().hash(&mut hasher);
+    hasher.finish()
 }
 
 fn get_customized_children<'a, T: Customized>(
@@ -1020,10 +1115,13 @@ fn bounded_height(style: &Style) -> Option<f32> {
 mod tests {
     use super::*;
     use crate::pre_renderer::test_utils::tests::create_test_prerenderer;
+    use customizations::render_customizations::NodePositionOverride;
     use customizations::render_customizations::{ListCustomization, RenderCustomizationCollection};
     use customizations::render_customizations::{NodeSelector, RenderCustomizations};
+    use customizations::{ExternalImageContent, ImageContentData};
     use dc_bundle::design_compose_definition::DesignComposeDefinition;
     use har_graphics_types::Color;
+    use har_types::resources::ResourceToken;
     use squoosh::drawable::bounds::Size;
     use squoosh::drawable::layout::{AlignItems, Dimension};
     use squoosh::drawable::style::{Background, StrokeWeight, Style};
@@ -1363,5 +1461,449 @@ mod tests {
         );
         assert!((shifts[0] - (-4.56)).abs() < 0.01, "Unexpected shift for child1: {}", shifts[0]);
         assert!((shifts[1] - (-5.56)).abs() < 0.01, "Unexpected shift for child2: {}", shifts[1]);
+    }
+
+    /// A view with layout bounds: a text when `text` is given, a rectangle otherwise.
+    fn picture_test_view(
+        name: &str,
+        id: u32,
+        bounds: Rect,
+        text: Option<&str>,
+        children: Vec<SquooshView>,
+    ) -> SquooshView {
+        let drawable = match text {
+            Some(text) => Drawable::Text { content: text.to_string(), res_name: None },
+            None => Drawable::Shape { shape: Shape::Rect { is_mask: false } },
+        };
+        picture_test_builder(name, id, bounds).drawable(drawable).children(children).build()
+    }
+
+    fn picture_test_builder(name: &str, id: u32, bounds: Rect) -> SquooshViewBuilder {
+        SquooshViewBuilder::new().node_name(name.to_string()).unique_id(id).layout_params(
+            SquooshViewParams {
+                bounds: Some(bounds),
+                view_size: Some(bounds.size()),
+                transform: None,
+                opacity: Some(1.0),
+                backgrounds: Some(vec![]),
+                stroke: Some(Default::default()),
+                container_shape: None,
+            },
+        )
+    }
+
+    /// A root with two widgets, each with a text label.
+    fn two_widgets() -> SquooshView {
+        let widget = |name: &str, id: u32, x: f32, text: &str| {
+            let label = picture_test_view(
+                &format!("{name}/label"),
+                id + 1,
+                Rect::new(0.0, 0.0, 80.0, 20.0),
+                Some(text),
+                vec![],
+            );
+            picture_test_view(name, id, Rect::new(x, 0.0, 100.0, 50.0), None, vec![label])
+        };
+        picture_test_view(
+            "root",
+            1,
+            Rect::new(0.0, 0.0, 200.0, 50.0),
+            None,
+            vec![widget("clock", 10, 0.0, "07:30"), widget("weather", 20, 100.0, "5 C")],
+        )
+    }
+
+    /// The label of the widget `index` of `two_widgets`.
+    fn label_mut(root: &mut SquooshView, index: usize) -> &mut SquooshView {
+        root.children_mut().nth(index).unwrap().children_mut().next().unwrap()
+    }
+
+    /// Generates the display list of `root` and returns what `read` makes of it.
+    fn generate<T>(
+        root: &SquooshView,
+        customizations: RenderCustomizations,
+        read: impl FnOnce(&DisplayList) -> T,
+    ) -> T {
+        let doc = DesignComposeDefinition::default();
+        let mut repository = SquooshVariantRepository::new(None);
+        let mut prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
+        generate_with(&mut prerenderer, root, read)
+    }
+
+    fn generate_with<T>(
+        prerenderer: &mut PreRenderer,
+        root: &SquooshView,
+        read: impl FnOnce(&DisplayList) -> T,
+    ) -> T {
+        let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+        let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
+        let entries = bump.alloc_vec(2048).unwrap();
+        let mut dl = DisplayList::new(entries);
+        prerenderer
+            .generate_dl(&mut dl, root, root.layout_params().bounds().cloned(), &mut bump)
+            .unwrap();
+        read(&dl)
+    }
+
+    /// The id and the hash of every picture, from the end markers in their order.
+    fn picture_hashes(dl: &DisplayList) -> Vec<(u32, u64)> {
+        dl.iter()
+            .filter_map(|entry| match entry.appearance {
+                DisplayListAppearance::EndPicture { id, content_hash } => Some((id, content_hash)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The picture markers, the texts and the transforms of the nodes of `levels`, in the
+    /// order of the list.
+    fn picture_markers(dl: &DisplayList, levels: std::ops::RangeInclusive<i32>) -> String {
+        dl.iter()
+            .filter_map(|entry| match &entry.appearance {
+                DisplayListAppearance::PushTransform3D { level, .. } if levels.contains(level) => {
+                    Some("push".to_string())
+                }
+                DisplayListAppearance::PopTransform3D { level } if levels.contains(level) => {
+                    Some("pop".to_string())
+                }
+                DisplayListAppearance::BeginPicture { id } => Some(format!("begin {id}")),
+                DisplayListAppearance::EndPicture { id, .. } => Some(format!("end {id}")),
+                DisplayListAppearance::Text { text, .. } => Some(format!("text {text}")),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    #[test]
+    fn test_widgets_are_pictures_with_the_transform_outside() {
+        let markers =
+            generate(&two_widgets(), RenderCustomizations::new(), |dl| picture_markers(dl, 1..=1));
+        // The children of the root, each inside its own transform, with its entries complete.
+        assert_eq!(
+            markers,
+            "push, begin 10, text 07:30, end 10, pop, \
+             push, begin 20, text 5 C, end 20, pop"
+        );
+    }
+
+    #[test]
+    fn test_a_picture_hash_follows_what_the_picture_draws() {
+        let hashes =
+            |root: &SquooshView, customizations| generate(root, customizations, picture_hashes);
+        let mut root = two_widgets();
+        let first = hashes(&root, RenderCustomizations::new());
+        assert_eq!(first.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [10, 20]);
+        assert_eq!(hashes(&root, RenderCustomizations::new()), first, "nothing changed");
+
+        // The clock's text, set in place as a frame sets it.
+        label_mut(&mut root, 0).set_text("07:31".to_string());
+        let minute_later = hashes(&root, RenderCustomizations::new());
+        assert_ne!(minute_later[0], first[0], "the clock's picture changed");
+        assert_eq!(minute_later[1], first[1], "the weather's did not");
+
+        // A text that only the text helper knows: the view still says 07:31.
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_text_content("clock/label", "07:32");
+        let customized = hashes(&root, customizations);
+        assert_ne!(customized[0], minute_later[0]);
+        assert_eq!(customized[1], minute_later[1]);
+
+        // A moved widget keeps its picture: its position is in the transform outside.
+        let mut customizations = RenderCustomizations::new();
+        customizations
+            .set_node_position_override("weather", NodePositionOverride::new(Some(120.0), None));
+        assert_eq!(hashes(&root, customizations), minute_later, "moved as a whole");
+
+        // A node moved inside a picture changes the picture.
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_node_position_override(
+            "weather/label",
+            NodePositionOverride::new(None, Some(8.0)),
+        );
+        let label_moved = hashes(&root, customizations);
+        assert_eq!(label_moved[0], minute_later[0]);
+        assert_ne!(label_moved[1], minute_later[1]);
+
+        // What a customization makes the display list draw for a node.
+        let customize: [fn(&mut RenderCustomizations); 4] = [
+            |c| c.set_debug_outline("weather/label", Color::BLACK),
+            |c| c.set_meter_value("weather/label", 0.5),
+            |c| c.set_external_image("weather", ExternalImageContent::new("camera")),
+            |c| c.set_image("weather", ImageContentData::new(ResourceToken::new(1, 2), 8, 8)),
+        ];
+        for customize in customize {
+            let mut customizations = RenderCustomizations::new();
+            customize(&mut customizations);
+            let customized = hashes(&root, customizations);
+            assert_eq!(customized[0], minute_later[0]);
+            assert_ne!(customized[1], minute_later[1]);
+        }
+
+        // A tree built again draws the same, but no picture of the old one is taken for it.
+        let mut rebuilt = two_widgets();
+        label_mut(&mut rebuilt, 0).set_text("07:31".to_string());
+        let rebuilt = hashes(&rebuilt, RenderCustomizations::new());
+        assert_ne!(rebuilt[0], minute_later[0]);
+        assert_ne!(rebuilt[1], minute_later[1]);
+
+        // The layout bounds of a node: the layout writes them every frame, so they are not
+        // in the view's drawn version.
+        label_mut(&mut root, 1).set_layout_bounds(Rect::new(0.0, 0.0, 90.0, 20.0));
+        let laid_out = hashes(&root, RenderCustomizations::new());
+        assert_eq!(laid_out[0], minute_later[0]);
+        assert_ne!(laid_out[1], minute_later[1]);
+    }
+
+    #[test]
+    fn test_a_picture_hash_follows_the_language_of_its_texts() {
+        use har_platform_api::i18n::api::LocalizedContentProvider;
+        use har_platform_api::i18n::locale::Locale;
+        use har_platform_api::i18n::localized_resource::{
+            LocalizedResource, LocalizedText, LocalizedTextList,
+        };
+        use squoosh::drawable::text::TextStyle;
+        use squoosh::drawable::text::{FontStyle, LineHeight, StyledTextRun, TextDecoration};
+        use std::sync::{Arc, Mutex};
+
+        /// Has every text in every language: the text says which one.
+        struct AllLanguages(Locale);
+        impl LocalizedContentProvider for AllLanguages {
+            fn set_locale(&mut self, locale: &Locale) {
+                self.0 = locale.clone();
+            }
+            fn current_locale(&self) -> &Locale {
+                &self.0
+            }
+            fn localize(&self, locale: &Locale, name: &String) -> Option<LocalizedResource> {
+                let text = LocalizedText::new(format!("{name} in {locale:?}"));
+                match name.as_str() {
+                    "plain" => Some(LocalizedResource::Text(text)),
+                    "styled" => {
+                        Some(LocalizedResource::TextList(LocalizedTextList { texts: vec![text] }))
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        // Three widgets: a text and a styled text with a resource, and a text without one.
+        let bounds = Rect::new(0.0, 0.0, 80.0, 20.0);
+        let run = StyledTextRun {
+            text: "styled".to_string(),
+            style: TextStyle {
+                text_color: Background::Clear,
+                font_size: 12.0,
+                font_family: None,
+                font_weight: 400.0,
+                font_style: FontStyle::Normal,
+                letter_spacing: 0.0,
+                line_height: LineHeight::Pixels(20.0),
+                text_decoration: TextDecoration::None,
+            },
+        };
+        let plain = Drawable::Text { content: "plain".into(), res_name: Some("plain".into()) };
+        let styled = Drawable::StyledText { content: vec![run], res_name: Some("styled".into()) };
+        let children = vec![
+            picture_test_builder("plain", 10, bounds).drawable(plain).build(),
+            picture_test_builder("styled", 20, bounds).drawable(styled).build(),
+            picture_test_view("fixed", 30, bounds, Some("fixed"), vec![]),
+        ];
+        let root = picture_test_view("root", 1, bounds, None, children);
+
+        let hashes = |language: &str| {
+            let doc = DesignComposeDefinition::default();
+            let mut repository = SquooshVariantRepository::new(None);
+            let mut prerenderer = PreRenderer::new(
+                std::time::Instant::now(),
+                &doc,
+                &None,
+                None,
+                RenderCustomizations::new(),
+                None,
+                Arc::new(Mutex::new(AllLanguages(Locale::LocaleString(language.to_string())))),
+                None,
+                &mut repository,
+                Arc::new(Mutex::new(std::collections::HashMap::new())),
+            );
+            generate_with(&mut prerenderer, &root, picture_hashes)
+        };
+
+        let english = hashes("en");
+        assert_eq!(hashes("en"), english);
+        // The views are the same, the texts that are drawn for them are not.
+        let german = hashes("de");
+        assert_ne!(german[0], english[0], "the text");
+        assert_ne!(german[1], english[1], "the styled text");
+        assert_eq!(german[2], english[2], "the text without a resource");
+    }
+
+    #[test]
+    fn test_a_picture_hash_follows_the_baseline_shifts_of_a_row() {
+        // A baseline row of two texts, the only widget of the root.
+        let text = |name: &str, id: u32, bounds: Rect| {
+            picture_test_builder(name, id, bounds)
+                .style(Style {
+                    text_align_vertical: TextAlignVertical::Baseline,
+                    opacity: 1.0,
+                    ..Default::default()
+                })
+                .drawable(Drawable::Text { content: name.to_string(), res_name: None })
+                .build()
+        };
+        let mut row_style = Style { opacity: 1.0, ..Default::default() };
+        row_style.layout.align_items = AlignItems::Baseline;
+        let row = picture_test_builder("row", 10, Rect::new(0.0, 0.0, 100.0, 36.0))
+            .style(row_style)
+            .children(vec![
+                text("speed", 11, Rect::new(0.0, 1.0, 43.0, 32.0)),
+                text("unit", 12, Rect::new(50.0, 14.0, 44.0, 20.0)),
+            ])
+            .build();
+        let root = picture_test_view("root", 1, Rect::new(0.0, 0.0, 100.0, 36.0), None, vec![row]);
+
+        // The shifts come from the baselines that the layout measured, here as in
+        // test_generate_dl_baseline_text_only.
+        let hashes = |unit_baseline: f32| {
+            let doc = DesignComposeDefinition::default();
+            let mut repository = SquooshVariantRepository::new(None);
+            let mut prerenderer =
+                create_test_prerenderer(&doc, RenderCustomizations::new(), &mut repository);
+            prerenderer.text_helper.baseline_cache.lock().unwrap().insert(11, 27.44);
+            prerenderer.text_helper.baseline_cache.lock().unwrap().insert(12, unit_baseline);
+            generate_with(&mut prerenderer, &root, picture_hashes)
+        };
+
+        let first = hashes(16.66);
+        assert_eq!(first.len(), 1);
+        assert_eq!(hashes(16.66), first);
+        // Another font was loaded and measured: no view changed, the row is drawn shifted.
+        assert_ne!(hashes(12.0), first);
+    }
+
+    #[test]
+    fn test_a_picture_hash_follows_the_style_a_frame_draws() {
+        let hashes =
+            |root: &SquooshView| generate(root, RenderCustomizations::new(), picture_hashes);
+        let frame = |root: &mut SquooshView, parent_opacity: f32| {
+            let label = label_mut(root, 1);
+            let bounds = *label.layout_params().bounds().unwrap();
+            label.apply_customization(
+                None::<&RenderCustomizationCollection>,
+                parent_opacity,
+                &bounds,
+            );
+        };
+        let mut root = two_widgets();
+
+        // A frame makes the drawn style of the weather label, as the animation pass does.
+        frame(&mut root, 1.0);
+        let drawn = hashes(&root);
+        frame(&mut root, 1.0);
+        assert_eq!(hashes(&root), drawn, "the same frame again: the pictures are kept");
+
+        // The next frame draws the label fainter: an animation, or the opacity of a node
+        // above it. No customization of the label and nothing in its resolved style says so.
+        frame(&mut root, 0.5);
+        let faded = hashes(&root);
+        assert_eq!(faded[0], drawn[0], "the clock is drawn as before");
+        assert_ne!(faded[1], drawn[1], "the weather is not");
+    }
+
+    #[test]
+    fn test_a_list_row_is_a_picture_inside_its_widget() {
+        // The rows have the names that the overrides pass gives the clones of a list item;
+        // what is inside a clone keeps its name.
+        let row = |name: &str, id: u32, y: f32, text: &str| {
+            let label_bounds = Rect::new(0.0, 0.0, 80.0, 20.0);
+            let label = picture_test_view("label", id + 1, label_bounds, Some(text), vec![]);
+            picture_test_view(name, id, Rect::new(0.0, y, 100.0, 20.0), None, vec![label])
+        };
+        let list = picture_test_view(
+            "list",
+            20,
+            Rect::new(0.0, 0.0, 100.0, 50.0),
+            None,
+            vec![row("list@$List-a", 30, 0.0, "a"), row("list@$List-b", 40, 20.0, "b")],
+        );
+        let mut root =
+            picture_test_view("root", 1, Rect::new(0.0, 0.0, 100.0, 50.0), None, vec![list]);
+
+        let markers = generate(&root, RenderCustomizations::new(), |dl| picture_markers(dl, 1..=2));
+        assert_eq!(
+            markers,
+            "push, begin 20, \
+             push, begin 30, text a, end 30, pop, \
+             push, begin 40, text b, end 40, pop, \
+             end 20, pop"
+        );
+
+        let hashes =
+            |root: &SquooshView, customizations| generate(root, customizations, picture_hashes);
+        let first = hashes(&root, RenderCustomizations::new());
+        assert_eq!(first.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [30, 40, 20]);
+
+        // A scrolling list moves its rows: the rows are drawn as before, the list is not.
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_node_position_override(
+            "list@$List-b",
+            NodePositionOverride::new(None, Some(12.0)),
+        );
+        let scrolled = hashes(&root, customizations);
+        assert_eq!(scrolled[0], first[0], "row a");
+        assert_eq!(scrolled[1], first[1], "row b moved as a whole");
+        assert_ne!(scrolled[2], first[2], "the list draws row b somewhere else");
+
+        // What a row draws is drawn by the list too.
+        let row_b = root.children_mut().next().unwrap().children_mut().nth(1).unwrap();
+        row_b.children_mut().next().unwrap().set_text("B".to_string());
+        let changed = hashes(&root, RenderCustomizations::new());
+        assert_eq!(changed[0], first[0], "row a");
+        assert_ne!(changed[1], first[1], "row b");
+        assert_ne!(changed[2], first[2], "the list");
+    }
+
+    #[test]
+    fn test_the_frames_of_a_kept_tree_keep_their_picture_hashes() {
+        use crate::pre_render_cache::PreRenderCache;
+        use dc_bundle::definition::NodeQuery;
+        use dc_bundle::variable::VariableMap;
+
+        let doc = DesignComposeDefinition {
+            variable_map: protobuf::MessageField::some(VariableMap::default()),
+            ..Default::default()
+        };
+        let mut repository = SquooshVariantRepository::new(None);
+        repository.insert(NodeQuery::name("root").encode(), two_widgets());
+        // A frame through the whole pipeline, on the tree that `cache` keeps.
+        let mut frame = |cache: &mut PreRenderCache, customizations: RenderCustomizations| {
+            let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+            let capacity = backing.len();
+            let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
+            let mut prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
+            let (dl, _) = prerenderer.render("root", cache, vec![], &mut bump, capacity).unwrap();
+            picture_hashes(&dl)
+        };
+
+        let mut cache = PreRenderCache::default();
+        let first = frame(&mut cache, RenderCustomizations::new());
+        assert_eq!(first.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [10, 20]);
+        // The same tree is laid out, animated and drawn again: nothing a frame writes into
+        // it may look like a change.
+        assert_eq!(frame(&mut cache, RenderCustomizations::new()), first);
+        assert_eq!(frame(&mut cache, RenderCustomizations::new()), first);
+
+        // A customization that reaches the display list through the drawn style only.
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_opacity("weather/label", 0.5);
+        let dimmed = frame(&mut cache, customizations.clone());
+        assert_eq!(dimmed[0], first[0], "the clock is drawn as before");
+        assert_ne!(dimmed[1], first[1], "the weather is not");
+        assert_eq!(frame(&mut cache, customizations), dimmed);
+
+        // Another tree of the same design: its pictures are not the first tree's.
+        let other = frame(&mut PreRenderCache::default(), RenderCustomizations::new());
+        assert_ne!(other[0], first[0]);
+        assert_ne!(other[1], first[1]);
     }
 }
