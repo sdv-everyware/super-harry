@@ -401,6 +401,28 @@ impl EvdevService {
             let devices = find_input_devices(devices_paths)?;
             return Self::with_devices_scaled(display_id, devices, display_size, callback);
         }
+        Self::start_watching(
+            display_id,
+            display_size,
+            callback,
+            watch_for_new_devices,
+            input_device_paths,
+        )
+    }
+
+    /// The devices in /dev/input now and the ones that appear later. `watch` sets the watch
+    /// up and `present` lists the nodes that are there now: parameters, so that a test can
+    /// refuse the watch.
+    fn start_watching<F>(
+        display_id: DisplayId,
+        display_size: Option<(u32, u32)>,
+        callback: F,
+        watch: impl FnOnce() -> Result<(inotify::Inotify, bool), EvdevError>,
+        present: impl Fn() -> Result<Vec<PathBuf>, EvdevError>,
+    ) -> Result<Self, EvdevError>
+    where
+        F: Fn(UserInputEvent) + Send + Sync + 'static,
+    {
         log::info!("Starting evdev service for display {} (with hotplug)", display_id);
         let callback = Arc::new(callback);
         let service = Self { stop: Arc::new(AtomicBool::new(false)), handles: Arc::default() };
@@ -409,15 +431,23 @@ impl EvdevService {
         // `opened` keeps it from being opened twice. Early in the boot /dev/input does not exist
         // yet (ueventd creates it with the first input device): then /dev is watched until it
         // appears.
-        let mut inotify = inotify::Inotify::init()?;
-        let mut input_watched = watch_input_dir(&mut inotify)?;
+        let (mut inotify, mut input_watched) = match watch() {
+            Ok(watch) => watch,
+            Err(e) => {
+                // The system may refuse the watch: a policy can let the process read
+                // /dev/input and not watch it. The devices that are there now still work; one
+                // that appears later is not seen.
+                log::warn!("Cannot watch {INPUT_DIR} for new devices ({e}); using the ones there now");
+                for path in present()? {
+                    open_and_spawn(&service, &opened, path, display_id, display_size, &callback);
+                }
+                return Ok(service);
+            }
+        };
         if input_watched {
-            for path in input_device_paths()? {
+            for path in present()? {
                 open_and_spawn(&service, &opened, path, display_id, display_size, &callback);
             }
-        } else {
-            log::info!("{INPUT_DIR} does not exist yet; waiting for it");
-            inotify.watches().add("/dev", inotify::WatchMask::CREATE)?;
         }
         let watcher = {
             let service = Self { stop: service.stop.clone(), handles: service.handles.clone() };
@@ -612,6 +642,18 @@ where
             opened.lock().expect("evdev paths").remove(&path);
         }
     })
+}
+
+/// Sets up the watch for new input nodes: on /dev/input, or on /dev while /dev/input does not
+/// exist yet. The flag says whether /dev/input is watched.
+fn watch_for_new_devices() -> Result<(inotify::Inotify, bool), EvdevError> {
+    let mut inotify = inotify::Inotify::init()?;
+    let input_watched = watch_input_dir(&mut inotify)?;
+    if !input_watched {
+        log::info!("{INPUT_DIR} does not exist yet; waiting for it");
+        inotify.watches().add("/dev", inotify::WatchMask::CREATE)?;
+    }
+    Ok((inotify, input_watched))
 }
 
 /// Watches /dev/input for new nodes; false when it does not exist yet.
@@ -1070,6 +1112,31 @@ mod tests {
                 assert_eq!(e.event_type, RawInputEventType::TouchEnd);
             }
             _ => panic!("Expected RawUserInputEvent"),
+        }
+    }
+
+    #[test]
+    fn test_a_refused_watch_leaves_the_devices_that_are_there() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // What a policy does that lets the process read /dev/input and not watch it.
+        let refused = || {
+            Err(EvdevError::ReadDir(std::io::Error::from(std::io::ErrorKind::PermissionDenied)))
+        };
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counted = scans.clone();
+        let present = move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        };
+
+        let service =
+            EvdevService::start_watching(DisplayId::new(1), None, |_event| {}, refused, present);
+
+        assert!(service.is_ok(), "a watch the system refuses must not leave the display without input");
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "the devices there at the start are looked for");
+        for handle in service.unwrap().stop() {
+            let _ = handle.join();
         }
     }
 }
