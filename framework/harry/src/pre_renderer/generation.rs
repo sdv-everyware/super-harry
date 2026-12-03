@@ -40,6 +40,7 @@ use squoosh::transform::DecomposedMatrix2D;
 use squoosh::view::SquooshView;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Helper macro to conditionally include a name in DisplayListEntry.
 /// The name is included if `_override` is true, if debug assertions are enabled or
@@ -80,16 +81,20 @@ impl<'a> PreRenderer<'a> {
         parent_absolute_bounds: Option<Rect>,
         allocator: &mut rustutils::bump::Bump<'bump>,
     ) -> Result<(), rustutils::bump::AllocError> {
-        self.generate_dl_recursive(
+        // Taken out for the walk and put back, not copied: the walk only reads them.
+        let customizations = std::mem::take(&mut self.customizations);
+        let result = self.generate_dl_recursive(
             dl,
             view,
             None,
-            &self.customizations.clone(),
+            &customizations,
             0,
             parent_absolute_bounds,
             allocator,
             &mut PictureHashes::default(),
-        )
+        );
+        self.customizations = customizations;
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -116,8 +121,10 @@ impl<'a> PreRenderer<'a> {
         // - drawing it, its masks and children.
         // , but only if the opacity is also zero
         let node_visible = view_customization.get_visibility().unwrap_or(true);
-        // the style of this frame: customizations and animation applied
-        let style = view.drawn_style();
+        // the style of this frame: customizations and animation applied. Shared: an entry
+        // made with `style.clone()` holds the view's style, not a copy of it.
+        let shared_style = view.drawn_style_shared();
+        let style = &shared_style;
         let node_opacity = view_customization.get_opacity().unwrap_or(style.opacity);
         let should_render_subtree = node_visible
             && node_opacity > 0.0
@@ -401,7 +408,7 @@ impl<'a> PreRenderer<'a> {
 
                         // See if there is a meter customization on this arc.
                         if let Some(arc_meter) = maybe_get_arc_meter(
-                            view.drawn_style(),
+                            style,
                             view_customization,
                             stroke_cap,
                             *inner_radius,
@@ -1008,7 +1015,11 @@ fn pop_mask_layer<'bump>(
     });
 }
 
-fn rectangular_clip_region(shape: &Shape, rect: &Rect, style: &Style) -> Result<ClipRegion, Error> {
+fn rectangular_clip_region(
+    shape: &Shape,
+    rect: &Rect,
+    style: &Arc<Style>,
+) -> Result<ClipRegion, Error> {
     let stroke_weight = if style.stroke.strokes.is_empty() {
         &StrokeWeight::Uniform(0.0)
     } else {
@@ -1243,7 +1254,7 @@ mod tests {
 
         // Inside
         style.stroke.stroke_align = StrokeAlign::Inside;
-        let clip_region = rectangular_clip_region(&shape, &rect, &style).unwrap();
+        let clip_region = rectangular_clip_region(&shape, &rect, &style.clone().into()).unwrap();
         if let ClipRegion::Rect { rect: clip_rect, .. } = clip_region {
             assert_eq!(clip_rect, Rect::new(10.0, 10.0, 80.0, 80.0));
         } else {
@@ -1252,7 +1263,7 @@ mod tests {
 
         // Center
         style.stroke.stroke_align = StrokeAlign::Center;
-        let clip_region = rectangular_clip_region(&shape, &rect, &style).unwrap();
+        let clip_region = rectangular_clip_region(&shape, &rect, &style.clone().into()).unwrap();
         if let ClipRegion::Rect { rect: clip_rect, .. } = clip_region {
             assert_eq!(clip_rect, Rect::new(5.0, 5.0, 90.0, 90.0));
         } else {
@@ -1261,7 +1272,7 @@ mod tests {
 
         // Outside
         style.stroke.stroke_align = StrokeAlign::Outside;
-        let clip_region = rectangular_clip_region(&shape, &rect, &style).unwrap();
+        let clip_region = rectangular_clip_region(&shape, &rect, &style.clone().into()).unwrap();
         if let ClipRegion::Rect { rect: clip_rect, .. } = clip_region {
             assert_eq!(clip_rect, Rect::new(0.0, 0.0, 100.0, 100.0));
         } else {
@@ -1905,5 +1916,195 @@ mod tests {
         let other = frame(&mut PreRenderCache::default(), RenderCustomizations::new());
         assert_ne!(other[0], first[0]);
         assert_ne!(other[1], first[1]);
+    }
+
+    /// The animation pass of a frame on a tree built by hand: every view gets its drawn style.
+    fn draw_styles(view: &mut SquooshView) {
+        let bounds = *view.layout_params().bounds().unwrap();
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        for child in view.children_mut() {
+            draw_styles(child);
+        }
+    }
+
+    /// A style that owns heap memory: a copy of it allocates.
+    fn style_with_heap_memory() -> Style {
+        let solid = Background::Solid { color: Color::BLACK, opacity: 1.0 };
+        let mut style = Style {
+            opacity: 1.0,
+            font_family: Some("Inter".to_string()),
+            background: vec![solid.clone(), solid.clone()],
+            ..Default::default()
+        };
+        style.stroke.strokes = vec![solid];
+        style
+    }
+
+    /// The address of the style that an entry holds, with the kind of the entry.
+    fn entry_styles(dl: &DisplayList) -> Vec<(&'static str, *const Style)> {
+        dl.iter()
+            .filter_map(|entry| match &entry.appearance {
+                DisplayListAppearance::Rect { style, .. } => Some(("rect", Arc::as_ptr(style))),
+                DisplayListAppearance::Text { style, .. } => Some(("text", Arc::as_ptr(style))),
+                DisplayListAppearance::PushClipRegion {
+                    clip_region: ClipRegion::Rect { style, .. },
+                    ..
+                } => Some(("clip", Arc::as_ptr(style))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_the_entries_of_a_view_hold_its_drawn_style() {
+        // A widget that clips its label: a rectangle and a clip region from the widget, a text
+        // from the label.
+        let bounds = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let label = picture_test_builder("label", 11, bounds)
+            .style(style_with_heap_memory())
+            .drawable(Drawable::Text { content: "07:30".to_string(), res_name: None })
+            .build();
+        let widget = picture_test_builder("widget", 10, bounds)
+            .style(Style { overflow: Overflow::Hidden, ..style_with_heap_memory() })
+            .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+            .children(vec![label])
+            .build();
+        let mut root = picture_test_builder("root", 1, bounds).children(vec![widget]).build();
+        draw_styles(&mut root);
+
+        let styles = generate(&root, RenderCustomizations::new(), entry_styles);
+        let widget = &root.children()[0];
+        let widget_style: *const Style = widget.drawn_style();
+        let label_style: *const Style = widget.children()[0].drawn_style();
+        // Not copies: the style of the view itself, in every entry made from the view.
+        assert_eq!(styles, [("rect", widget_style), ("clip", widget_style), ("text", label_style)]);
+    }
+
+    /// The blocks that generating the display list of `root` allocates.
+    fn generation_allocations(root: &SquooshView, customizations: RenderCustomizations) -> usize {
+        use crate::pre_renderer::alloc_count::count_allocations;
+        let doc = DesignComposeDefinition::default();
+        let mut repository = SquooshVariantRepository::new(None);
+        let mut prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
+        let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+        let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
+        let mut dl = DisplayList::new(bump.alloc_vec(2048).unwrap());
+        let bounds = root.layout_params().bounds().cloned();
+        let (result, allocations) =
+            count_allocations(|| prerenderer.generate_dl(&mut dl, root, bounds, &mut bump));
+        result.unwrap();
+        allocations
+    }
+
+    /// `two_widgets` with `style` on every view, after a frame's animation pass.
+    fn two_widgets_styled(style: &Style) -> SquooshView {
+        let text = |name: &str, id: u32, text: &str| {
+            picture_test_builder(name, id, Rect::new(0.0, 0.0, 80.0, 20.0))
+                .style(style.clone())
+                .drawable(Drawable::Text { content: text.to_string(), res_name: None })
+                .build()
+        };
+        let rect = |name: &str, id: u32, children: Vec<SquooshView>| {
+            picture_test_builder(name, id, Rect::new(0.0, 0.0, 100.0, 50.0))
+                .style(style.clone())
+                .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+                .children(children)
+                .build()
+        };
+        let clock = rect("clock", 10, vec![text("clock/label", 11, "07:30")]);
+        let weather = rect("weather", 20, vec![text("weather/label", 21, "5 C")]);
+        let mut root = rect("root", 1, vec![clock, weather]);
+        draw_styles(&mut root);
+        root
+    }
+
+    #[test]
+    fn test_generation_allocates_nothing_for_the_styles() {
+        let plain = Style { opacity: 1.0, ..Default::default() };
+        let plain =
+            generation_allocations(&two_widgets_styled(&plain), RenderCustomizations::new());
+        let heavy = generation_allocations(
+            &two_widgets_styled(&style_with_heap_memory()),
+            RenderCustomizations::new(),
+        );
+        // A copy of a style with backgrounds, strokes and a font family is three blocks. The
+        // same tree with such styles allocates as much as with plain ones: no entry copies.
+        assert_eq!(heavy, plain);
+    }
+
+    #[test]
+    fn test_generation_allocates_nothing_for_the_customizations() {
+        let style = Style { opacity: 1.0, ..Default::default() };
+        let none = generation_allocations(&two_widgets_styled(&style), RenderCustomizations::new());
+        // Customizations of nodes that this tree does not have: the walk never reads them.
+        let mut many = RenderCustomizations::new();
+        for node in 0..50 {
+            many.set_opacity(format!("elsewhere {node}"), 0.5);
+        }
+        assert_eq!(generation_allocations(&two_widgets_styled(&style), many), none);
+    }
+
+    #[test]
+    fn test_generation_leaves_the_customizations_where_they_were() {
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_opacity("weather/label", 0.5);
+        let doc = DesignComposeDefinition::default();
+        let mut repository = SquooshVariantRepository::new(None);
+        let mut prerenderer =
+            create_test_prerenderer(&doc, customizations.clone(), &mut repository);
+
+        let mut root = two_widgets();
+        generate_with(&mut prerenderer, &root, |_| ());
+        assert_eq!(prerenderer.customizations, customizations);
+
+        // Also after a walk that gave up: here the arena has room for the entries and for
+        // little else, so a long text does not fit.
+        label_mut(&mut root, 0).set_text("-".repeat(1000));
+        let size = 64 * std::mem::size_of::<DisplayListEntry>() + 64;
+        let mut backing = vec![core::mem::MaybeUninit::new(0u8); size];
+        let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
+        let mut dl = DisplayList::new(bump.alloc_vec(64).unwrap());
+        let bounds = root.layout_params().bounds().cloned();
+        assert!(prerenderer.generate_dl(&mut dl, &root, bounds, &mut bump).is_err());
+        assert_eq!(prerenderer.customizations, customizations);
+    }
+
+    #[test]
+    fn test_the_frames_of_a_kept_tree_share_their_styles() {
+        use crate::pre_render_cache::PreRenderCache;
+        use dc_bundle::definition::NodeQuery;
+        use dc_bundle::variable::VariableMap;
+
+        let doc = DesignComposeDefinition {
+            variable_map: protobuf::MessageField::some(VariableMap::default()),
+            ..Default::default()
+        };
+        let mut repository = SquooshVariantRepository::new(None);
+        repository.insert(NodeQuery::name("root").encode(), two_widgets());
+        let mut cache = PreRenderCache::default();
+        // A frame through the whole pipeline: the addresses of the styles of its two texts.
+        let mut frame = |customizations: RenderCustomizations| {
+            let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+            let capacity = backing.len();
+            let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
+            let mut prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
+            let (dl, _) =
+                prerenderer.render("root", &mut cache, vec![], &mut bump, capacity).unwrap();
+            let texts: Vec<_> =
+                entry_styles(&dl).into_iter().filter(|(kind, _)| *kind == "text").collect();
+            (texts[0].1, texts[1].1)
+        };
+
+        let first = frame(RenderCustomizations::new());
+        // The tree is kept, and so are its styles: a frame that changes nothing makes none.
+        assert_eq!(frame(RenderCustomizations::new()), first);
+
+        // The weather label is drawn with another style, the clock's stays the one it was.
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_opacity("weather/label", 0.5);
+        let dimmed = frame(customizations.clone());
+        assert_eq!(dimmed.0, first.0);
+        assert_ne!(dimmed.1, first.1);
+        assert_eq!(frame(customizations), dimmed);
     }
 }

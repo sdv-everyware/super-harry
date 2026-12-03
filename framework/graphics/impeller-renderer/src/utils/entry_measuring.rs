@@ -190,7 +190,7 @@ mod tests {
 
         let appearance = DisplayListAppearance::Text {
             text: "Hello, World!".into(),
-            style,
+            style: style.into(),
             area: Rect::new(0.0, 0.0, 500.0, 100.0),
         };
 
@@ -237,7 +237,7 @@ mod tests {
                 StyledTextRunRef { text: "Hello ".into(), style: text_style.clone() },
                 StyledTextRunRef { text: "World!".into(), style: text_style },
             ]),
-            style,
+            style: style.into(),
             area: Rect::new(0.0, 0.0, 500.0, 100.0),
         };
 

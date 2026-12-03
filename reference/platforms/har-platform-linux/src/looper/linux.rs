@@ -183,7 +183,7 @@ fn inject_csd_frame<'a>(
         bounds: Rect::new(0.0, 0.0, w, 32.0),
         absolute_bounds: Rect::new(0.0, 0.0, w, 32.0),
         appearance: DisplayListAppearance::Rect {
-            style: bg_style,
+            style: bg_style.into(),
             rect: Rect::new(0.0, 0.0, w, 32.0),
         },
         name: Some("CSD_Header".into()),
@@ -220,7 +220,7 @@ fn inject_csd_frame<'a>(
         appearance: DisplayListAppearance::Text {
             area: Rect::new(16.0, 4.0, w - 64.0, 24.0),
             text: format!("HAR Display #{}", display_id).into(),
-            style: text_style,
+            style: text_style.into(),
         },
         name: Some("CSD_Title".into()),
         interactive: false,
@@ -246,7 +246,7 @@ fn inject_csd_frame<'a>(
         bounds: Rect::new(w - 32.0, 4.0, 24.0, 24.0),
         absolute_bounds: Rect::new(w - 32.0, 4.0, 24.0, 24.0),
         appearance: DisplayListAppearance::RoundedRect {
-            style: close_bg_style,
+            style: close_bg_style.into(),
             rect: Rect::new(w - 32.0, 4.0, 24.0, 24.0),
             corner_radius: [12.0, 12.0, 12.0, 12.0],
             corner_smoothing: 0.0,
@@ -295,7 +295,7 @@ fn inject_csd_frame<'a>(
         appearance: DisplayListAppearance::Path {
             path: VectorPath::from(Vec::new()),
             stroke: stroke_path,
-            style: close_x_style,
+            style: close_x_style.into(),
         },
         name: Some("CSD_Close_X".into()),
         interactive: false,

@@ -23,6 +23,7 @@ use squoosh::drawable::bounds::Rect;
 use squoosh::drawable::shape::VectorPath;
 use squoosh::drawable::style::Style;
 use squoosh::drawable::transform::Transform;
+use std::sync::Arc;
 
 /// Borrowed version of `StyledTextRun` for the display list, avoiding heap allocations.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,7 +43,7 @@ pub enum ClipRegion {
     /// A rectangular clipping region.
     Rect {
         /// The style associated with the clipping rectangle (may not be directly used for clipping but kept for consistency).
-        style: Style,
+        style: Arc<Style>,
         /// The rectangle defining the clipping area.
         rect: Rect,
     },
@@ -55,7 +56,7 @@ pub enum ClipRegion {
         /// Smoothing factor for the corners.
         corner_smoothing: f32,
         /// The style associated with the clipping region.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A path-based clipping region.
     Path {
@@ -64,7 +65,7 @@ pub enum ClipRegion {
         /// An optional stroke path (may not be directly used for clipping).
         stroke: VectorPath,
         /// The style associated with the clipping path.
-        style: Style,
+        style: Arc<Style>,
     },
 }
 
@@ -117,7 +118,7 @@ pub enum DisplayListAppearance<'a> {
         /// The geometry of the rectangle.
         rect: Rect,
         /// The style to apply to the rectangle.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A rectangle with rounded corners.
     RoundedRect {
@@ -128,7 +129,7 @@ pub enum DisplayListAppearance<'a> {
         /// Smoothing factor for the corners.
         corner_smoothing: f32,
         /// The style to apply to the rounded rectangle.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A block of simple text.
     Text {
@@ -137,7 +138,7 @@ pub enum DisplayListAppearance<'a> {
         /// The string content of the text.
         text: std::borrow::Cow<'a, str>,
         /// The style to apply to the text.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A block of text with multiple styles.
     StyledText {
@@ -146,7 +147,7 @@ pub enum DisplayListAppearance<'a> {
         /// A list of text runs, each with its own style.
         text: std::borrow::Cow<'a, [StyledTextRunRef<'a>]>,
         /// The base style to apply to the text block.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A vector path.
     Path {
@@ -155,7 +156,7 @@ pub enum DisplayListAppearance<'a> {
         /// The elements defining the stroke path.
         stroke: VectorPath,
         /// The style to apply to the path.
-        style: Style,
+        style: Arc<Style>,
     },
     /// A rectangle defined by vector paths (often used for complex borders or fills).
     VectorRect {
@@ -166,7 +167,7 @@ pub enum DisplayListAppearance<'a> {
         /// Radii for each corner [top-left, top-right, bottom-right, bottom-left].
         corner_radius: [f32; 4],
         /// The style to apply to the vector rectangle.
-        style: Style,
+        style: Arc<Style>,
     },
     /// An arc or a segment of a circle/ellipse.
     Arc {
@@ -185,7 +186,7 @@ pub enum DisplayListAppearance<'a> {
         /// The radius for rounded corners of the arc.
         corner_radius: f32,
         /// The style to apply to the arc.
-        style: Style,
+        style: Arc<Style>,
     },
     /// Pushes a 3D transformation onto the transform stack.
     PushTransform3D {

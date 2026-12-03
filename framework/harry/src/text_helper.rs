@@ -158,7 +158,7 @@ impl TextHelper {
             Drawable::Text { res_name, content } => {
                 let text_appearance = self.create_text_appearance(
                     view_name,
-                    style,
+                    &Arc::new(style.clone()),
                     &Rect::new(0.0, 0.0, available_width, available_height),
                     res_name,
                     content,
@@ -194,7 +194,7 @@ impl TextHelper {
                 let mut bump = rustutils::bump::Bump::new_slice(&mut scratch);
                 let text_appearance = self
                     .create_styled_text_appearance(
-                        style,
+                        &Arc::new(style.clone()),
                         &Rect::new(0.0, 0.0, available_width, available_height),
                         res_name,
                         content,
@@ -246,7 +246,7 @@ impl TextHelper {
     pub fn create_text_appearance<'a>(
         &self,
         node_name: &str,
-        style: &Style,
+        style: &Arc<Style>,
         bounds: &Rect,
         resource: &Option<String>,
         default_text: &'a str,
@@ -312,7 +312,7 @@ impl TextHelper {
     ///   or if the resource is invalid.
     pub fn create_styled_text_appearance<'bump>(
         &self,
-        style: &Style,
+        style: &Arc<Style>,
         bounds: &Rect,
         resource: &Option<String>,
         default_text: &[StyledTextRun],

@@ -23,6 +23,7 @@ use squoosh::drawable::shape::VectorPath;
 use squoosh::drawable::style::MeterData;
 use squoosh::drawable::style::Style;
 use squoosh::drawable::transform::Transform;
+use std::sync::Arc;
 
 /// Calculates the appearance for an arc meter if configured.
 ///
@@ -37,7 +38,7 @@ use squoosh::drawable::transform::Transform;
 /// * `stroke_cap` - The stroke cap style to use for the arc.
 /// * `inner_radius` - The inner radius of the arc (for donut shapes).
 pub fn maybe_get_arc_meter<'a>(
-    style: &Style,
+    style: &Arc<Style>,
     view_customization: Option<&impl Customized>,
     stroke_cap: &StrokeCap,
     inner_radius: f32,
@@ -342,6 +343,7 @@ mod tests {
         };
         let customization = MockCustomized { meter_value: Some(25.0) };
 
+        let style = Arc::new(style);
         let appearance = maybe_get_arc_meter(&style, Some(&customization), &StrokeCap::None, 10.0);
         assert!(appearance.is_some());
 

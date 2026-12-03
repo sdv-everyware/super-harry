@@ -33,6 +33,7 @@ use dc_bundle::variable::VariableValue;
 use harry_animation::api::{Animator, UpdateRequest};
 use std::collections::HashMap;
 use std::slice::IterMut;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// The next drawn version (`SquooshView::drawn_version`). All views take their numbers from
@@ -241,7 +242,8 @@ pub struct SquooshView {
     /// The style the view is drawn with this frame: `style` (the resolved design) with the
     /// customizations and the running animation applied (`apply_customization`). `style`
     /// itself is never written by a frame, so the same tree serves frame after frame.
-    drawn_style: Option<Style>,
+    /// Shared: whoever draws the view takes the style without a copy (`drawn_style_shared`).
+    drawn_style: Option<Arc<Style>>,
     /// The drawable the view is drawn with this frame when an animation changes its shape
     /// (`apply_customization`); `drawable` itself is never written by a frame either.
     drawn_drawable: Option<Drawable>,
@@ -732,15 +734,23 @@ impl SquooshView {
 
         // A frame that draws the view as the last one did keeps the drawn version: compared
         // here, where the customizations and the animation have become one style and shape.
-        if self.drawn_style.as_ref() != Some(&customized_style)
-            || self.drawn_drawable != drawn_drawable
-        {
+        let style_changed = self.drawn_style.as_deref() != Some(&customized_style);
+        if style_changed || self.drawn_drawable != drawn_drawable {
             self.drawn_version = next_drawn_version();
         }
 
-        // The style to draw this frame; the resolved `style` stays as it is.
-        self.drawn_style = Some(customized_style);
+        // The style to draw this frame; the resolved `style` stays as it is. A frame that
+        // draws the same style keeps the one that is there, and whoever shares it.
+        if style_changed {
+            self.drawn_style = Some(Arc::new(customized_style));
+        }
         self.drawn_drawable = drawn_drawable;
+    }
+
+    /// The drawn style to share (`drawn_style`): a display list entry holds it without a
+    /// copy. Before any `apply_customization` it is a copy of the resolved style.
+    pub fn drawn_style_shared(&self) -> Arc<Style> {
+        self.drawn_style.clone().unwrap_or_else(|| Arc::new(self.style.clone()))
     }
 
     /// See the `drawn_version` field.
@@ -760,7 +770,7 @@ impl SquooshView {
     /// The style the view is drawn with: the resolved style with the customizations and the
     /// animation of the last `apply_customization`, the resolved style before any.
     pub fn drawn_style(&self) -> &Style {
-        self.drawn_style.as_ref().unwrap_or(&self.style)
+        self.drawn_style.as_deref().unwrap_or(&self.style)
     }
 
     /// The drawable the view is drawn with: the resolved drawable, or the shape of the last
@@ -1853,6 +1863,32 @@ mod tests {
         // this view.
         view.apply_customization(customizations.get("Node"), 0.5, &bounds);
         assert_ne!(view.drawn_version(), dimmed);
+    }
+
+    #[test]
+    fn test_drawn_style_is_shared_and_kept_while_it_is_the_same() {
+        use customizations::render_customizations::{
+            RenderCustomizationCollection, RenderCustomizations,
+        };
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut view = SquooshViewBuilder::new().node_name("Node".to_string()).build();
+
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        let drawn = view.drawn_style_shared();
+        assert!(std::ptr::eq(&*drawn, view.drawn_style()), "the style itself, not a copy");
+        assert!(Arc::ptr_eq(&drawn, &view.drawn_style_shared()), "every taker gets the same");
+
+        // A frame that draws the same makes no new style.
+        view.apply_customization(None::<&RenderCustomizationCollection>, 1.0, &bounds);
+        assert!(Arc::ptr_eq(&drawn, &view.drawn_style_shared()));
+
+        // Another style is a new one. Who holds the old one keeps it as it was.
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_opacity("Node", 0.5);
+        view.apply_customization(customizations.get("Node"), 1.0, &bounds);
+        assert!(!Arc::ptr_eq(&drawn, &view.drawn_style_shared()));
+        assert_eq!(view.drawn_style_shared().opacity, 0.5);
+        assert_eq!(drawn.opacity, 1.0);
     }
 
     #[test]

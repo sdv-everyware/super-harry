@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#[cfg(test)]
+mod alloc_count;
 mod animation;
 mod generation;
 pub(crate) use generation::BumpExt;

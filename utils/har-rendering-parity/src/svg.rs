@@ -355,7 +355,8 @@ fn convert_path_node<'a>(
     let fill_path =
         VectorPath::from(vec![PathElement { commands: path_commands, winding_rule: winding_rule }]);
 
-    let appearance = DisplayListAppearance::Path { path: fill_path, stroke: stroke_path, style };
+    let appearance =
+        DisplayListAppearance::Path { path: fill_path, stroke: stroke_path, style: style.into() };
 
     Some(DisplayListEntry {
         bounds: local_bounds,

@@ -92,7 +92,7 @@ pub fn draw_color_rect<'a>(
             bounds: Rect::new(x, y, width, height),
             absolute_bounds: Rect::new(x, y, width, height),
             appearance: DisplayListAppearance::Rect {
-                style,
+                style: style.into(),
                 rect: Rect::new(0.0, 0.0, width, height),
             },
             name: Some("Background".into()),
@@ -150,7 +150,7 @@ pub fn draw_test_pattern<'a>(
                     bounds: Rect::new(x, y, width, height),
                     absolute_bounds: Rect::new(x, y, width, height),
                     appearance: DisplayListAppearance::Rect {
-                        style: yellow_style.clone(),
+                        style: yellow_style.clone().into(),
                         rect: Rect::new(0.0, 0.0, width, height),
                     },
                     name: None,
@@ -161,7 +161,7 @@ pub fn draw_test_pattern<'a>(
                     bounds: Rect::new(x, y, quarter_width, quarter_height),
                     absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
                     appearance: DisplayListAppearance::Rect {
-                        style: black_style.clone(),
+                        style: black_style.clone().into(),
                         rect: Rect::new(0.0, 0.0, width, height),
                     },
                     name: None,
@@ -186,7 +186,7 @@ pub fn draw_test_pattern<'a>(
                     bounds: Rect::new(x, y, quarter_width, quarter_height),
                     absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
                     appearance: DisplayListAppearance::Rect {
-                        style: black_style.clone(),
+                        style: black_style.clone().into(),
                         rect: Rect::new(0.0, 0.0, width, height),
                     },
                     name: None,
@@ -210,7 +210,7 @@ pub fn draw_test_pattern<'a>(
                     bounds: Rect::new(x, y, width, height),
                     absolute_bounds: Rect::new(x, y, width, height),
                     appearance: DisplayListAppearance::Rect {
-                        style: blue_style.clone(),
+                        style: blue_style.clone().into(),
                         rect: Rect::new(0.0, 0.0, width, height),
                     },
                     name: None,
@@ -231,7 +231,7 @@ pub fn draw_test_pattern<'a>(
                     bounds: Rect::new(x, y, quarter_width, quarter_height),
                     absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
                     appearance: DisplayListAppearance::Rect {
-                        style: yellow_style.clone(),
+                        style: yellow_style.clone().into(),
                         rect: Rect::new(0.0, 0.0, width, height),
                     },
                     name: None,
@@ -259,7 +259,7 @@ pub fn draw_test_pattern<'a>(
                     bounds: Rect::new(x, y, quarter_width, quarter_height),
                     absolute_bounds: Rect::new(x, y, quarter_width, quarter_height),
                     appearance: DisplayListAppearance::Rect {
-                        style: yellow_style.clone(),
+                        style: yellow_style.clone().into(),
                         rect: Rect::new(0.0, 0.0, width, height),
                     },
                     name: None,
