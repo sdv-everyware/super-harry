@@ -1002,8 +1002,9 @@ unsafe impl GLContext for ImpellerGLContext {
         unsafe { context.swap_buffers() }
     }
 
-    // SAFETY: The context will be a HarDirectRenderingContext, which guarantees the validity
-    // of the Display pointer as long as the context itself is valid.
+    // SAFETY: The context will be a HarDirectRenderingContext, or in a client build a
+    // HarWaylandSurfaceContext (the looper draws into a zone of a master over Wayland). Both
+    // guarantee the validity of the Display pointer as long as the context itself is valid.
     fn get_egl_display(&self) -> Option<HarGlDisplay> {
         match self.context_manager.borrow_mut().get_context(&self.context_id) {
             Ok(context) => context.get_egl_display(),
