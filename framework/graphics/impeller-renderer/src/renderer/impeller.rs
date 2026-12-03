@@ -25,7 +25,7 @@ use crate::renderer::image::update_texture;
 use crate::renderer::path;
 use crate::renderer::path::build_impeller_path;
 use crate::renderer::path::render_path;
-use crate::renderer::pictures::{PictureCache, PictureStep, PictureWalk};
+use crate::renderer::pictures::{log_frame_stats, PictureCache, PictureStep, PictureWalk};
 use crate::renderer::rect::render_rect;
 use crate::renderer::resources::Image;
 use crate::renderer::resources::Resources;
@@ -914,6 +914,7 @@ impl Renderer for ImpellerRenderer {
             }
         }
         drop(build_span);
+        log_frame_stats(walk.stats(&self.pictures));
 
         let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
         let dl = dlb.create_display_list();

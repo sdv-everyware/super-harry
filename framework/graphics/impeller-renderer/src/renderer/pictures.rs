@@ -29,6 +29,7 @@
 use display_list::{DisplayListAppearance, DisplayListEntry};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// A picture id in the frame being drawn.
 #[derive(Clone, Copy, PartialEq)]
@@ -119,9 +120,67 @@ impl<T> PictureCache<T> {
     }
 
     /// How many pictures are kept.
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.pictures.len()
+    }
+}
+
+/// What a frame did with its pictures (`PictureWalk::stats`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// Pictures kept for the next frame.
+    pub kept: usize,
+    /// Pictures drawn from the cache.
+    pub hits: u32,
+    /// Pictures recorded (new or changed).
+    pub records: u32,
+}
+
+/// The frames a statistics line is made of.
+const STATS_FRAMES: u32 = 60;
+
+/// The picture statistics of the frames since the last line.
+#[derive(Default)]
+struct StatsSum {
+    frames: u32,
+    hits: u32,
+    records: u32,
+}
+
+impl StatsSum {
+    /// Adds a frame. Returns the line to log when `STATS_FRAMES` frames have come together.
+    fn add(&mut self, stats: FrameStats) -> Option<String> {
+        self.frames += 1;
+        self.hits += stats.hits;
+        self.records += stats.records;
+        if self.frames < STATS_FRAMES {
+            return None;
+        }
+        let line = format!(
+            "pictures over {STATS_FRAMES} frames: {} drawn from the cache, {} recorded, {} kept",
+            self.hits, self.records, stats.kept
+        );
+        *self = Self::default();
+        Some(line)
+    }
+}
+
+/// Whether the environment asks for picture statistics (HAR_PICTURE_STATS=1).
+fn picture_stats_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("HAR_PICTURE_STATS").is_ok_and(|v| v == "1"))
+}
+
+/// HAR_PICTURE_STATS=1: logs a line every 60 frames that says how many pictures were drawn
+/// from the cache and how many were recorded, for measuring on a device.
+pub fn log_frame_stats(stats: FrameStats) {
+    log::trace!("pictures: {stats:?}");
+    if !picture_stats_enabled() {
+        return;
+    }
+    static SUM: Mutex<StatsSum> = Mutex::new(StatsSum { frames: 0, hits: 0, records: 0 });
+    if let Some(line) = SUM.lock().ok().and_then(|mut sum| sum.add(stats)) {
+        log::info!("{line}");
     }
 }
 
@@ -166,6 +225,9 @@ pub struct PictureWalk {
     open: Vec<(u32, OpenPicture)>,
     /// Inside a picture that was drawn from the cache.
     skipping: bool,
+    /// Pictures drawn from the cache and pictures recorded so far.
+    hits: u32,
+    records: u32,
 }
 
 impl PictureWalk {
@@ -181,6 +243,7 @@ impl PictureWalk {
                     Some(content_hash) if !self.skipping => match cache.get(*id) {
                         Some(kept) => {
                             self.skipping = true;
+                            self.hits += 1;
                             (OpenPicture::Kept, PictureStep::DrawKept(kept))
                         }
                         None => (OpenPicture::Recording(content_hash), PictureStep::BeginRecording),
@@ -195,6 +258,7 @@ impl PictureWalk {
             {
                 match self.open.pop() {
                     Some((_, OpenPicture::Recording(content_hash))) => {
+                        self.records += 1;
                         PictureStep::EndRecording { id: *id, content_hash }
                     }
                     Some((_, OpenPicture::Kept)) => {
@@ -208,6 +272,11 @@ impl PictureWalk {
             _ if self.skipping => PictureStep::Skip,
             _ => PictureStep::Draw,
         }
+    }
+
+    /// What the frame did with its pictures, once its last entry is walked.
+    pub fn stats<T>(&self, cache: &PictureCache<T>) -> FrameStats {
+        FrameStats { kept: cache.len(), hits: self.hits, records: self.records }
     }
 }
 
@@ -352,6 +421,49 @@ mod tests {
         // One row changed, and with it the widget it is in: the other row is not recorded.
         let (shown, recorded) = draw(&mut cache, &frame(("W", 12), ("R2", 21)));
         assert_eq!((shown.as_str(), recorded), ("[W[R2][r3]]", vec![2, 1]));
+    }
+
+    #[test]
+    fn a_frame_counts_what_it_did_with_its_pictures() {
+        /// Walks a frame as the renderer does and returns its statistics.
+        fn stats(cache: &mut PictureCache<()>, list: &[DisplayListEntry]) -> FrameStats {
+            cache.begin_frame(list);
+            let mut walk = PictureWalk::default();
+            for entry in list {
+                if let PictureStep::EndRecording { id, content_hash } =
+                    walk.step(cache, &entry.appearance)
+                {
+                    cache.insert(id, content_hash, ());
+                }
+            }
+            walk.stats(cache)
+        }
+        // A widget (1) with two list rows (2, 3).
+        let frame = |widget_hash| {
+            [begin(1), begin(2), end(2, 20), begin(3), end(3, 30), end(1, widget_hash), shape("a")]
+        };
+        let mut cache = PictureCache::default();
+
+        assert_eq!(stats(&mut cache, &frame(10)), FrameStats { kept: 3, hits: 0, records: 3 });
+        // The widget is drawn from the cache, its rows are not looked at.
+        assert_eq!(stats(&mut cache, &frame(10)), FrameStats { kept: 3, hits: 1, records: 0 });
+        // The widget is recorded again, with its rows from the cache.
+        assert_eq!(stats(&mut cache, &frame(11)), FrameStats { kept: 3, hits: 2, records: 1 });
+    }
+
+    #[test]
+    fn the_statistics_of_sixty_frames_make_a_line() {
+        let mut sum = StatsSum::default();
+        for _ in 1..STATS_FRAMES {
+            assert_eq!(sum.add(FrameStats { kept: 5, hits: 4, records: 1 }), None);
+        }
+        assert_eq!(
+            sum.add(FrameStats { kept: 6, hits: 4, records: 2 }).as_deref(),
+            Some("pictures over 60 frames: 240 drawn from the cache, 61 recorded, 6 kept")
+        );
+        // The next line starts from nothing.
+        assert_eq!(sum.add(FrameStats { kept: 6, hits: 6, records: 0 }), None);
+        assert_eq!((sum.frames, sum.hits, sum.records), (1, 6, 0));
     }
 
     #[test]
