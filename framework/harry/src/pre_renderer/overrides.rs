@@ -280,40 +280,45 @@ pub(crate) fn set_texts(
     view: &mut SquooshView,
     customizations: &RenderCustomizations,
 ) -> Vec<(u32, Option<Arc<RenderCustomizations>>)> {
+    // `item` is the table of the list item the node is in. `shared` is that table behind an
+    // Arc, as the layout's measure function takes it, made when the first text of the item
+    // changes: most frames that change a text change one (a clock), and a copy of the table
+    // of every item of every list for it was most of this pass.
     fn visit(
         view: &mut SquooshView,
         global: &RenderCustomizations,
-        item: Option<&Arc<RenderCustomizations>>,
+        item: Option<&RenderCustomizations>,
+        shared: &mut Option<Arc<RenderCustomizations>>,
         changed: &mut Vec<(u32, Option<Arc<RenderCustomizations>>)>,
     ) {
-        let name = view.node_name().to_string();
+        let name = view.node_name();
         let text = item
-            .and_then(|item| item.get(&name))
-            .or_else(|| global.get(&name))
-            .and_then(|customization| customization.get_text().cloned());
-        if let Some(text) = text {
-            if view.text().is_some_and(|current| *current != text) {
-                view.set_text(text);
-                changed.push((view.unique_id(), item.cloned()));
-            }
-        }
-        let scope = item.map(|i| i.as_ref()).unwrap_or(global);
-        let items = scope
-            .get(&name)
+            .and_then(|item| item.get(name))
+            .or_else(|| global.get(name))
+            .and_then(|customization| customization.get_text())
+            .filter(|text| view.text().is_some_and(|current| current != *text));
+        let items = item
+            .unwrap_or(global)
+            .get(name)
             .and_then(|customization| customization.get_list_customization())
             .map(|list| list.items());
+        if let Some(text) = text {
+            view.set_text(text.clone());
+            let table =
+                item.map(|item| shared.get_or_insert_with(|| Arc::new(item.clone())).clone());
+            changed.push((view.unique_id(), table));
+        }
         for (index, child) in view.children_mut().enumerate() {
             match items.and_then(|items| items.get(index)) {
                 Some(list_item) => {
-                    let item = Arc::new(list_item.render_customization().clone());
-                    visit(child, global, Some(&item), changed);
+                    visit(child, global, Some(list_item.render_customization()), &mut None, changed)
                 }
-                None => visit(child, global, item, changed),
+                None => visit(child, global, item, shared, changed),
             }
         }
     }
     let mut changed = Vec::new();
-    visit(view, customizations, None, &mut changed);
+    visit(view, customizations, None, &mut None, &mut changed);
     changed
 }
 
@@ -781,5 +786,57 @@ mod tests {
         assert_eq!(root.children()[0].text().unwrap(), "07:31");
         assert_eq!(root.children()[1].children()[0].children()[0].text().unwrap(), "new");
         assert!(set_texts(&mut root, &customizations).is_empty(), "nothing changes the second time");
+    }
+
+    #[test]
+    fn test_set_texts_copies_the_table_of_an_item_only_for_its_changed_texts() {
+        use crate::pre_renderer::alloc_count::count_allocations;
+        use customizations::render_customizations::ListItem;
+        use squoosh::drawable::drawable::Drawable;
+        use squoosh::view::SquooshViewBuilder;
+        let text = |name: &str, id: u32| {
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .drawable(Drawable::Text { content: "old".to_string(), res_name: None })
+                .build()
+        };
+        // A list of two rows, each with two texts.
+        let row = |name: &str, id: u32| {
+            let mut row = new_squoosh_rect_view(name, id, None);
+            row.set_children(vec![text("label", id + 1), text("value", id + 2)]);
+            row
+        };
+        let mut list = new_squoosh_rect_view("list", 2, None);
+        list.set_children(vec![row("list@$List-a", 10), row("list@$List-b", 20)]);
+        let mut root = new_squoosh_rect_view("root", 1, None);
+        root.set_children(vec![list]);
+
+        let item = |id: &str, label: &str, value: &str| {
+            let mut texts = RenderCustomizations::new();
+            texts.set_text_content("label", label);
+            texts.set_text_content("value", value);
+            ListItem::new(id.to_string(), id.to_string(), NodeSelector::simple_node("row"), texts)
+        };
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_list_override(
+            "list",
+            ListCustomization::new(vec![item("a", "new", "new too"), item("b", "old", "old")]),
+        );
+
+        // Both texts of row a change and are measured with the table of their row: one
+        // table for the two. Row b keeps its texts.
+        let changed = set_texts(&mut root, &customizations);
+        assert_eq!(changed.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [11, 12]);
+        let tables: Vec<_> = changed.iter().filter_map(|(_, table)| table.as_ref()).collect();
+        assert_eq!(tables.len(), 2, "each with the table of its item");
+        assert!(Arc::ptr_eq(tables[0], tables[1]), "the same table");
+        assert_eq!(tables[0].get("label").get_text().map(String::as_str), Some("new"));
+
+        // A frame whose texts are as they were copies nothing: no table of an item and no
+        // name of a node. Most frames that change a text change one, in one place.
+        let (changed, allocations) = count_allocations(|| set_texts(&mut root, &customizations));
+        assert!(changed.is_empty(), "nothing changes the second time");
+        assert_eq!(allocations, 0, "blocks allocated for texts that did not change");
     }
 }

@@ -254,7 +254,8 @@ impl DynamicLayout {
         };
 
         // Now that everything has been added to the layout, we can compute it from the root down.
-        layout_manager.compute_node_layout(ROOT_LAYOUT_ID, root_width, root_height);
+        // Untracked: a layout is read where it is needed, nobody asks which ones changed.
+        layout_manager.compute_node_layout_untracked(ROOT_LAYOUT_ID, root_width, root_height);
 
         DynamicLayout {
             layout_manager,
@@ -291,7 +292,7 @@ impl DynamicLayout {
             self.layout_manager.mark_dirty(*layout_id);
         }
         let (width, height) = self.root_size;
-        self.layout_manager.compute_node_layout(ROOT_LAYOUT_ID, width, height);
+        self.layout_manager.compute_node_layout_untracked(ROOT_LAYOUT_ID, width, height);
     }
 
     fn create_measure_func(
@@ -520,6 +521,28 @@ pub(crate) mod tests {
             assert_eq!(layout.get_layout(id), full.get_layout(id), "node {id}: as a full layout");
         }
         assert_eq!(layout.get_layout(3).unwrap().left, 50.0, "the second text moved behind 'hello'");
+    }
+
+    #[test]
+    fn test_a_layout_compute_collects_no_changed_layouts() {
+        /// How many layouts the manager says have changed, when it is asked.
+        fn collected(layout: &mut DynamicLayout) -> usize {
+            let (width, height) = layout.root_size;
+            let response = layout.layout_manager.compute_node_layout(ROOT_LAYOUT_ID, width, height);
+            response.changed_layouts.len()
+        }
+        let mut root = row_of_two_texts();
+        let mut layout = DynamicLayout::compute(&root, &text_helper(RenderCustomizations::new()));
+        // A layout is read where it is needed and nobody asks which ones changed, so the
+        // compute did not walk every node to find out: the first one who asks is told.
+        assert_ne!(collected(&mut layout), 0, "the first layout was not collected");
+        assert_eq!(collected(&mut layout), 0, "collected now");
+
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_text_content("first", "hello");
+        root.children_mut().next().unwrap().set_text("hello".to_string());
+        layout.relayout_texts(&[(2, None)], &text_helper(customizations));
+        assert_ne!(collected(&mut layout), 0, "nor was the layout of the changed text");
     }
 
     #[test]

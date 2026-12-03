@@ -485,6 +485,16 @@ impl LayoutManager {
         width: f32,
         height: f32,
     ) -> LayoutChangedResponse {
+        self.compute_node_layout_untracked(layout_id, width, height);
+        let changed_layouts = self.update_layout(layout_id);
+        LayoutChangedResponse { layout_state: self.layout_state, changed_layouts }
+    }
+
+    /// Computes the layout for a root node as `compute_node_layout` does, without the walk
+    /// over every node that collects which layouts changed: for a caller that reads the
+    /// layouts it needs with `get_node_layout`. The next `compute_node_layout` reports what
+    /// changed since the last one.
+    pub fn compute_node_layout_untracked(&mut self, layout_id: i32, width: f32, height: f32) {
         self.root_width = width;
         self.root_height = height;
         trace!("compute_node_layout {}", layout_id);
@@ -502,11 +512,7 @@ impl LayoutManager {
                 error!("compute_node_layout_internal: compute_layoute error: {}", e);
             }
         }
-
-        let changed_layouts = self.update_layout(layout_id);
         self.layout_state += 1;
-
-        LayoutChangedResponse { layout_state: self.layout_state, changed_layouts }
     }
 
     /// Prints the layout tree for debugging purposes.
@@ -602,6 +608,34 @@ mod tests {
         let child_layout = manager.get_node_layout(child_id).expect("Child layout not found");
         assert_eq!(child_layout.width, 50.0);
         assert_eq!(child_layout.height, 50.0);
+    }
+
+    #[test]
+    fn test_compute_node_layout_untracked_leaves_the_changes_to_the_next_compute() {
+        let mut manager = LayoutManager::new(|_, width, height, _, _| (width, height));
+        let (root_id, child_id) = (1, 2);
+        let style = |side: f32| SquooshLayout {
+            size: LayoutSize { width: Dimension::Points(side), height: Dimension::Points(side) },
+            ..Default::default()
+        };
+        manager
+            .add_style(root_id, -1, 0, style(100.0), "root".to_string(), false, None, None)
+            .expect("Failed to add root");
+        manager
+            .add_style(child_id, root_id, 0, style(50.0), "child".to_string(), false, None, None)
+            .expect("Failed to add child");
+
+        // The layout is computed and can be read.
+        manager.compute_node_layout_untracked(root_id, 500.0, 500.0);
+        assert_eq!(manager.get_node_layout(root_id).expect("Root layout not found").width, 100.0);
+        assert_eq!(manager.get_node_layout(child_id).expect("Child layout not found").width, 50.0);
+
+        // Which layouts changed was not collected: the next compute that collects reports both
+        // nodes, and nothing after that. Each compute is a new layout state.
+        let response = manager.compute_node_layout(root_id, 500.0, 500.0);
+        assert_eq!(response.changed_layouts.len(), 2);
+        assert_eq!(response.layout_state, 2);
+        assert!(manager.compute_node_layout(root_id, 500.0, 500.0).changed_layouts.is_empty());
     }
 
     #[test]
