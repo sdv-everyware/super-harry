@@ -13,6 +13,10 @@
     },
 
     {
+      "name": "har_platform_android_zone_client_test",
+      "host": true
+    },
+    {
       "name": "harry_animation_tests",
       "host": true
     },

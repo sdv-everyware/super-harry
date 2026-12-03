@@ -18,3 +18,5 @@
 mod android;
 #[cfg(all(feature = "sdv-sys", not(feature = "headless")))]
 pub use android::*;
+#[cfg(all(feature = "sdv-sys", not(feature = "headless")))]
+mod zone_client;

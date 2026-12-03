@@ -201,3 +201,24 @@ rust_test {
         },
     },
 }
+
+// What a client build makes of its display parameters (src/looper/zone_client.rs). The looper
+// builds for the device only, so the file is tested as a crate of its own, also on the host.
+rust_test {
+    name: "har_platform_android_zone_client_test",
+    crate_name: "har_platform_android_zone_client_test",
+    srcs: ["src/looper/zone_client.rs"],
+    edition: "2021",
+    host_supported: true,
+    rustlibs: ["libhar_platform_api"],
+    test_suites: [
+        "general-tests",
+        "display-safety-unit-tests",
+    ],
+    auto_gen_config: true,
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
+}

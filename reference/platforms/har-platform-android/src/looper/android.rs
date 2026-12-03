@@ -595,6 +595,18 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             return Err(Error::Msg(format!("Display #{} already exists.", display_id)));
         }
 
+        // Client build (feature "client"): this process draws for a HAR master, which shows
+        // the frames in a node of its document. It opens no display of its own, so nothing
+        // below this block runs for it. Without this block the build fails: nothing else
+        // uses `zone_context_id`.
+        if cfg!(feature = "client") {
+            let context_id = HarGlContextId::WaylandSurface(
+                super::zone_client::zone_context_id(display_id, &options),
+            );
+            log::info!("Creating HAR Wayland surface context with id: {:?}", context_id);
+            return self.add_display_with_context(display_id, context_id, options);
+        }
+
         // Without a path: the card that drives displays, card0 on most devices.
         let display_path = options
             .display_params
@@ -700,6 +712,48 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             color_format,
         });
         log::info!("Creating HAR Direct Rendering context with id: {:?}", context_id);
+        self.add_display_with_context(display_id, context_id, options)
+    }
+
+    fn set_ui_event_listener<EventHandlerType: 'static + UiEventListener>(
+        &mut self,
+        event_handler: EventHandlerType,
+    ) -> Result<(), Error> {
+        self.event_handler = Some(Box::new(event_handler));
+        Ok(())
+    }
+
+    fn set_observer(&mut self, observer: SimpleRenderObserver) {
+        self.observer = Some(observer);
+    }
+
+    // # Safety: The EGL Display associated with the display's context must be
+    // valid, or context creation would have failed.
+    fn get_egl_display(&self, display_id: &DisplayId) -> Option<HarGlDisplay> {
+        if let Some(display_context) = self.display_contexts.get(display_id) {
+            if let Ok(context) =
+                self.gl_context_manager.borrow_mut().get_context(&display_context.context_id)
+            {
+                return context.get_egl_display();
+            }
+        }
+        None
+    }
+
+    fn get_context_factory(&self) -> Option<Arc<dyn GlContextFactory>> {
+        Some(self.gl_context_factory.clone())
+    }
+}
+
+impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
+    /// The second half of `add_display`: the renderer and the display context, for a context
+    /// of any kind (a display of its own, or a zone of a master in a client build).
+    fn add_display_with_context(
+        &mut self,
+        display_id: DisplayId,
+        context_id: HarGlContextId,
+        options: LooperOptions,
+    ) -> Result<(), Error> {
         let impeller_gl_context = ImpellerGLContext {
             context_manager: self.gl_context_manager.clone(),
             context_id: context_id.clone(),
@@ -736,37 +790,6 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
         Ok(())
     }
 
-    fn set_ui_event_listener<EventHandlerType: 'static + UiEventListener>(
-        &mut self,
-        event_handler: EventHandlerType,
-    ) -> Result<(), Error> {
-        self.event_handler = Some(Box::new(event_handler));
-        Ok(())
-    }
-
-    fn set_observer(&mut self, observer: SimpleRenderObserver) {
-        self.observer = Some(observer);
-    }
-
-    // # Safety: The EGL Display associated with the display's context must be
-    // valid, or context creation would have failed.
-    fn get_egl_display(&self, display_id: &DisplayId) -> Option<HarGlDisplay> {
-        if let Some(display_context) = self.display_contexts.get(display_id) {
-            if let Ok(context) =
-                self.gl_context_manager.borrow_mut().get_context(&display_context.context_id)
-            {
-                return context.get_egl_display();
-            }
-        }
-        None
-    }
-
-    fn get_context_factory(&self) -> Option<Arc<dyn GlContextFactory>> {
-        Some(self.gl_context_factory.clone())
-    }
-}
-
-impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
     /// Sends `event` to the external scene that owns its sequence, instead of to the app.
     /// A touch that starts on a visible scene's node, and on no interactive node drawn over
     /// the scene (`scene_area_for_touch`), starts a sequence of the scene; the scene keeps it
