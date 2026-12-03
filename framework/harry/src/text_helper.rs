@@ -99,12 +99,28 @@ impl TextHelper {
         layout_helper: Option<Arc<Mutex<dyn LayoutHelper + Send>>>,
         baseline_cache: BaselineCache,
     ) -> Self {
+        Self::shared(
+            Arc::new(customizations),
+            localized_content_provider,
+            layout_helper,
+            baseline_cache,
+        )
+    }
+
+    /// Creates a new `TextHelper` that reads base customizations someone else holds too, so
+    /// that a pre-renderer and its helper read one table and neither needs a copy of it.
+    pub fn shared(
+        customizations: Arc<RenderCustomizations>,
+        localized_content_provider: Arc<Mutex<dyn LocalizedContentProvider + Send>>,
+        layout_helper: Option<Arc<Mutex<dyn LayoutHelper + Send>>>,
+        baseline_cache: BaselineCache,
+    ) -> Self {
         let locale = localized_content_provider
             .lock()
             .map(|p| p.current_locale().clone())
             .unwrap_or(Locale::Default);
         Self {
-            customizations: Arc::new(customizations),
+            customizations,
             localized_content_provider,
             locale,
             layout_helper,

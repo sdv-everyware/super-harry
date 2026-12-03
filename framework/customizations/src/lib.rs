@@ -995,6 +995,42 @@ mod tests {
         assert_eq!(model.get_root_node(2), None);
     }
 
+    /// Makes a text and remembers where its buffer is.
+    #[derive(Debug, Clone, Default)]
+    struct RangeCustomizer {
+        made_at: usize,
+    }
+
+    impl Customizer<String> for RangeCustomizer {
+        fn format(&mut self, value: String) -> CustomizerOutput {
+            let text = format!("{value} km");
+            self.made_at = text.as_ptr() as usize;
+            CustomizerOutput::new_finished(RenderCustomization::TextContent(text))
+        }
+    }
+
+    #[derive(DesignDocument, Clone, Debug, Default)]
+    struct Trip {
+        customizers: TripCustomizers,
+
+        #[Design(node = "range", customizer = "RangeCustomizer")]
+        range: String,
+    }
+
+    #[test]
+    fn test_apply_moves_the_result_of_a_customizer_into_the_table() {
+        let mut model = Trip { customizers: TripCustomizers::default(), range: "120".to_string() };
+        let mut customizations = RenderCustomizations::new();
+        let _updates = model.apply(&mut customizations);
+
+        let range = customizations.get("range");
+        let text = range.get_text().expect("the customizer's text");
+        assert_eq!(text, "120 km");
+        // The buffer the customizer made, not a copy of it: apply runs on every frame, and
+        // a copy of every result (a list with the tables of its items) is a frame's work.
+        assert_eq!(text.as_ptr() as usize, model.customizers.range_customizer.made_at);
+    }
+
     #[test]
     fn test_metadata() {
         assert_eq!(Model::NODE_ID_TEXT, "node1");

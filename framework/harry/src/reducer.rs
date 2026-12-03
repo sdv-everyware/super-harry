@@ -752,7 +752,10 @@ where
                 // The customizations are generated from the model state which is global,
                 // so they are identical for all displays. We only send them once (on the
                 // first display) to avoid sending duplicate updates to external renderers.
-                if self.displays.first() == Some(display_id) {
+                // Without an external renderer nobody reads the copy, so none is made.
+                if self.displays.first() == Some(display_id)
+                    && !self.external_customizations_receivers.is_empty()
+                {
                     let external_customizations: Arc<dyn CustomizationProvider> =
                         Arc::new(customizations.clone());
                     self.external_customizations_receivers.retain(|context_id, sender| {
@@ -1529,5 +1532,94 @@ mod reducer_tests {
             .unwrap();
 
         assert!(!reducer.external_customizations_receivers.contains_key("test_id"));
+    }
+
+    type TestReducer = DefaultReducer<
+        MyState,
+        MyActions,
+        MyUiModel,
+        MySideEffects,
+        MyPerformanceMonitor,
+        MyLayoutHelperManager,
+    >;
+
+    /// The blocks that a frame of `reducer` allocates: `render_displays` as the loop calls it.
+    fn frame_allocations(
+        reducer: &mut TestReducer,
+        doc: &std::sync::Arc<DesignComposeDefinition>,
+        caches: &mut std::collections::HashMap<DisplayId, crate::pre_render_cache::PreRenderCache>,
+    ) -> usize {
+        use crate::pre_renderer::alloc_count::count_allocations;
+        let mut backing = vec![core::mem::MaybeUninit::new(0u8); 1024 * 1024];
+        let capacity = backing.len();
+        let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
+        let (views, allocations) = count_allocations(|| {
+            reducer.render_displays(
+                doc,
+                caches,
+                &mut None::<std::sync::Arc<std::sync::Mutex<MyLayoutHelper>>>,
+                std::time::Instant::now(),
+                &mut bump,
+                capacity,
+                &mut None,
+            )
+        });
+        assert!(views.is_ok(), "the frame was rendered");
+        allocations
+    }
+
+    #[test]
+    fn test_a_frame_copies_the_customizations_only_for_an_external_renderer() {
+        use squoosh::drawable::drawable::Drawable;
+        use squoosh::drawable::shape::Shape;
+        use squoosh::drawable::style::Style;
+
+        let (side_effects_tx, _side_effects_rx) = channel();
+        let (actions_tx, actions_rx) = channel();
+        let mut reducer: TestReducer = DefaultReducer::new(
+            MyState::new("state".to_string()),
+            MyUiModel { some_text: "a text that a copy of the table copies".to_string() },
+            side_effects_tx,
+            vec![DisplayId::new(0)],
+            actions_tx,
+            actions_rx,
+            None,
+            None::<MyPerformanceMonitor>,
+            None::<MyLayoutHelperManager>,
+            2, // render_ahead_budget
+        );
+        // The document as the loop has it after a swap: the root node of display 0.
+        let root = squoosh::view::SquooshViewBuilder::new()
+            .node_name("root_node_1".into())
+            .unique_id(1)
+            .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+            .style(Style { opacity: 1.0, ..Style::default() })
+            .build();
+        let mut repository = squoosh::repository::SquooshVariantRepository::new(None);
+        repository.insert(dc_bundle::definition::NodeQuery::name("root_node_1").encode(), root);
+        reducer.squoosh_variant_repository = Some(repository);
+        let doc = std::sync::Arc::new(DesignComposeDefinition {
+            variable_map: protobuf::MessageField::some(dc_bundle::variable::VariableMap::default()),
+            ..Default::default()
+        });
+        let mut caches = std::collections::HashMap::new();
+
+        // The first frame builds the tree. The next ones keep it and do the same work.
+        frame_allocations(&mut reducer, &doc, &mut caches);
+        let kept = frame_allocations(&mut reducer, &doc, &mut caches);
+        let alone = frame_allocations(&mut reducer, &doc, &mut caches);
+
+        let (external_tx, external_rx) = channel();
+        reducer.external_customizations_receivers.insert("external".to_string(), external_tx);
+        let with_external = frame_allocations(&mut reducer, &doc, &mut caches);
+        assert!(external_rx.try_recv().is_ok(), "the external renderer got the customizations");
+
+        // The table of MyUiModel has three nodes and a text. A copy of it is five blocks:
+        // the table, a name per node and the text. Only an external renderer reads the copy.
+        assert!(
+            with_external >= alone + 5,
+            "a frame without an external renderer makes the copy for one: {kept} and {alone} \
+             blocks without, {with_external} with an external renderer"
+        );
     }
 }

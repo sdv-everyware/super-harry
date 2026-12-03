@@ -81,9 +81,9 @@ impl<'a> PreRenderer<'a> {
         parent_absolute_bounds: Option<Rect>,
         allocator: &mut rustutils::bump::Bump<'bump>,
     ) -> Result<(), rustutils::bump::AllocError> {
-        // Taken out for the walk and put back, not copied: the walk only reads them.
-        let customizations = std::mem::take(&mut self.customizations);
-        let result = self.generate_dl_recursive(
+        // Shared for the walk, not copied: the walk only reads them.
+        let customizations = self.customizations.clone();
+        self.generate_dl_recursive(
             dl,
             view,
             None,
@@ -92,9 +92,7 @@ impl<'a> PreRenderer<'a> {
             parent_absolute_bounds,
             allocator,
             &mut PictureHashes::default(),
-        );
-        self.customizations = customizations;
-        result
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2100,7 +2098,7 @@ mod tests {
 
         let mut root = two_widgets();
         generate_with(&mut prerenderer, &root, |_| ());
-        assert_eq!(prerenderer.customizations, customizations);
+        assert_eq!(*prerenderer.customizations, customizations);
 
         // Also after a walk that gave up: here the arena has room for the entries and for
         // little else, so a long text does not fit.
@@ -2111,7 +2109,7 @@ mod tests {
         let mut dl = DisplayList::new(bump.alloc_vec(64).unwrap());
         let bounds = root.layout_params().bounds().cloned();
         assert!(prerenderer.generate_dl(&mut dl, &root, bounds, &mut bump).is_err());
-        assert_eq!(prerenderer.customizations, customizations);
+        assert_eq!(*prerenderer.customizations, customizations);
     }
 
     #[test]

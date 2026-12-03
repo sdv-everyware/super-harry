@@ -15,7 +15,7 @@
  */
 
 #[cfg(test)]
-mod alloc_count;
+pub(crate) mod alloc_count;
 mod animation;
 mod generation;
 pub(crate) use generation::BumpExt;
@@ -57,8 +57,8 @@ pub struct PreRenderer<'a> {
     /// The design tokens and variables used for resolution.
     pub design_tokens_and_variables: Option<&'a DesignTokensAndVariables>,
 
-    /// The customizations to apply in this render pass.
-    pub customizations: RenderCustomizations,
+    /// The customizations to apply in this render pass, shared with the text helper.
+    pub customizations: Arc<RenderCustomizations>,
     /// Local variables that override document variables.
     pub local_variable_collection: Option<LocalVariableCollection>,
     /// Provider for localized text content.
@@ -92,7 +92,10 @@ impl<'a> PreRenderer<'a> {
         squoosh_repository: &'a mut SquooshVariantRepository,
         baseline_cache: BaselineCache,
     ) -> Self {
-        let text_helper = TextHelper::new(
+        // One table for the pre-renderer and its text helper: a table of its own for the
+        // helper was a copy of every customization on every frame of every display.
+        let customizations = Arc::new(customizations);
+        let text_helper = TextHelper::shared(
             customizations.clone(),
             localized_content_provider.clone(),
             layout_helper_instance.clone(),
@@ -960,6 +963,19 @@ mod tests {
             );
             assert_eq!(shown, first_frame_at(at, dimmed), "as on a tree built for it");
         }
+    }
+
+    #[test]
+    fn test_the_text_helper_reads_the_table_of_the_pre_renderer() {
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_text_content("label", "hello");
+        let doc = DesignComposeDefinition::default();
+        let mut repository = SquooshVariantRepository::new(None);
+        let prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
+        // One table, not two that say the same: a table of its own for the helper was a copy
+        // of every customization on every frame of every display.
+        let table: &RenderCustomizations = &prerenderer.customizations;
+        assert!(std::ptr::eq(prerenderer.text_helper.base_customizations(), table));
     }
 
     #[test]
