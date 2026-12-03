@@ -199,9 +199,12 @@ impl<'a> PreRenderer<'a> {
         // A picture: the subtree in its own coordinates (the transform above stays outside),
         // so a renderer can keep what it drew for it and draw that again while the content is
         // the same, wherever the subtree moved to (display_list BeginPicture). Pictures are
-        // the children of the root and the rows of lists, which a scrolling list moves with
-        // position overrides.
-        let is_picture = level == 1 || view_name.contains("@$List-");
+        // the children of the root, the rows of lists, which a scrolling list moves with
+        // position overrides, and any other node that a position override moves (a card or a
+        // page that slides): what moves as a whole is drawn once and then only placed.
+        let is_picture = level == 1
+            || view_name.contains("@$List-")
+            || view_customization.get_node_position_override().is_some();
         // Where a position override puts the node is in the transform above: it belongs to
         // the pictures around the node, not to its own.
         pictures.add(view_customization.get_node_position_override());
@@ -1626,7 +1629,8 @@ mod tests {
             .set_node_position_override("weather", NodePositionOverride::new(Some(120.0), None));
         assert_eq!(hashes(&root, customizations), minute_later, "moved as a whole");
 
-        // A node moved inside a picture changes the picture.
+        // A node moved inside a picture changes the picture. The weather's picture ends
+        // last, also when the frame has a picture inside it.
         let mut customizations = RenderCustomizations::new();
         customizations.set_node_position_override(
             "weather/label",
@@ -1634,7 +1638,7 @@ mod tests {
         );
         let label_moved = hashes(&root, customizations);
         assert_eq!(label_moved[0], minute_later[0]);
-        assert_ne!(label_moved[1], minute_later[1]);
+        assert_ne!(label_moved.last(), minute_later.last());
 
         // What a customization makes the display list draw for a node.
         let customize: [fn(&mut RenderCustomizations); 4] = [
@@ -1872,6 +1876,47 @@ mod tests {
         assert_eq!(changed[0], first[0], "row a");
         assert_ne!(changed[1], first[1], "row b");
         assert_ne!(changed[2], first[2], "the list");
+    }
+
+    #[test]
+    fn test_a_node_moved_by_a_position_override_is_a_picture_of_its_own() {
+        // The clock's label at `x`, as an app slides a card or a page.
+        let label_at = |x: f32| {
+            let mut customizations = RenderCustomizations::new();
+            customizations.set_node_position_override(
+                "clock/label",
+                NodePositionOverride::new(Some(x), None),
+            );
+            customizations
+        };
+        let mut root = two_widgets();
+
+        // The label's transform, which holds where the override puts it, stays outside the
+        // label's picture. The weather's label is not moved: it is drawn with its widget.
+        let markers = generate(&root, label_at(10.0), |dl| picture_markers(dl, 1..=2));
+        assert_eq!(
+            markers,
+            "push, begin 10, push, begin 11, text 07:30, end 11, pop, end 10, pop, \
+             push, begin 20, push, text 5 C, pop, end 20, pop"
+        );
+
+        let hashes = |root: &SquooshView, x: f32| generate(root, label_at(x), picture_hashes);
+        let at_10 = hashes(&root, 10.0);
+        assert_eq!(at_10.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [11, 10, 20]);
+        assert_eq!(hashes(&root, 10.0), at_10, "nothing changed");
+
+        // A frame of the move: the label is placed, not drawn again.
+        let at_20 = hashes(&root, 20.0);
+        assert_eq!(at_20[0], at_10[0], "the label moved as a whole");
+        assert_ne!(at_20[1], at_10[1], "the clock draws the label somewhere else");
+        assert_eq!(at_20[2], at_10[2], "the weather");
+
+        // What the moved label draws is in its picture and in the clock's.
+        label_mut(&mut root, 0).set_text("07:31".to_string());
+        let minute_later = hashes(&root, 20.0);
+        assert_ne!(minute_later[0], at_20[0], "the label");
+        assert_ne!(minute_later[1], at_20[1], "the clock");
+        assert_eq!(minute_later[2], at_20[2], "the weather");
     }
 
     #[test]
