@@ -401,7 +401,7 @@ impl DynamicLayout {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pre_renderer::test_utils::tests::MockLocalizedContentProvider;
     use display_list::DisplayListAppearance;
@@ -409,7 +409,7 @@ mod tests {
     use squoosh::drawable::bounds::Size as DcSize;
 
     /// Measures a text as 10 px per character, so the width tells which text was measured.
-    struct CharWidthLayoutHelper;
+    pub(crate) struct CharWidthLayoutHelper;
 
     impl LayoutHelper for CharWidthLayoutHelper {
         unsafe fn load_font(

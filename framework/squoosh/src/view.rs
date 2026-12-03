@@ -455,6 +455,18 @@ impl SquooshView {
         // The tree is reused from frame to frame: what the last frame decided for the children
         // does not carry over.
         self.should_animate_children = false;
+        // Nor does an animation that has ended: a view kept from the last frame drops its own,
+        // as an ended one is not moved from a previous view below. Kept, its last value would
+        // stand in for the layout and the customizations of every later frame. It is brought
+        // to `now` first: one that ended since its last update would count as running and be
+        // drawn once more with the target it had when it started.
+        if let Some(animation) = self.running_animation.as_mut() {
+            animation.update(now);
+        }
+        if self.running_animation.as_ref().is_some_and(|animation| !animation.is_animating()) {
+            log::trace!("Dropping the ended animation of {}.", &self.node_name);
+            self.running_animation = None;
+        }
         if let Some(ref mut previous_view) = previous_view {
             // This node has animations running already (a tree built this frame: the
             // animations live in the previous frame's tree).
@@ -1830,6 +1842,147 @@ mod tests {
             Some(&resized_bounds),
             "Fade-in animation without custom bounds timeline should dynamically track resized container bounds (TODO(b/418246702))"
         );
+    }
+
+    /// A view with a transition of 100 ms that moves it from x = 0 to x = 100.
+    fn moving_view(start: Instant) -> SquooshView {
+        moving_view_with(start, create_custom_spec(100))
+    }
+
+    /// A view that `spec` moves from x = 0 to x = 100.
+    fn moving_view_with(start: Instant, spec: AnimationSpec) -> SquooshView {
+        let params = |x: f32| {
+            SquooshViewParams::new(
+                Some(Rect::new(x, 0.0, 10.0, 10.0)),
+                None,
+                None,
+                Some(1.0),
+                None,
+                None,
+                None,
+            )
+        };
+        let mut view = SquooshViewBuilder::new().node_name("moving".into()).build();
+        view.running_animation = Some(create_transition_animation(
+            start,
+            params(0.0),
+            params(100.0),
+            spec,
+            "moving".into(),
+        ));
+        view
+    }
+
+    /// A frame at `now` on `view`: kept from the last frame when `previous` is None, of a
+    /// tree built again after `previous` otherwise. Returns the x the view is drawn at.
+    fn animate_at(
+        view: &mut SquooshView,
+        mut previous: Option<&mut SquooshView>,
+        now: Instant,
+        layout_bounds: &Rect,
+    ) -> f32 {
+        use customizations::render_customizations::RenderCustomizationCollection;
+        let customization: Option<&RenderCustomizationCollection> = None;
+        view.animate_changes(now, &mut previous, false, customization, layout_bounds, &None, &None);
+        view.apply_customization(customization, 1.0, layout_bounds);
+        view.layout_params().bounds().expect("drawn bounds").x
+    }
+
+    #[test]
+    fn test_kept_view_drops_its_ended_animation() {
+        let start = Instant::now();
+        let mut view = moving_view(start);
+        // The layout puts the view somewhere else than the animation ends.
+        let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
+
+        let x = animate_at(&mut view, None, start + Duration::from_millis(50), &layout_bounds);
+        assert_eq!(x, 50.0, "half way");
+
+        // The animation ended between two frames: its end value would stand in for what
+        // changed since it started (here the layout), and no later frame would correct it.
+        let x = animate_at(&mut view, None, start + Duration::from_millis(200), &layout_bounds);
+        assert!(view.running_animation.is_none(), "the ended animation is gone");
+        assert_eq!(x, 300.0, "drawn where the layout puts the view");
+        assert_eq!(*view.update_request(), UpdateRequest::None, "no frame asked for");
+
+        let x = animate_at(&mut view, None, start + Duration::from_millis(300), &layout_bounds);
+        assert_eq!(x, 300.0, "and so is the next frame");
+    }
+
+    #[test]
+    fn test_kept_view_keeps_an_endless_animation() {
+        let start = Instant::now();
+        let endless = AnimationSpec::new(
+            None,
+            Animations::Smooth(SmoothAnimation::new(
+                Duration::from_millis(100),
+                RepeatType::LoopForever,
+                Easing::Linear,
+            )),
+        );
+        let mut view = moving_view_with(start, endless);
+        let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
+        for ms in [50, 250, 1050] {
+            let x = animate_at(&mut view, None, start + Duration::from_millis(ms), &layout_bounds);
+            assert!(view.running_animation.is_some(), "{ms} ms: the loop goes on");
+            assert!(x <= 100.0, "{ms} ms: drawn by the loop, not at the layout's 300");
+        }
+    }
+
+    #[test]
+    fn test_kept_view_keeps_an_animation_that_did_not_start_yet() {
+        let start = Instant::now();
+        let delayed = AnimationSpec::new(
+            Some(Duration::from_millis(500)),
+            Animations::Smooth(SmoothAnimation::new(
+                Duration::from_millis(100),
+                RepeatType::NoRepeat,
+                Easing::Linear,
+            )),
+        );
+        let mut view = moving_view_with(start, delayed);
+        let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
+
+        let x = animate_at(&mut view, None, start + Duration::from_millis(200), &layout_bounds);
+        assert!(view.running_animation.is_some(), "waiting for its start");
+        assert_eq!(x, 0.0, "at its start value");
+
+        let x = animate_at(&mut view, None, start + Duration::from_millis(550), &layout_bounds);
+        assert_eq!(x, 50.0, "half way, 50 ms after its start");
+    }
+
+    #[test]
+    fn test_view_of_a_tree_built_again_takes_the_animation_as_before() {
+        let start = Instant::now();
+        let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
+        let built_again = || SquooshViewBuilder::new().node_name("moving".into()).build();
+
+        // A running animation moves to the new view and goes on there.
+        let mut previous = moving_view(start);
+        animate_at(&mut previous, None, start + Duration::from_millis(50), &layout_bounds);
+        let mut view = built_again();
+        let at = start + Duration::from_millis(75);
+        let x = animate_at(&mut view, Some(&mut previous), at, &layout_bounds);
+        assert!(view.running_animation.is_some(), "the animation moved to the new view");
+        assert!(previous.running_animation.is_none());
+        assert_eq!(x, 75.0, "and goes on");
+
+        // The frame it ends in is drawn with its end value.
+        let mut previous = moving_view(start);
+        animate_at(&mut previous, None, start + Duration::from_millis(50), &layout_bounds);
+        let mut view = built_again();
+        let at = start + Duration::from_millis(200);
+        let x = animate_at(&mut view, Some(&mut previous), at, &layout_bounds);
+        assert_eq!(x, 100.0, "the end of the animation, not the layout's 300");
+
+        // One that had ended in the frame before is not moved.
+        let mut previous = moving_view(start);
+        previous.update_animations(start + Duration::from_millis(200));
+        let mut view = built_again();
+        let at = start + Duration::from_millis(300);
+        let x = animate_at(&mut view, Some(&mut previous), at, &layout_bounds);
+        assert!(view.running_animation.is_none());
+        assert_eq!(x, 300.0, "where the layout puts the view");
     }
 
     #[test]

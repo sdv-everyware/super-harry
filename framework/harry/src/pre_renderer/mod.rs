@@ -477,6 +477,242 @@ mod tests {
         assert_eq!(opacity, Some(1.0), "the item's opacity, not the 0 of the design");
     }
 
+    /// What the tests below read from a frame of `list_of_rows`.
+    struct Drawn {
+        /// The opacity each "Dot" is drawn with, row by row.
+        dots: Vec<f32>,
+        /// The texts in the order they are drawn: what each says and the x of its bounds
+        /// in its row.
+        texts: Vec<(String, f32)>,
+    }
+
+    /// The templates of a list "Root" whose rows are "Item"s: the texts "first" and "second"
+    /// side by side, as wide as what they say, and a "Dot" behind them.
+    fn list_of_rows() -> SquooshVariantRepository {
+        use squoosh::drawable::bounds::Size;
+        use squoosh::drawable::drawable::Drawable;
+        use squoosh::drawable::layout::{Dimension, FlexDirection};
+        use squoosh::drawable::shape::Shape;
+        use squoosh::drawable::style::Style;
+        use squoosh::view::SquooshViewBuilder;
+
+        // A builder's default style has opacity 0, and a node's drawn opacity is its own
+        // times its parent's.
+        let opaque = || Style { opacity: 1.0, ..Style::default() };
+        let rect = || Drawable::Shape { shape: Shape::Rect { is_mask: false } };
+        let text = |name: &str, id: u32| {
+            let mut style = opaque();
+            style.layout.size.width = Dimension::Auto;
+            style.layout.size.height = Dimension::Auto;
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .drawable(Drawable::Text { content: "a".to_string(), res_name: None })
+                .style(style)
+                .build()
+        };
+        let mut dot = opaque();
+        dot.layout.size.width = Dimension::Points(10.0);
+        dot.layout.size.height = Dimension::Points(10.0);
+        dot.node_size = Size::new(10.0, 10.0);
+        let dot = SquooshViewBuilder::new()
+            .node_name("Dot".into())
+            .unique_id(5)
+            .drawable(rect())
+            .style(dot)
+            .build();
+        let mut row = opaque();
+        row.layout.flex_direction = FlexDirection::Row;
+        row.layout.size.width = Dimension::Points(500.0);
+        row.layout.size.height = Dimension::Points(40.0);
+        row.node_size = Size::new(500.0, 40.0);
+        let item = SquooshViewBuilder::new()
+            .node_name("Item".into())
+            .unique_id(2)
+            .drawable(rect())
+            .style(row)
+            .children(vec![text("first", 3), text("second", 4), dot])
+            .build();
+        let root = SquooshViewBuilder::new()
+            .node_name("Root".into())
+            .unique_id(1)
+            .drawable(rect())
+            .style(opaque())
+            .build();
+
+        let mut repository = SquooshVariantRepository::new(None);
+        repository.insert(NodeQuery::name("Root").encode(), root);
+        repository.insert(NodeQuery::name("Item").encode(), item);
+        repository
+    }
+
+    /// The customizations of `list_of_rows` with one row per entry of `rows`: the row's id,
+    /// the opacity of its dot and what its first text says. A change of the rows starts
+    /// transitions of 100 ms on the list and on what is in it.
+    fn rows(rows: &[(&str, f32, &str)]) -> RenderCustomizations {
+        use customizations::render_customizations::ListItem;
+        use customizations::AnimationOverride;
+        use harry_animation::animations::Animations;
+        use harry_animation::api::RepeatType;
+        use harry_animation::smooth_animation::{Easing, SmoothAnimation};
+
+        let items = rows
+            .iter()
+            .map(|(id, dot_opacity, first_text)| {
+                let mut item = RenderCustomizations::new();
+                item.set_opacity("Dot", *dot_opacity);
+                // interactive, so the entry keeps its name in release builds
+                item.set_interactive("Dot", true);
+                item.set_text_content("first", *first_text);
+                ListItem::new(
+                    id.to_string(),
+                    id.to_string(),
+                    NodeSelector::simple_node("Item"),
+                    item,
+                )
+            })
+            .collect();
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_list_override("Root", ListCustomization::new(items));
+        customizations.set_animation_override(
+            "Root",
+            AnimationOverride::new_custom(
+                None,
+                Animations::Smooth(SmoothAnimation::new(
+                    Duration::from_millis(100),
+                    RepeatType::NoRepeat,
+                    Easing::linear(),
+                )),
+            ),
+        );
+        customizations
+    }
+
+    /// A frame of `list_of_rows` at `now` through the whole pipeline, as the reducer makes
+    /// it: `cache` holds the tree from frame to frame. A text is 10 px wide per character.
+    fn frame_at(
+        repository: &mut SquooshVariantRepository,
+        cache: &mut PreRenderCache,
+        now: Instant,
+        customizations: RenderCustomizations,
+    ) -> Drawn {
+        use crate::pre_renderer::layout::tests::CharWidthLayoutHelper;
+        use display_list::DisplayListAppearance;
+
+        let doc = DesignComposeDefinition {
+            variable_map: protobuf::MessageField::some(VariableMap::default()),
+            ..Default::default()
+        };
+        let layout_helper: Arc<Mutex<dyn LayoutHelper + Send>> =
+            Arc::new(Mutex::new(CharWidthLayoutHelper));
+        let mut prerenderer = PreRenderer::new(
+            now,
+            &doc,
+            &None,
+            None,
+            customizations,
+            None,
+            Arc::new(Mutex::new(MockLocalizedContentProvider)),
+            Some(layout_helper),
+            repository,
+            cache.baseline_cache.clone(),
+        );
+        let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+        let capacity = backing.len();
+        let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
+        let (dl, _) = prerenderer.render("Root", cache, vec![], &mut bump, capacity).unwrap();
+
+        let mut drawn = Drawn { dots: Vec::new(), texts: Vec::new() };
+        for entry in dl.iter() {
+            match (&entry.name, &entry.appearance) {
+                (Some(name), DisplayListAppearance::Rect { style, .. }) if name == "Dot" => {
+                    drawn.dots.push(style.opacity)
+                }
+                (_, DisplayListAppearance::Text { text, .. }) => {
+                    drawn.texts.push((text.to_string(), entry.bounds.x))
+                }
+                _ => {}
+            }
+        }
+        drawn
+    }
+
+    /// The frames of `list_of_rows` up to the end of a transition: one row, then a second
+    /// one, which starts the transitions of the list, of the row that was there and of what
+    /// is in it, and frames until they have ended. Returns the customizations of the last
+    /// frame and what it drew.
+    fn frames_until_the_transitions_ended(
+        repository: &mut SquooshVariantRepository,
+        cache: &mut PreRenderCache,
+        start: Instant,
+    ) -> (RenderCustomizations, Drawn) {
+        let mut frame = |ms: u64, customizations: RenderCustomizations| {
+            frame_at(repository, cache, start + Duration::from_millis(ms), customizations)
+        };
+        frame(0, rows(&[("a", 1.0, "a")]));
+        let two_rows = rows(&[("a", 1.0, "a"), ("b", 1.0, "a")]);
+        frame(0, two_rows.clone());
+        let half_way = frame(50, two_rows.clone());
+        assert!(
+            half_way.dots.len() == 2 && half_way.dots[1] > 0.0 && half_way.dots[1] < 1.0,
+            "the new row fades in: {:?}",
+            half_way.dots
+        );
+        let ended = frame(200, two_rows.clone());
+        (two_rows, ended)
+    }
+
+    #[test]
+    fn test_a_frame_after_a_transition_draws_the_opacity_of_the_customization() {
+        let mut repository = list_of_rows();
+        let mut cache = PreRenderCache::default();
+        let start = Instant::now();
+        let (two_rows, ended) =
+            frames_until_the_transitions_ended(&mut repository, &mut cache, start);
+        assert_eq!(ended.dots, vec![1.0, 1.0]);
+
+        // The app dims the dot of the first row. That changes what is drawn and nothing of
+        // the structure: the frame draws from the tree of the frames before.
+        let dimmed = rows(&[("a", 0.5, "a"), ("b", 1.0, "a")]);
+        assert_eq!(
+            customization_hashes(&dimmed).structural,
+            customization_hashes(&two_rows).structural
+        );
+        let drawn =
+            frame_at(&mut repository, &mut cache, start + Duration::from_millis(300), dimmed);
+        assert_eq!(
+            drawn.dots,
+            vec![0.5, 1.0],
+            "the dot is drawn as its customization says, not as its transition ended"
+        );
+    }
+
+    #[test]
+    fn test_a_frame_after_a_transition_draws_the_layout_of_a_changed_text() {
+        let mut repository = list_of_rows();
+        let mut cache = PreRenderCache::default();
+        let start = Instant::now();
+        let (two_rows, ended) =
+            frames_until_the_transitions_ended(&mut repository, &mut cache, start);
+        let text = |says: &str, x: f32| (says.to_string(), x);
+        assert_eq!(ended.texts[..2], [text("a", 0.0), text("a", 10.0)]);
+
+        // The first text of the first row gets longer: it is laid out again where it is, in
+        // the tree of the frames before, and the second text moves behind it.
+        let longer = rows(&[("a", 1.0, "hello"), ("b", 1.0, "a")]);
+        assert_eq!(
+            customization_hashes(&longer).structural,
+            customization_hashes(&two_rows).structural
+        );
+        let drawn =
+            frame_at(&mut repository, &mut cache, start + Duration::from_millis(300), longer);
+        assert_eq!(
+            drawn.texts[..2],
+            [text("hello", 0.0), text("a", 50.0)],
+            "the second text is drawn where the layout puts it, not where its transition ended"
+        );
+    }
+
     #[test]
     #[should_panic(expected = "Could not find node")]
     fn test_render_pipeline_error_handling_missing_node() {
