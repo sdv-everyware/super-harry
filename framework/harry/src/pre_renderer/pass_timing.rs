@@ -18,6 +18,7 @@
 //! `REPORT_EVERY` frames with the average and the maximum of each pass in milliseconds.
 
 use customizations::render_customizations::RenderCustomizations;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -46,6 +47,7 @@ struct Stats {
     layout_computes: u32,
     /// Frames whose texts changed: laid out again in place, the tree kept.
     text_relayouts: u32,
+    nodes_animated: u64,
     sum: [Duration; PASSES],
     max: [Duration; PASSES],
     total_sum: Duration,
@@ -62,6 +64,21 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(|| Mutex::new(Stats::default()))
 }
 
+thread_local! {
+    /// The nodes the animation pass worked on in the frame this thread renders.
+    static NODES_ANIMATED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The animation pass works on a node. Counted also with timing off: one add per node.
+pub(crate) fn node_animated() {
+    NODES_ANIMATED.with(|nodes| nodes.set(nodes.get() + 1));
+}
+
+/// The nodes the animation pass worked on in the last frame of this thread.
+pub(crate) fn nodes_animated() -> u32 {
+    NODES_ANIMATED.with(Cell::get)
+}
+
 /// Times one call of `PreRenderer::render`. All methods are no-ops when timing is off.
 pub(crate) struct FrameTimer {
     start: Option<Instant>,
@@ -71,6 +88,7 @@ pub(crate) struct FrameTimer {
 
 impl FrameTimer {
     pub(crate) fn start() -> Self {
+        NODES_ANIMATED.with(|nodes| nodes.set(0));
         let now = enabled().then(Instant::now);
         Self { start: now, last: now, passes: [Duration::ZERO; PASSES] }
     }
@@ -93,6 +111,7 @@ impl FrameTimer {
         s.tree_rebuilds += rebuilt as u32;
         s.layout_computes += relaid as u32;
         s.text_relayouts += texts_relaid as u32;
+        s.nodes_animated += nodes_animated() as u64;
         for (i, d) in self.passes.iter().enumerate() {
             s.sum[i] += *d;
             s.max[i] = s.max[i].max(*d);
@@ -109,14 +128,15 @@ impl FrameTimer {
             .collect::<Vec<_>>()
             .join(", ");
         log::info!(
-            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {})",
+            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {}, nodes animated a frame {:.0})",
             s.frames,
             ms(s.total_sum) / n,
             ms(s.total_max),
             passes,
             s.tree_rebuilds,
             s.layout_computes,
-            s.text_relayouts
+            s.text_relayouts,
+            s.nodes_animated as f64 / n
         );
         *s = Stats::default();
     }

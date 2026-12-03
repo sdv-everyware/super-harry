@@ -472,7 +472,10 @@ impl SquooshView {
             // animations live in the previous frame's tree).
             // Move the animations from the last frame to the current animations map, so they will
             // be updated. These animations might be overwritten by newer ones.
-            if let Some(animation) = previous_view.take_running_animation() {
+            if let Some(mut animation) = previous_view.take_running_animation() {
+                // Judged at this frame's time, as the view's own above: in a subtree that
+                // was not drawn it was not updated.
+                animation.update(now);
                 if animation.is_animating() {
                     log::trace!("Copied over animation for {} to the next frame.", &self.node_name);
                     self.running_animation.replace(animation);
@@ -1952,7 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn test_view_of_a_tree_built_again_takes_the_animation_as_before() {
+    fn test_view_of_a_tree_built_again_takes_an_animation_that_runs() {
         let start = Instant::now();
         let layout_bounds = Rect::new(300.0, 0.0, 10.0, 10.0);
         let built_again = || SquooshViewBuilder::new().node_name("moving".into()).build();
@@ -1967,13 +1970,15 @@ mod tests {
         assert!(previous.running_animation.is_none());
         assert_eq!(x, 75.0, "and goes on");
 
-        // The frame it ends in is drawn with its end value.
+        // One that ended since its last update is not moved: its end value would be drawn
+        // over what changed while it was not updated.
         let mut previous = moving_view(start);
         animate_at(&mut previous, None, start + Duration::from_millis(50), &layout_bounds);
         let mut view = built_again();
         let at = start + Duration::from_millis(200);
         let x = animate_at(&mut view, Some(&mut previous), at, &layout_bounds);
-        assert_eq!(x, 100.0, "the end of the animation, not the layout's 300");
+        assert!(view.running_animation.is_none());
+        assert_eq!(x, 300.0, "where the layout puts the view, not the end of the animation");
 
         // One that had ended in the frame before is not moved.
         let mut previous = moving_view(start);

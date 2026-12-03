@@ -523,6 +523,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_relayout_texts_changes_no_baseline_alignment() {
+        use squoosh::drawable::layout::AlignItems;
+        use squoosh::drawable::text::TextAlignVertical;
+        let on_baseline = |row: &SquooshView| -> Vec<bool> {
+            let aligned = |text: &SquooshView| {
+                matches!(text.style().text_align_vertical, TextAlignVertical::Baseline)
+            };
+            row.children().iter().map(aligned).collect()
+        };
+        let mut root = row_of_two_texts();
+        assert_eq!(on_baseline(&root), [false, false], "the texts of the design");
+        root.style_mut().layout.align_items = AlignItems::Baseline;
+        let mut layout = DynamicLayout::compute(&root, &text_helper(RenderCustomizations::new()));
+        layout.apply_to_view(&mut root);
+        assert_eq!(on_baseline(&root), [true, true], "the full layout aligns them");
+
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_text_content("first", "hello");
+        root.children_mut().next().unwrap().set_text("hello".to_string());
+        layout.relayout_texts(&[(2, None)], &text_helper(customizations));
+
+        // A frame that only lays texts out again does not write the layout into the tree.
+        // Nothing is lost: the tree keeps the alignment, and writing would give the same.
+        assert_eq!(on_baseline(&root), [true, true]);
+        let mut written = root.clone();
+        layout.apply_to_view(&mut written);
+        assert_eq!(on_baseline(&written), on_baseline(&root));
+    }
+
+    #[test]
     fn test_text_in_list_item_is_measured_with_the_item_text() {
         let mut item = RenderCustomizations::new();
         item.set_text_content("label", "hello");

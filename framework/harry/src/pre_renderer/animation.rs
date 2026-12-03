@@ -18,6 +18,7 @@ use crate::pre_renderer::layout::DynamicLayout;
 use crate::pre_renderer::PreRenderer;
 use customizations::render_customizations::RenderCustomizations;
 use customizations::{AnimationOverride, AnimationSpec, Customized};
+use harry_animation::api::UpdateRequest;
 use squoosh::drawable::bounds::Rect;
 use squoosh::view::SquooshView;
 
@@ -43,7 +44,7 @@ impl<'a> PreRenderer<'a> {
         parent_opacity: f32,
         previous_view: Option<&mut SquooshView>,
         animate_all_changes: bool,
-    ) {
+    ) -> UpdateRequest {
         self.animate_recursive(
             view,
             dynamic_layout,
@@ -53,9 +54,10 @@ impl<'a> PreRenderer<'a> {
             &None,
             &None,
             &self.customizations,
-        );
+        )
     }
 
+    /// Animates `view` and its subtree and returns the earliest update request in it.
     #[allow(clippy::too_many_arguments)]
     fn animate_recursive(
         &self,
@@ -67,10 +69,20 @@ impl<'a> PreRenderer<'a> {
         parent_animation_override: &Option<AnimationOverride>,
         inherited_spec: &Option<AnimationSpec>,
         customizations: &RenderCustomizations,
-    ) {
+    ) -> UpdateRequest {
         // `customizations` is the scope of the node: the global one, or inside a list item the
         // item's own (as in generation, get_customized_children).
         let view_customization = customizations.get(view.node_name());
+        // What the display list does not draw (generate_dl_recursive: hidden, or at opacity 0)
+        // is not animated either, and asks for no frame. Its subtree was walked on every frame
+        // for nothing, and what ran in it when it was hidden kept the frames coming. It is
+        // animated again from the frame that shows it.
+        let visible = view_customization.get_visibility().unwrap_or(true);
+        let opaque = view_customization.get_opacity().unwrap_or(1.0) > 0.0;
+        if !visible || !opaque {
+            return UpdateRequest::None;
+        }
+        super::pass_timing::node_animated();
         let layout = dynamic_layout.get_layout(view.unique_id()).unwrap();
 
         // Fetch the bounding box from the computed layout.
@@ -107,6 +119,8 @@ impl<'a> PreRenderer<'a> {
             .map(|list| list.items().iter().map(|item| item.render_customization()).collect())
             .unwrap_or_default();
 
+        // The view's own request, of the animation it runs.
+        let mut request = *view.update_request();
         for (child_index, child) in view.children_mut().enumerate() {
             let child_customizations = item_scopes.get(child_index).copied().unwrap_or(customizations);
             // Find the child in the previous view tree that matches this child in
@@ -137,7 +151,7 @@ impl<'a> PreRenderer<'a> {
             let should_animate_children =
                 should_animate_children | (animate_all_changes && previous_child.is_some());
             // Recursively animate this child and its children.
-            self.animate_recursive(
+            let child_request = self.animate_recursive(
                 child,
                 dynamic_layout,
                 opacity,
@@ -147,6 +161,10 @@ impl<'a> PreRenderer<'a> {
                 &spec_for_children,
                 child_customizations,
             );
+            if child_request < request {
+                request = child_request;
+            }
         }
+        request
     }
 }

@@ -254,6 +254,7 @@ impl<'a> PreRenderer<'a> {
             && (pre_render_cache.last_root_height - root_height).abs() < f32::EPSILON;
 
         let texts_relaid = reuse_layout && !changed_texts.is_empty();
+        let mut layout_is_new = false;
         let dynamic_layout = if texts_relaid {
             log::trace!("*** Cache Hit: Laying the changed texts out again ***");
             // Safe unwrap: is_some checked above.
@@ -265,6 +266,7 @@ impl<'a> PreRenderer<'a> {
                 }
                 None => {
                     log::warn!("the cached layout is shared, computing it again");
+                    layout_is_new = true;
                     let layout = DynamicLayout::compute(&squoosh_view, &self.text_helper);
                     pre_render_cache.cached_layout.insert(Arc::new(layout))
                 }
@@ -275,6 +277,7 @@ impl<'a> PreRenderer<'a> {
             pre_render_cache.cached_layout.as_ref().unwrap()
         } else {
             log::trace!("*** Cache Miss: Recomputing Layout ***");
+            layout_is_new = true;
             let layout = DynamicLayout::compute(&squoosh_view, &self.text_helper);
             let layout = Arc::new(layout);
 
@@ -283,13 +286,25 @@ impl<'a> PreRenderer<'a> {
             pre_render_cache.cached_layout.insert(layout)
         };
 
-        dynamic_layout.apply_to_view(&mut squoosh_view);
+        // The bounds go into the tree when the layout was computed. A kept layout, also one
+        // whose texts were laid out again, needs no walk over every node: the animation pass
+        // reads the layout itself and writes the bounds of each node it draws, and a node that
+        // is not drawn gets them in the frame that shows it.
+        if layout_is_new {
+            dynamic_layout.apply_to_view(&mut squoosh_view);
+        }
         timer.mark(pass_timing::Pass::Layout);
 
         // PASS 4: Animate.
         log::trace!("*** Animate ***");
         let root_opacity = squoosh_view.style().opacity;
-        self.animate(&mut squoosh_view, dynamic_layout, root_opacity, previous_tree.as_mut(), false);
+        let animation_request = self.animate(
+            &mut squoosh_view,
+            dynamic_layout,
+            root_opacity,
+            previous_tree.as_mut(),
+            false,
+        );
         timer.mark(pass_timing::Pass::Animate);
 
         // PASS 5: Generate DL.
@@ -320,9 +335,11 @@ impl<'a> PreRenderer<'a> {
         }
         timer.mark(pass_timing::Pass::GenerateDl);
 
-        squoosh_view.refresh_update_request();
+        // The earliest update request of what is drawn comes from the animation pass. A walk
+        // of its own went through every node again, and would find what a subtree that is
+        // not drawn asked for when it was last animated.
         let mut next_update = requested_updates.into_iter().min().unwrap_or(UpdatePolicy::Finished);
-        let current_request = (*squoosh_view.update_request()).into();
+        let current_request = animation_request.into();
         if next_update > current_request {
             next_update = current_request;
         }
@@ -478,12 +495,15 @@ mod tests {
     }
 
     /// What the tests below read from a frame of `list_of_rows`.
+    #[derive(Debug, PartialEq)]
     struct Drawn {
         /// The opacity each "Dot" is drawn with, row by row.
         dots: Vec<f32>,
         /// The texts in the order they are drawn: what each says and the x of its bounds
         /// in its row.
         texts: Vec<(String, f32)>,
+        /// When the frame asks for the next one.
+        next: UpdatePolicy,
     }
 
     /// The templates of a list "Root" whose rows are "Item"s: the texts "first" and "second"
@@ -550,6 +570,14 @@ mod tests {
     /// the opacity of its dot and what its first text says. A change of the rows starts
     /// transitions of 100 ms on the list and on what is in it.
     fn rows(rows: &[(&str, f32, &str)]) -> RenderCustomizations {
+        rows_with(rows, |_, _| {})
+    }
+
+    /// As `rows`; `customize` adds to the customizations of each row, given the row's id.
+    fn rows_with(
+        rows: &[(&str, f32, &str)],
+        customize: impl Fn(&str, &mut RenderCustomizations),
+    ) -> RenderCustomizations {
         use customizations::render_customizations::ListItem;
         use customizations::AnimationOverride;
         use harry_animation::animations::Animations;
@@ -564,6 +592,7 @@ mod tests {
                 // interactive, so the entry keeps its name in release builds
                 item.set_interactive("Dot", true);
                 item.set_text_content("first", *first_text);
+                customize(id, &mut item);
                 ListItem::new(
                     id.to_string(),
                     id.to_string(),
@@ -620,9 +649,9 @@ mod tests {
         let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
         let capacity = backing.len();
         let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
-        let (dl, _) = prerenderer.render("Root", cache, vec![], &mut bump, capacity).unwrap();
+        let (dl, next) = prerenderer.render("Root", cache, vec![], &mut bump, capacity).unwrap();
 
-        let mut drawn = Drawn { dots: Vec::new(), texts: Vec::new() };
+        let mut drawn = Drawn { dots: Vec::new(), texts: Vec::new(), next };
         for entry in dl.iter() {
             match (&entry.name, &entry.appearance) {
                 (Some(name), DisplayListAppearance::Rect { style, .. }) if name == "Dot" => {
@@ -711,6 +740,226 @@ mod tests {
             [text("hello", 0.0), text("a", 50.0)],
             "the second text is drawn where the layout puts it, not where its transition ended"
         );
+    }
+
+    const TWO_ROWS: [(&str, f32, &str); 2] = [("a", 1.0, "a"), ("b", 1.0, "a")];
+
+    /// The two ways a customization keeps a node and what is in it from being drawn.
+    const HIDES: [fn(&mut RenderCustomizations, &str); 2] = [
+        |customizations, node| customizations.set_visibility(node, false),
+        |customizations, node| customizations.set_opacity(node, 0.0),
+    ];
+
+    /// `rows` with the row "a" kept from being drawn by `hide`. A row's node has the name of
+    /// its list and its own id.
+    fn first_row_hidden(
+        rows: &[(&str, f32, &str)],
+        hide: fn(&mut RenderCustomizations, &str),
+    ) -> RenderCustomizations {
+        rows_with(rows, |id, item| {
+            if id == "a" {
+                hide(item, "Root@$List-a")
+            }
+        })
+    }
+
+    /// The frame works on the tree of the frame before.
+    fn assert_keeps_the_tree(frame: &RenderCustomizations, before: &RenderCustomizations) {
+        assert_eq!(customization_hashes(frame).structural, customization_hashes(before).structural);
+    }
+
+    /// What a frame of `list_of_rows` draws on a tree built for it, with nothing kept.
+    fn first_frame_at(now: Instant, customizations: RenderCustomizations) -> Drawn {
+        frame_at(&mut list_of_rows(), &mut PreRenderCache::default(), now, customizations)
+    }
+
+    #[test]
+    fn test_a_kept_frame_does_not_animate_a_subtree_that_is_not_drawn() {
+        for hide in HIDES {
+            let mut repository = list_of_rows();
+            let mut cache = PreRenderCache::default();
+            let start = Instant::now();
+            let (two_rows, _) =
+                frames_until_the_transitions_ended(&mut repository, &mut cache, start);
+            assert_eq!(
+                pass_timing::nodes_animated(),
+                9,
+                "the list, its two rows and the three nodes in each"
+            );
+
+            let hidden = first_row_hidden(&TWO_ROWS, hide);
+            assert_keeps_the_tree(&hidden, &two_rows);
+            let drawn =
+                frame_at(&mut repository, &mut cache, start + Duration::from_millis(300), hidden);
+            assert_eq!(drawn.dots.len(), 1, "the second row is drawn alone");
+            assert_eq!(
+                pass_timing::nodes_animated(),
+                5,
+                "the first row and the three nodes in it are not walked"
+            );
+        }
+    }
+
+    #[test]
+    fn test_an_animation_in_a_subtree_that_is_not_drawn_asks_for_no_frame() {
+        for hide in HIDES {
+            let mut repository = list_of_rows();
+            let mut cache = PreRenderCache::default();
+            let start = Instant::now();
+            let mut frame = |ms: u64, customizations: RenderCustomizations| {
+                let now = start + Duration::from_millis(ms);
+                frame_at(&mut repository, &mut cache, now, customizations)
+            };
+            frame(0, rows(&[("a", 1.0, "a")]));
+            let two_rows = rows(&TWO_ROWS);
+            frame(0, two_rows.clone());
+            let running = frame(50, two_rows.clone());
+            assert_ne!(running.next, UpdatePolicy::Finished, "the transitions ask for frames");
+
+            // The whole list is hidden while its transitions run.
+            let mut hidden = two_rows.clone();
+            hide(&mut hidden, "Root");
+            assert_keeps_the_tree(&hidden, &two_rows);
+            for ms in [66, 82] {
+                let drawn = frame(ms, hidden.clone());
+                assert!(drawn.dots.is_empty(), "nothing of the list is drawn");
+                assert_eq!(
+                    drawn.next,
+                    UpdatePolicy::Finished,
+                    "{ms} ms: what runs in the hidden list asks for no frame"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_subtree_shown_again_is_drawn_as_its_customizations_say() {
+        for hide in HIDES {
+            let mut repository = list_of_rows();
+            let mut cache = PreRenderCache::default();
+            let start = Instant::now();
+            let (two_rows, _) =
+                frames_until_the_transitions_ended(&mut repository, &mut cache, start);
+            let mut frame = |ms: u64, customizations: RenderCustomizations| {
+                assert_keeps_the_tree(&customizations, &two_rows);
+                let now = start + Duration::from_millis(ms);
+                frame_at(&mut repository, &mut cache, now, customizations)
+            };
+
+            frame(300, first_row_hidden(&TWO_ROWS, hide));
+            // While the row is hidden its dot is dimmed and its first text gets longer: the
+            // text is laid out again in place, in a row that no pass walks.
+            let changed = [("a", 0.5, "hello"), ("b", 1.0, "a")];
+            frame(316, first_row_hidden(&changed, hide));
+            let shown = frame(332, rows(&changed));
+
+            let text = |says: &str, x: f32| (says.to_string(), x);
+            assert_eq!(shown.dots, vec![0.5, 1.0]);
+            assert_eq!(shown.texts[..2], [text("hello", 0.0), text("a", 50.0)]);
+            let at = start + Duration::from_millis(332);
+            assert_eq!(shown, first_frame_at(at, rows(&changed)), "as on a tree built for it");
+        }
+    }
+
+    #[test]
+    fn test_a_kept_frame_writes_no_bounds_into_a_subtree_that_is_not_drawn() {
+        let mut repository = list_of_rows();
+        let mut cache = PreRenderCache::default();
+        let start = Instant::now();
+        frames_until_the_transitions_ended(&mut repository, &mut cache, start);
+        // The x that the tree holds for the second text of the first row.
+        let second_text_x = |cache: &PreRenderCache| {
+            let row = &cache.tree.as_ref().unwrap().children()[0];
+            row.children()[1].layout_params().bounds().unwrap().x
+        };
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let hide = HIDES[0];
+        frame_at(&mut repository, &mut cache, at(300), first_row_hidden(&TWO_ROWS, hide));
+        assert_eq!(second_text_x(&cache), 10.0);
+
+        // The first text of the hidden row gets longer: the layout is kept, the text is laid
+        // out again in place, and the second text moves in the layout. A frame does not walk
+        // the tree to write that into nodes it does not draw.
+        let longer = [("a", 1.0, "hello"), ("b", 1.0, "a")];
+        frame_at(&mut repository, &mut cache, at(316), first_row_hidden(&longer, hide));
+        assert_eq!(second_text_x(&cache), 10.0, "the hidden row was walked for its bounds");
+
+        // The frame that shows the row writes them, and draws the text where it belongs.
+        let shown = frame_at(&mut repository, &mut cache, at(332), rows(&longer));
+        assert_eq!(second_text_x(&cache), 50.0);
+        assert_eq!(shown.texts[1], ("a".to_string(), 50.0));
+    }
+
+    /// The frames of `list_of_rows` in which the first row is hidden 50 ms into the
+    /// transitions that a second row started, and its dot is dimmed while it is hidden.
+    /// Returns the customizations that show the row again, dot dimmed.
+    fn frames_that_hide_a_row_in_its_transition(
+        repository: &mut SquooshVariantRepository,
+        cache: &mut PreRenderCache,
+        start: Instant,
+        hide: fn(&mut RenderCustomizations, &str),
+    ) -> RenderCustomizations {
+        let mut frame = |ms: u64, customizations: RenderCustomizations| {
+            frame_at(repository, cache, start + Duration::from_millis(ms), customizations)
+        };
+        frame(0, rows(&[("a", 1.0, "a")]));
+        frame(0, rows(&TWO_ROWS));
+        let running = frame(50, rows(&TWO_ROWS));
+        assert_ne!(running.next, UpdatePolicy::Finished, "the transitions run");
+        frame(66, first_row_hidden(&TWO_ROWS, hide));
+        let dimmed = [("a", 0.5, "a"), ("b", 1.0, "a")];
+        frame(82, first_row_hidden(&dimmed, hide));
+        rows(&dimmed)
+    }
+
+    #[test]
+    fn test_a_subtree_hidden_in_its_transition_shows_what_changed_meanwhile() {
+        for hide in HIDES {
+            let mut repository = list_of_rows();
+            let mut cache = PreRenderCache::default();
+            let start = Instant::now();
+            let dimmed =
+                frames_that_hide_a_row_in_its_transition(&mut repository, &mut cache, start, hide);
+
+            // Shown again long after the transitions' time, on the tree of the frames before.
+            assert_keeps_the_tree(&dimmed, &rows(&TWO_ROWS));
+            let at = start + Duration::from_millis(300);
+            let shown = frame_at(&mut repository, &mut cache, at, dimmed.clone());
+            assert_eq!(
+                shown.dots,
+                vec![0.5, 1.0],
+                "the dot is drawn as its customization says, not as its transition ended"
+            );
+            assert_eq!(shown, first_frame_at(at, dimmed), "as on a tree built for it");
+        }
+    }
+
+    #[test]
+    fn test_a_subtree_hidden_in_its_transition_shows_what_changed_on_a_tree_built_again() {
+        use customizations::render_customizations::DisplayState;
+        for hide in HIDES {
+            let mut repository = list_of_rows();
+            let mut cache = PreRenderCache::default();
+            let start = Instant::now();
+            let mut dimmed =
+                frames_that_hide_a_row_in_its_transition(&mut repository, &mut cache, start, hide);
+
+            // The frame that shows the row again also changes the structure somewhere else:
+            // the tree is built again, and what ran in the old one moves over.
+            dimmed.set_display("Elsewhere", DisplayState::Gone);
+            assert_ne!(
+                customization_hashes(&dimmed).structural,
+                customization_hashes(&rows(&TWO_ROWS)).structural
+            );
+            let at = start + Duration::from_millis(300);
+            let shown = frame_at(&mut repository, &mut cache, at, dimmed.clone());
+            assert_eq!(
+                shown.dots,
+                vec![0.5, 1.0],
+                "the dot is drawn as its customization says, not as its transition ended"
+            );
+            assert_eq!(shown, first_frame_at(at, dimmed), "as on a tree built for it");
+        }
     }
 
     #[test]
