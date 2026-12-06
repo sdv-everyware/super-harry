@@ -932,6 +932,23 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
                             )
                         });
                     }
+                    // A redraw has no new display list, but an image of the last one may have
+                    // new pixels: a resource update only marks its texture, and the renderer
+                    // uploads marked textures here, not while it renders. Without this a
+                    // redraw drew the old pixels again, and an updated image (a camera
+                    // frame) showed only with the next display list of the reducer.
+                    // SAFETY: The renderer's context was made current above.
+                    unsafe {
+                        if let Err(e) = display_context.renderer.load_additional_images(display_list)
+                        {
+                            log::error!(
+                                "Failed to load updated images for a redraw of display {}: {:?}",
+                                display_id.get_raw_id(),
+                                e
+                            );
+                        }
+                    }
+
                     // Let external renderers know that a new frame is starting to render.
                     for renderer in display_context.external_renderers.values() {
                         let _ = renderer.message_port.send(ExternalRendererMessage::RenderStart);
