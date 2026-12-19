@@ -165,6 +165,10 @@ impl<'a> PreRenderer<'a> {
                 request = child_request;
             }
         }
+        super::pass_timing::node_done(
+            *view.update_request() == UpdateRequest::UpdateNextFrame,
+            request == UpdateRequest::None,
+        );
         request
     }
 }

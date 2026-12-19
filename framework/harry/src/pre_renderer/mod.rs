@@ -804,6 +804,28 @@ mod tests {
     }
 
     #[test]
+    fn test_pass_timing_counts_the_moving_nodes_and_the_still_subtrees() {
+        let mut repository = list_of_rows();
+        let mut cache = PreRenderCache::default();
+        let start = Instant::now();
+        let mut frame = |ms: u64, customizations: RenderCustomizations| {
+            frame_at(&mut repository, &mut cache, start + Duration::from_millis(ms), customizations)
+        };
+        frame(0, rows(&[("a", 1.0, "a")]));
+        let two_rows = rows(&TWO_ROWS);
+        frame(0, two_rows.clone());
+        frame(50, two_rows.clone());
+        assert_eq!(pass_timing::nodes_animated(), 9, "the list, its two rows and their nodes");
+        let (moving, still) = (pass_timing::nodes_moving(), pass_timing::nodes_still());
+        assert!(moving > 0, "the new row fades in: {moving} moving, {still} still");
+        assert!(still < 9, "the list and the fading row are not still: {moving} moving, {still} still");
+
+        frame(200, two_rows);
+        assert_eq!(pass_timing::nodes_moving(), 0, "the fade ended");
+        assert_eq!(pass_timing::nodes_still(), 9, "nothing asks for a frame");
+    }
+
+    #[test]
     fn test_an_animation_in_a_subtree_that_is_not_drawn_asks_for_no_frame() {
         for hide in HIDES {
             let mut repository = list_of_rows();

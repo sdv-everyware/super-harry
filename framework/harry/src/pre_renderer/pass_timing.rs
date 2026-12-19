@@ -48,6 +48,8 @@ struct Stats {
     /// Frames whose texts changed: laid out again in place, the tree kept.
     text_relayouts: u32,
     nodes_animated: u64,
+    nodes_moving: u64,
+    nodes_still: u64,
     sum: [Duration; PASSES],
     max: [Duration; PASSES],
     total_sum: Duration,
@@ -67,6 +69,11 @@ fn stats() -> &'static Mutex<Stats> {
 thread_local! {
     /// The nodes the animation pass worked on in the frame this thread renders.
     static NODES_ANIMATED: Cell<u32> = const { Cell::new(0) };
+    /// Of them, the nodes whose own animation asks for the next frame.
+    static NODES_MOVING: Cell<u32> = const { Cell::new(0) };
+    /// Of them, the nodes in whose subtree, the node included, nothing asks for a frame: what
+    /// a frame that kept still subtrees from the frame before would not walk again.
+    static NODES_STILL: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The animation pass works on a node. Counted also with timing off: one add per node.
@@ -79,6 +86,23 @@ pub(crate) fn nodes_animated() -> u32 {
     NODES_ANIMATED.with(Cell::get)
 }
 
+/// The animation pass is done with a node: `moving`, its own animation asks for the next
+/// frame; `still`, nothing in its subtree asks for a frame. Counted also with timing off.
+pub(crate) fn node_done(moving: bool, still: bool) {
+    NODES_MOVING.with(|nodes| nodes.set(nodes.get() + moving as u32));
+    NODES_STILL.with(|nodes| nodes.set(nodes.get() + still as u32));
+}
+
+/// The nodes of the last frame of this thread whose own animation asked for the next frame.
+pub(crate) fn nodes_moving() -> u32 {
+    NODES_MOVING.with(Cell::get)
+}
+
+/// The nodes of the last frame of this thread in whose subtree nothing asked for a frame.
+pub(crate) fn nodes_still() -> u32 {
+    NODES_STILL.with(Cell::get)
+}
+
 /// Times one call of `PreRenderer::render`. All methods are no-ops when timing is off.
 pub(crate) struct FrameTimer {
     start: Option<Instant>,
@@ -89,6 +113,8 @@ pub(crate) struct FrameTimer {
 impl FrameTimer {
     pub(crate) fn start() -> Self {
         NODES_ANIMATED.with(|nodes| nodes.set(0));
+        NODES_MOVING.with(|nodes| nodes.set(0));
+        NODES_STILL.with(|nodes| nodes.set(0));
         let now = enabled().then(Instant::now);
         Self { start: now, last: now, passes: [Duration::ZERO; PASSES] }
     }
@@ -112,6 +138,8 @@ impl FrameTimer {
         s.layout_computes += relaid as u32;
         s.text_relayouts += texts_relaid as u32;
         s.nodes_animated += nodes_animated() as u64;
+        s.nodes_moving += nodes_moving() as u64;
+        s.nodes_still += nodes_still() as u64;
         for (i, d) in self.passes.iter().enumerate() {
             s.sum[i] += *d;
             s.max[i] = s.max[i].max(*d);
@@ -128,7 +156,7 @@ impl FrameTimer {
             .collect::<Vec<_>>()
             .join(", ");
         log::info!(
-            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {}, nodes animated a frame {:.0})",
+            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {}, nodes animated a frame {:.0}, of them moving {:.0} and in still subtrees {:.0})",
             s.frames,
             ms(s.total_sum) / n,
             ms(s.total_max),
@@ -136,7 +164,9 @@ impl FrameTimer {
             s.tree_rebuilds,
             s.layout_computes,
             s.text_relayouts,
-            s.nodes_animated as f64 / n
+            s.nodes_animated as f64 / n,
+            s.nodes_moving as f64 / n,
+            s.nodes_still as f64 / n
         );
         *s = Stats::default();
     }
