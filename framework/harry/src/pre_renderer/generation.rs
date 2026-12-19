@@ -39,6 +39,7 @@ use squoosh::drawable::transform::Transform;
 use squoosh::transform::DecomposedMatrix2D;
 use squoosh::view::SquooshView;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -83,6 +84,7 @@ impl<'a> PreRenderer<'a> {
     ) -> Result<(), rustutils::bump::AllocError> {
         // Shared for the walk, not copied: the walk only reads them.
         let customizations = self.customizations.clone();
+        let live = nodes_around_live_content(view, &customizations);
         self.generate_dl_recursive(
             dl,
             view,
@@ -92,6 +94,7 @@ impl<'a> PreRenderer<'a> {
             parent_absolute_bounds,
             allocator,
             &mut PictureHashes::default(),
+            &live,
         )
     }
 
@@ -106,6 +109,7 @@ impl<'a> PreRenderer<'a> {
         parent_absolute_bounds: Option<Rect>,
         allocator: &mut rustutils::bump::Bump<'bump>,
         pictures: &mut PictureHashes,
+        live: &HashSet<u32>,
     ) -> Result<(), rustutils::bump::AllocError> {
         let view_name = view.node_name();
         let Some(bounds) = view.layout_params().bounds().copied() else {
@@ -200,9 +204,13 @@ impl<'a> PreRenderer<'a> {
         // the children of the root, the rows of lists, which a scrolling list moves with
         // position overrides, and any other node that a position override moves (a card or a
         // page that slides): what moves as a whole is drawn once and then only placed.
+        // A node around live content (`nodes_around_live_content`) cannot be kept as one
+        // drawing, so its children are pictures of their own: the cards of a page that shows a
+        // camera are kept, each for itself, while the camera's own node is drawn live.
         let is_picture = level == 1
             || view_name.contains("@$List-")
-            || view_customization.get_node_position_override().is_some();
+            || view_customization.get_node_position_override().is_some()
+            || parent.is_some_and(|parent| live.contains(&parent.unique_id()));
         // Where a position override puts the node is in the transform above: it belongs to
         // the pictures around the node, not to its own.
         pictures.add(view_customization.get_node_position_override());
@@ -825,6 +833,7 @@ impl<'a> PreRenderer<'a> {
                 Some(absolute_bounds),
                 allocator,
                 pictures,
+                live,
             );
 
             if child_customization.is_some() {
@@ -905,6 +914,38 @@ impl<'a> PreRenderer<'a> {
 
         Ok(())
     }
+}
+
+/// The unique ids of the nodes of `view`'s tree that have live content in their subtree, the
+/// node itself included. Live content is drawn from outside the display list and changes
+/// without it: an external image (a camera, a video). A renderer cannot keep a drawing of
+/// such a node, so the walk makes its children pictures of their own. Empty, and without a
+/// walk of the tree, when no customization asks for an external image. The customizations of
+/// list items are not looked at: the rows of a list are pictures already.
+fn nodes_around_live_content(
+    view: &SquooshView,
+    customizations: &RenderCustomizations,
+) -> HashSet<u32> {
+    fn visit(view: &SquooshView, names: &HashSet<&str>, live: &mut HashSet<u32>) -> bool {
+        let mut is_live = names.contains(view.node_name());
+        for child in view.children() {
+            is_live |= visit(child, names, live);
+        }
+        if is_live {
+            live.insert(view.unique_id());
+        }
+        is_live
+    }
+    let names: HashSet<&str> = customizations
+        .iter()
+        .filter(|(_, customization)| customization.get_external_image_content().is_some())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let mut live = HashSet::new();
+    if !names.is_empty() {
+        visit(view, &names, &mut live);
+    }
+    live
 }
 
 /// The hashes of the pictures the walk is inside of, the innermost last. A picture is drawn
@@ -1915,6 +1956,61 @@ mod tests {
         assert_ne!(minute_later[0], at_20[0], "the label");
         assert_ne!(minute_later[1], at_20[1], "the clock");
         assert_eq!(minute_later[2], at_20[2], "the weather");
+    }
+
+    /// A page with two cards: "a" with a label, "b" with a "b/camera" node.
+    fn page_with_two_cards(label: &str) -> SquooshView {
+        let card = |name: &str, id: u32, x: f32, child: SquooshView| {
+            picture_test_view(name, id, Rect::new(x, 0.0, 100.0, 50.0), None, vec![child])
+        };
+        let label =
+            picture_test_view("a/label", 12, Rect::new(0.0, 0.0, 80.0, 20.0), Some(label), vec![]);
+        let camera = picture_test_view("b/camera", 14, Rect::new(0.0, 0.0, 80.0, 40.0), None, vec![]);
+        let page = picture_test_view(
+            "page",
+            10,
+            Rect::new(0.0, 0.0, 200.0, 50.0),
+            None,
+            vec![card("a", 11, 0.0, label), card("b", 13, 100.0, camera)],
+        );
+        picture_test_view("root", 1, Rect::new(0.0, 0.0, 200.0, 50.0), None, vec![page])
+    }
+
+    #[test]
+    fn test_the_nodes_beside_live_content_are_pictures_of_their_own() {
+        let with_camera = || {
+            let mut customizations = RenderCustomizations::new();
+            customizations.set_external_image("b/camera", ExternalImageContent::new("camera"));
+            customizations
+        };
+        let markers = |customizations| {
+            generate(&page_with_two_cards("07:30"), customizations, |dl| picture_markers(dl, 9..=9))
+        };
+
+        // Without live content the page is one picture.
+        assert_eq!(markers(RenderCustomizations::new()), "begin 10, text 07:30, end 10");
+        // The camera is drawn live: no drawing of the page or of its card can be kept. The
+        // card beside it is a picture of its own, and so is the camera's node.
+        assert_eq!(
+            markers(with_camera()),
+            "begin 10, begin 11, text 07:30, end 11, begin 13, begin 14, end 14, end 13, end 10"
+        );
+
+        // A change in the card beside the camera leaves the camera's card as it was.
+        let mut root = page_with_two_cards("07:30");
+        let hashes = |root: &SquooshView| {
+            generate(root, with_camera(), picture_hashes)
+                .into_iter()
+                .collect::<std::collections::HashMap<u32, u64>>()
+        };
+        let before = hashes(&root);
+        let page = root.children_mut().next().unwrap();
+        let label = page.children_mut().next().unwrap().children_mut().next().unwrap();
+        label.set_text("07:31".to_string());
+        let after = hashes(&root);
+        assert_ne!(after[&11], before[&11], "the card with the label");
+        assert_eq!(after[&13], before[&13], "the card with the camera");
+        assert_eq!(after[&14], before[&14], "the camera");
     }
 
     #[test]
