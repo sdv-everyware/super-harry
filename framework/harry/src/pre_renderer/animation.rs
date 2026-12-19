@@ -16,11 +16,122 @@
 
 use crate::pre_renderer::layout::DynamicLayout;
 use crate::pre_renderer::PreRenderer;
-use customizations::render_customizations::RenderCustomizations;
+use customizations::render_customizations::{RenderCustomizationCollection, RenderCustomizations};
 use customizations::{AnimationOverride, AnimationSpec, Customized};
 use harry_animation::api::UpdateRequest;
 use squoosh::drawable::bounds::Rect;
 use squoosh::view::SquooshView;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The subtrees the animation pass leaves out because nothing in them changed, kept from frame
+/// to frame in the `PreRenderCache`.
+///
+/// A frame whose tree and layout are kept from the frame before often changes one value, a
+/// position override that slides a screen for example. Walking every node for it costs as
+/// much as a frame that changed everything. A node is left out, with its subtree, when the
+/// subtree asked for no frame the last time it was animated, nothing in it changed since,
+/// and its parent gives it the same opacity: its drawn state is the one it would get again.
+/// Android draws a moved RenderNode the same way, without recording it again.
+///
+/// Nodes in a list are always walked: their customizations are those of their item, inside
+/// the customization of the list, and a change of one is not told apart.
+#[derive(Clone, Default)]
+pub struct StillSubtrees {
+    /// The still subtrees, by the unique id of their root, with the opacity their parent gave
+    /// them when they were last animated.
+    still: HashMap<u32, f32>,
+    /// For each node name, the unique ids of the nodes with that name and of their ancestors:
+    /// what a change of the name's customizations makes walk again. Made for the kept tree.
+    paths: HashMap<String, Vec<u32>>,
+    /// The customizations of the last frame, to see what changed.
+    last: Option<Arc<RenderCustomizations>>,
+}
+
+impl StillSubtrees {
+    /// Starts the animation pass of a frame on `tree` with `customizations`. `tree_kept`: the
+    /// tree is the one of the frame before; `layout_kept`: so is its layout. Subtrees are left
+    /// out only when both are kept; otherwise every node is walked and what is still is
+    /// learned again.
+    pub(crate) fn begin_frame(
+        &mut self,
+        tree: &SquooshView,
+        customizations: &Arc<RenderCustomizations>,
+        tree_kept: bool,
+        layout_kept: bool,
+    ) {
+        let last = self.last.replace(customizations.clone());
+        if !tree_kept {
+            self.paths.clear();
+        }
+        let Some(last) = last.filter(|_| tree_kept) else {
+            self.still.clear();
+            return;
+        };
+        if !layout_kept {
+            self.still.clear();
+        }
+        if self.paths.is_empty() {
+            index_paths(tree, &mut Vec::new(), &mut self.paths);
+        }
+        // The names whose customizations changed, with what they were and what they are.
+        let before: HashMap<&String, &RenderCustomizationCollection> = last.iter().collect();
+        let now: HashMap<&String, &RenderCustomizationCollection> = customizations.iter().collect();
+        type Collection = RenderCustomizationCollection;
+        type Change<'c> = (&'c String, Option<&'c Collection>, Option<&'c Collection>);
+        let changed: Vec<Change> = now
+            .iter()
+            .filter(|(name, is)| before.get(*name) != Some(*is))
+            .map(|(name, is)| (*name, before.get(*name).copied(), Some(*is)))
+            .chain(
+                before
+                    .iter()
+                    .filter(|(name, _)| !now.contains_key(*name))
+                    .map(|(name, was)| (*name, Some(*was), None)),
+            )
+            .collect();
+        let texts = changed.iter().filter(|(_, was, is)| {
+            was.and_then(|c| c.get_text()) != is.and_then(|c| c.get_text())
+                || was.and_then(|c| c.get_list_customization())
+                    != is.and_then(|c| c.get_list_customization())
+        });
+        super::pass_timing::texts_changed(texts.map(|(name, _, _)| name.as_str()));
+        for (name, _, _) in changed {
+            for id in self.paths.get(name).into_iter().flatten() {
+                self.still.remove(id);
+            }
+        }
+    }
+
+    /// Whether the node `id`, given `parent_opacity`, can be left out with its subtree.
+    fn is_still(&self, id: u32, parent_opacity: f32) -> bool {
+        self.still.get(&id).is_some_and(|opacity| *opacity == parent_opacity)
+    }
+
+    /// The node `id` was animated: `still` when nothing in its subtree asks for a frame.
+    fn animated(&mut self, id: u32, parent_opacity: f32, still: bool) {
+        if still {
+            self.still.insert(id, parent_opacity);
+        } else {
+            self.still.remove(&id);
+        }
+    }
+
+    /// The node `id` was not drawn: what happened to it meanwhile is not followed.
+    fn not_drawn(&mut self, id: u32) {
+        self.still.remove(&id);
+    }
+}
+
+/// Puts the unique ids of `view` and its ancestors (`path`) under its name, and so on down.
+fn index_paths(view: &SquooshView, path: &mut Vec<u32>, paths: &mut HashMap<String, Vec<u32>>) {
+    path.push(view.unique_id());
+    paths.entry(view.node_name().to_string()).or_default().extend_from_slice(path);
+    for child in view.children() {
+        index_paths(child, path, paths);
+    }
+    path.pop();
+}
 
 impl<'a> PreRenderer<'a> {
     /// Compares the current view tree against the previous frame and updates animation states.
@@ -37,6 +148,7 @@ impl<'a> PreRenderer<'a> {
     /// * `previous_view` - The resolved view tree from the previous frame (if any).
     /// * `animate_all_changes` - If true, forces animation of all property changes, even if
     ///   the node identity hasn't changed.
+    /// * `still` - The subtrees left out because nothing in them changed, see `StillSubtrees`.
     pub fn animate(
         &mut self,
         view: &mut SquooshView,
@@ -44,6 +156,7 @@ impl<'a> PreRenderer<'a> {
         parent_opacity: f32,
         previous_view: Option<&mut SquooshView>,
         animate_all_changes: bool,
+        still: &mut StillSubtrees,
     ) -> UpdateRequest {
         self.animate_recursive(
             view,
@@ -54,6 +167,8 @@ impl<'a> PreRenderer<'a> {
             &None,
             &None,
             &self.customizations,
+            still,
+            false,
         )
     }
 
@@ -69,6 +184,8 @@ impl<'a> PreRenderer<'a> {
         parent_animation_override: &Option<AnimationOverride>,
         inherited_spec: &Option<AnimationSpec>,
         customizations: &RenderCustomizations,
+        still: &mut StillSubtrees,
+        in_list: bool,
     ) -> UpdateRequest {
         // `customizations` is the scope of the node: the global one, or inside a list item the
         // item's own (as in generation, get_customized_children).
@@ -80,6 +197,14 @@ impl<'a> PreRenderer<'a> {
         let visible = view_customization.get_visibility().unwrap_or(true);
         let opaque = view_customization.get_opacity().unwrap_or(1.0) > 0.0;
         if !visible || !opaque {
+            still.not_drawn(view.unique_id());
+            return UpdateRequest::None;
+        }
+        // A node animated by a new tree compares itself with the old one: never left out.
+        if previous_view.is_none()
+            && !animate_all_changes
+            && still.is_still(view.unique_id(), parent_opacity)
+        {
             return UpdateRequest::None;
         }
         super::pass_timing::node_animated();
@@ -121,6 +246,7 @@ impl<'a> PreRenderer<'a> {
 
         // The view's own request, of the animation it runs.
         let mut request = *view.update_request();
+        let children_in_list = in_list || !item_scopes.is_empty();
         for (child_index, child) in view.children_mut().enumerate() {
             let child_customizations = item_scopes.get(child_index).copied().unwrap_or(customizations);
             // Find the child in the previous view tree that matches this child in
@@ -160,6 +286,8 @@ impl<'a> PreRenderer<'a> {
                 &delayed_animation_for_children,
                 &spec_for_children,
                 child_customizations,
+                still,
+                children_in_list,
             );
             if child_request < request {
                 request = child_request;
@@ -169,6 +297,8 @@ impl<'a> PreRenderer<'a> {
             *view.update_request() == UpdateRequest::UpdateNextFrame,
             request == UpdateRequest::None,
         );
+        let subtree_still = request == UpdateRequest::None && !children_in_list;
+        still.animated(view.unique_id(), parent_opacity, subtree_still);
         request
     }
 }

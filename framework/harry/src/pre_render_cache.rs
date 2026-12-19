@@ -77,6 +77,9 @@ pub struct PreRenderCache {
     /// The ID of the root node requested in the last frame.
     pub last_root_node_id: String,
 
+    /// The subtrees of `tree` the animation pass leaves out while nothing in them changes.
+    pub(crate) still_subtrees: crate::pre_renderer::StillSubtrees,
+
     /// A persistent cache mapping text view unique IDs to typographic baseline offsets
     /// across frames.
     pub baseline_cache: BaselineCache,

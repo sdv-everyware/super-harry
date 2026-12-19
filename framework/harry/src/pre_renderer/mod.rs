@@ -17,6 +17,7 @@
 #[cfg(test)]
 pub(crate) mod alloc_count;
 mod animation;
+pub(crate) use animation::StillSubtrees;
 mod generation;
 pub(crate) use generation::BumpExt;
 pub(crate) mod layout;
@@ -300,6 +301,11 @@ impl<'a> PreRenderer<'a> {
 
         // PASS 4: Animate.
         log::trace!("*** Animate ***");
+        // Subtrees in which nothing changed are left out while the tree and its layout are
+        // kept. A text laid out again can move what is around it: then every node is walked.
+        let mut still = std::mem::take(&mut pre_render_cache.still_subtrees);
+        let layout_kept = !layout_is_new && !texts_relaid;
+        still.begin_frame(&squoosh_view, &self.customizations, reuse_resolved_tree, layout_kept);
         let root_opacity = squoosh_view.style().opacity;
         let animation_request = self.animate(
             &mut squoosh_view,
@@ -307,7 +313,9 @@ impl<'a> PreRenderer<'a> {
             root_opacity,
             previous_tree.as_mut(),
             false,
+            &mut still,
         );
+        pre_render_cache.still_subtrees = still;
         timer.mark(pass_timing::Pass::Animate);
 
         // PASS 5: Generate DL.
@@ -628,8 +636,35 @@ mod tests {
         now: Instant,
         customizations: RenderCustomizations,
     ) -> Drawn {
-        use crate::pre_renderer::layout::tests::CharWidthLayoutHelper;
         use display_list::DisplayListAppearance;
+
+        render_at(repository, cache, now, customizations, |dl, next| {
+            let mut drawn = Drawn { dots: Vec::new(), texts: Vec::new(), next };
+            for entry in dl.iter() {
+                match (&entry.name, &entry.appearance) {
+                    (Some(name), DisplayListAppearance::Rect { style, .. }) if name == "Dot" => {
+                        drawn.dots.push(style.opacity)
+                    }
+                    (_, DisplayListAppearance::Text { text, .. }) => {
+                        drawn.texts.push((text.to_string(), entry.bounds.x))
+                    }
+                    _ => {}
+                }
+            }
+            drawn
+        })
+    }
+
+    /// A frame at `now` through the whole pipeline, as the reducer makes it: `cache` holds
+    /// the tree from frame to frame. `read` gets the display list and the next update.
+    fn render_at<R>(
+        repository: &mut SquooshVariantRepository,
+        cache: &mut PreRenderCache,
+        now: Instant,
+        customizations: RenderCustomizations,
+        read: impl FnOnce(&DisplayList, UpdatePolicy) -> R,
+    ) -> R {
+        use crate::pre_renderer::layout::tests::CharWidthLayoutHelper;
 
         let doc = DesignComposeDefinition {
             variable_map: protobuf::MessageField::some(VariableMap::default()),
@@ -653,20 +688,7 @@ mod tests {
         let capacity = backing.len();
         let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
         let (dl, next) = prerenderer.render("Root", cache, vec![], &mut bump, capacity).unwrap();
-
-        let mut drawn = Drawn { dots: Vec::new(), texts: Vec::new(), next };
-        for entry in dl.iter() {
-            match (&entry.name, &entry.appearance) {
-                (Some(name), DisplayListAppearance::Rect { style, .. }) if name == "Dot" => {
-                    drawn.dots.push(style.opacity)
-                }
-                (_, DisplayListAppearance::Text { text, .. }) => {
-                    drawn.texts.push((text.to_string(), entry.bounds.x))
-                }
-                _ => {}
-            }
-        }
-        drawn
+        read(&dl, next)
     }
 
     /// The frames of `list_of_rows` up to the end of a transition: one row, then a second
@@ -823,6 +845,170 @@ mod tests {
         frame(200, two_rows);
         assert_eq!(pass_timing::nodes_moving(), 0, "the fade ended");
         assert_eq!(pass_timing::nodes_still(), 9, "nothing asks for a frame");
+    }
+
+    /// The templates of a "Root" with two pages side by side, "A" and "B", each with two
+    /// boxes: "A1", "A2" and "B1", "B2". No lists: every node has the global customizations.
+    fn two_pages() -> SquooshVariantRepository {
+        use squoosh::drawable::bounds::Size;
+        use squoosh::drawable::drawable::Drawable;
+        use squoosh::drawable::layout::{Dimension, FlexDirection};
+        use squoosh::drawable::shape::Shape;
+        use squoosh::drawable::style::Style;
+        use squoosh::view::{SquooshView, SquooshViewBuilder};
+
+        let node = |name: &str, id: u32, size: f32, children: Vec<SquooshView>| {
+            let mut style = Style { opacity: 1.0, ..Style::default() };
+            style.layout.flex_direction = FlexDirection::Row;
+            style.layout.size.width = Dimension::Points(size);
+            style.layout.size.height = Dimension::Points(size);
+            style.node_size = Size::new(size, size);
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+                .style(style)
+                .children(children)
+                .build()
+        };
+        let page = |name: &str, id: u32| {
+            let boxes = vec![
+                node(&format!("{name}1"), id + 1, 40.0, vec![]),
+                node(&format!("{name}2"), id + 2, 40.0, vec![]),
+            ];
+            node(name, id, 200.0, boxes)
+        };
+        let root = node("Root", 1, 400.0, vec![page("A", 10), page("B", 20)]);
+        let mut repository = SquooshVariantRepository::new(None);
+        repository.insert(NodeQuery::name("Root").encode(), root);
+        repository
+    }
+
+    /// Every entry of a frame of `two_pages`, with all it says and where it is.
+    fn entries_at(
+        repository: &mut SquooshVariantRepository,
+        cache: &mut PreRenderCache,
+        now: Instant,
+        customizations: RenderCustomizations,
+    ) -> Vec<String> {
+        render_at(repository, cache, now, customizations, |dl, _| {
+            dl.iter()
+                .map(|entry| format!("{:?} at {:?}", entry.appearance, entry.absolute_bounds))
+                .collect()
+        })
+    }
+
+    /// The customizations of `two_pages` with page "A" moved to `x`, as a slide does it.
+    fn page_a_at(x: f32) -> RenderCustomizations {
+        use customizations::render_customizations::NodePositionOverride;
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_node_position_override("A", NodePositionOverride::new(Some(x), None));
+        customizations
+    }
+
+    /// What `frames_and_a_first_frame` returns.
+    struct Frames {
+        /// The entries of the frame before the last one.
+        previous: Vec<String>,
+        /// The entries of the last frame.
+        last: Vec<String>,
+        /// The nodes the animation pass walked in the last frame.
+        walked: u32,
+        /// The entries of the last frame drawn on a new tree, with nothing kept.
+        first: Vec<String>,
+    }
+
+    /// Frames of `two_pages`, one per customization, 16 ms apart, on one cache.
+    fn frames_and_a_first_frame(frames: Vec<RenderCustomizations>) -> Frames {
+        let mut repository = two_pages();
+        let mut cache = PreRenderCache::default();
+        let start = Instant::now();
+        let last = frames.last().unwrap().clone();
+        let (mut previous, mut entries) = (Vec::new(), Vec::new());
+        for (i, customizations) in frames.into_iter().enumerate() {
+            let now = start + Duration::from_millis(16 * i as u64);
+            previous = std::mem::replace(
+                &mut entries,
+                entries_at(&mut repository, &mut cache, now, customizations),
+            );
+        }
+        let walked = pass_timing::nodes_animated();
+        let first = entries_at(&mut two_pages(), &mut PreRenderCache::default(), start, last);
+        Frames { previous, last: entries, walked, first }
+    }
+
+    /// `entries` without the content hashes of the pictures: they count the writes of the
+    /// drawn state, so a new tree has others than a kept one for the same drawing.
+    fn drawing(entries: &[String]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| match entry.find("content_hash: ") {
+                Some(at) => {
+                    let end = entry[at + 14..].find(' ').map_or(entry.len(), |space| at + 14 + space);
+                    format!("{}{}", &entry[..at], &entry[end..])
+                }
+                None => entry.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_a_frame_that_moves_one_page_walks_only_the_path_to_it() {
+        let Frames { last: moved, walked, first, .. } =
+            frames_and_a_first_frame(vec![page_a_at(0.0), page_a_at(0.0), page_a_at(-100.0)]);
+        assert_eq!(
+            walked,
+            2,
+            "the root and page A: the boxes of A and page B with its boxes did not change"
+        );
+        assert_eq!(
+            drawing(&moved),
+            drawing(&first),
+            "the frame draws what a frame with nothing kept draws"
+        );
+        assert!(moved.iter().any(|entry| entry.contains("-100.0")), "page A moved: {moved:#?}");
+    }
+
+    #[test]
+    fn test_a_frame_that_changes_nothing_walks_no_node() {
+        let Frames { previous, last: kept, walked, first } =
+            frames_and_a_first_frame(vec![page_a_at(0.0), page_a_at(0.0)]);
+        assert_eq!(walked, 0);
+        assert_eq!(drawing(&kept), drawing(&first));
+        assert_eq!(kept, previous, "the pictures keep their hashes: the renderer draws them again");
+    }
+
+    #[test]
+    fn test_the_opacity_of_a_page_reaches_its_still_boxes() {
+        let mut dimmed = page_a_at(0.0);
+        dimmed.set_opacity("A", 0.5);
+        let Frames { last: drawn, walked, first, .. } =
+            frames_and_a_first_frame(vec![page_a_at(0.0), page_a_at(0.0), dimmed]);
+        assert_eq!(walked, 4, "the root, page A and its two boxes");
+        assert_eq!(drawing(&drawn), drawing(&first), "the boxes of A are drawn at half their opacity");
+    }
+
+    #[test]
+    fn test_a_page_shown_again_draws_what_changed_in_it_while_it_was_hidden() {
+        let mut hidden = page_a_at(0.0);
+        hidden.set_visibility("B", false);
+        let mut changed_while_hidden = hidden.clone();
+        changed_while_hidden.set_opacity("B1", 0.25);
+        let mut shown = page_a_at(0.0);
+        shown.set_opacity("B1", 0.25);
+        let Frames { last: drawn, first, .. } = frames_and_a_first_frame(vec![
+            page_a_at(0.0),
+            page_a_at(0.0),
+            hidden,
+            changed_while_hidden.clone(),
+            changed_while_hidden,
+            shown,
+        ]);
+        assert_eq!(
+            drawing(&drawn),
+            drawing(&first),
+            "box B1 is drawn at the opacity it got while B was hidden"
+        );
     }
 
     #[test]

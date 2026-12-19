@@ -50,6 +50,9 @@ struct Stats {
     nodes_animated: u64,
     nodes_moving: u64,
     nodes_still: u64,
+    /// The names of the texts, and of the lists, whose content changed, with in how many
+    /// frames.
+    texts_changed: HashMap<String, u32>,
     sum: [Duration; PASSES],
     max: [Duration; PASSES],
     total_sum: Duration,
@@ -101,6 +104,18 @@ pub(crate) fn nodes_moving() -> u32 {
 /// The nodes of the last frame of this thread in whose subtree nothing asked for a frame.
 pub(crate) fn nodes_still() -> u32 {
     NODES_STILL.with(Cell::get)
+}
+
+/// The texts, and the lists, whose content changed in this frame, by node name. A list is
+/// named for its items, which carry texts of their own. Counted only with timing on.
+pub(crate) fn texts_changed<'n>(names: impl Iterator<Item = &'n str>) {
+    if !enabled() {
+        return;
+    }
+    let Ok(mut s) = stats().lock() else { return };
+    for name in names {
+        *s.texts_changed.entry(name.to_string()).or_default() += 1;
+    }
 }
 
 /// Times one call of `PreRenderer::render`. All methods are no-ops when timing is off.
@@ -155,8 +170,12 @@ impl FrameTimer {
             .map(|i| format!("{} {:.1}/{:.1}", NAMES[i], ms(s.sum[i]) / n, ms(s.max[i])))
             .collect::<Vec<_>>()
             .join(", ");
+        let mut texts: Vec<(&String, &u32)> = s.texts_changed.iter().collect();
+        texts.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        let texts =
+            texts.iter().take(8).map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", ");
         log::info!(
-            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {}, nodes animated a frame {:.0}, of them moving {:.0} and in still subtrees {:.0})",
+            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {}, nodes animated a frame {:.0}, of them moving {:.0} and in still subtrees {:.0}, texts changed in frames: {})",
             s.frames,
             ms(s.total_sum) / n,
             ms(s.total_max),
@@ -166,7 +185,8 @@ impl FrameTimer {
             s.text_relayouts,
             s.nodes_animated as f64 / n,
             s.nodes_moving as f64 / n,
-            s.nodes_still as f64 / n
+            s.nodes_still as f64 / n,
+            texts
         );
         *s = Stats::default();
     }
