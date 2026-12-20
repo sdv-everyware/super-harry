@@ -79,6 +79,9 @@ pub struct PreRenderCache {
 
     /// The subtrees of `tree` the animation pass leaves out while nothing in them changes.
     pub(crate) still_subtrees: crate::pre_renderer::StillSubtrees,
+    /// The entries of the still subtrees, which the display list pass copies instead of
+    /// making them again.
+    pub(crate) kept_entries: crate::pre_renderer::KeptEntries,
 
     /// A persistent cache mapping text view unique IDs to typographic baseline offsets
     /// across frames.

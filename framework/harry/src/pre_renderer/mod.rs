@@ -18,6 +18,7 @@
 pub(crate) mod alloc_count;
 mod animation;
 pub(crate) use animation::StillSubtrees;
+pub(crate) use generation::KeptEntries;
 mod generation;
 pub(crate) use generation::BumpExt;
 pub(crate) mod layout;
@@ -335,12 +336,17 @@ impl<'a> PreRenderer<'a> {
                 }
             };
         let mut dl = DisplayList::new(entries);
-        if let Err(err) = self.generate_dl(
+        let mut kept = std::mem::take(&mut pre_render_cache.kept_entries);
+        let generated = self.generate_dl(
             &mut dl,
             &squoosh_view,
             squoosh_view.layout_params().bounds().cloned(),
             allocator,
-        ) {
+            &pre_render_cache.still_subtrees,
+            &mut kept,
+        );
+        pre_render_cache.kept_entries = kept;
+        if let Err(err) = generated {
             pre_render_cache.tree = Some(squoosh_view);
             return Err(err);
         }
@@ -914,6 +920,10 @@ mod tests {
         last: Vec<String>,
         /// The nodes the animation pass walked in the last frame.
         walked: u32,
+        /// The nodes the display list pass walked in the last frame.
+        drawn: u32,
+        /// The entries the display list pass copied in the last frame.
+        copied: u32,
         /// The entries of the last frame drawn on a new tree, with nothing kept.
         first: Vec<String>,
     }
@@ -933,8 +943,10 @@ mod tests {
             );
         }
         let walked = pass_timing::nodes_animated();
+        let drawn = pass_timing::nodes_drawn();
+        let copied = pass_timing::entries_copied_in_frame();
         let first = entries_at(&mut two_pages(), &mut PreRenderCache::default(), start, last);
-        Frames { previous, last: entries, walked, first }
+        Frames { previous, last: entries, walked, drawn, copied, first }
     }
 
     /// `entries` without the content hashes of the pictures: they count the writes of the
@@ -969,9 +981,70 @@ mod tests {
         assert!(moved.iter().any(|entry| entry.contains("-100.0")), "page A moved: {moved:#?}");
     }
 
+    /// The entries that end a picture, with their hashes, without where they are.
+    fn picture_ends(entries: &[String]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter(|entry| entry.contains("EndPicture"))
+            .map(|entry| entry.split(" at ").next().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_a_frame_that_changes_nothing_copies_every_entry() {
+        // The first frame animates every node, the second makes the entries of the tree the
+        // animation pass left out, the third copies them.
+        let Frames { previous, last: copied_whole, drawn, copied, first, .. } =
+            frames_and_a_first_frame(vec![page_a_at(0.0), page_a_at(0.0), page_a_at(0.0)]);
+        assert_eq!(drawn, 0, "no node is walked for its entries");
+        assert_eq!(copied as usize, copied_whole.len());
+        assert_eq!(copied_whole, previous);
+        assert_eq!(drawing(&copied_whole), drawing(&first));
+    }
+
+    #[test]
+    fn test_a_frame_that_moves_one_page_copies_the_entries_of_what_is_still() {
+        let Frames { previous, last: moved, drawn, copied, first, .. } =
+            frames_and_a_first_frame(vec![
+                page_a_at(0.0),
+                page_a_at(0.0),
+                page_a_at(-50.0),
+                page_a_at(-100.0),
+            ]);
+        assert_eq!(drawn, 2, "the root and page A: the boxes of A and page B are copied");
+        assert!(copied > 0 && (copied as usize) < moved.len(), "{copied} of {}", moved.len());
+        assert_eq!(
+            drawing(&moved),
+            drawing(&first),
+            "the copied entries are where a frame with nothing kept puts them"
+        );
+        assert!(moved.iter().any(|entry| entry.contains("-100.0")), "page A moved: {moved:#?}");
+        assert_eq!(
+            picture_ends(&moved),
+            picture_ends(&previous),
+            "the pictures keep their hashes: the renderer draws them again, moved"
+        );
+    }
+
+    #[test]
+    fn test_a_picture_has_the_same_hash_copied_as_a_whole_and_walked() {
+        // The third frame copies the entries of the whole tree. The fourth walks the root
+        // and page A, and makes the entries of what is still in them.
+        let Frames { previous: copied_whole, last: walked, drawn, first, .. } =
+            frames_and_a_first_frame(vec![
+                page_a_at(0.0),
+                page_a_at(0.0),
+                page_a_at(0.0),
+                page_a_at(-50.0),
+            ]);
+        assert_eq!(drawn, 7, "every node: the entries of the subtrees were kept as one");
+        assert_eq!(picture_ends(&walked), picture_ends(&copied_whole));
+        assert_eq!(drawing(&walked), drawing(&first));
+    }
+
     #[test]
     fn test_a_frame_that_changes_nothing_walks_no_node() {
-        let Frames { previous, last: kept, walked, first } =
+        let Frames { previous, last: kept, walked, first, .. } =
             frames_and_a_first_frame(vec![page_a_at(0.0), page_a_at(0.0)]);
         assert_eq!(walked, 0);
         assert_eq!(drawing(&kept), drawing(&first));

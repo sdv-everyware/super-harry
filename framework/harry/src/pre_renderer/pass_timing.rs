@@ -50,6 +50,8 @@ struct Stats {
     nodes_animated: u64,
     nodes_moving: u64,
     nodes_still: u64,
+    nodes_drawn: u64,
+    entries_copied: u64,
     /// The names of the texts, and of the lists, whose content changed, with in how many
     /// frames.
     texts_changed: HashMap<String, u32>,
@@ -77,6 +79,31 @@ thread_local! {
     /// Of them, the nodes in whose subtree, the node included, nothing asks for a frame: what
     /// a frame that kept still subtrees from the frame before would not walk again.
     static NODES_STILL: Cell<u32> = const { Cell::new(0) };
+    /// The nodes the display list pass walked to make their entries.
+    static NODES_DRAWN: Cell<u32> = const { Cell::new(0) };
+    /// The entries the display list pass copied from the frame before instead.
+    static ENTRIES_COPIED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The display list pass walks a node to make its entries. Counted also with timing off.
+pub(crate) fn node_drawn() {
+    NODES_DRAWN.with(|nodes| nodes.set(nodes.get() + 1));
+}
+
+/// The nodes the display list pass walked in the last frame of this thread.
+pub(crate) fn nodes_drawn() -> u32 {
+    NODES_DRAWN.with(Cell::get)
+}
+
+/// The display list pass copied `count` kept entries of a still subtree. Counted also with
+/// timing off.
+pub(crate) fn entries_copied(count: usize) {
+    ENTRIES_COPIED.with(|entries| entries.set(entries.get() + count as u32));
+}
+
+/// The entries the display list pass copied in the last frame of this thread.
+pub(crate) fn entries_copied_in_frame() -> u32 {
+    ENTRIES_COPIED.with(Cell::get)
 }
 
 /// The animation pass works on a node. Counted also with timing off: one add per node.
@@ -130,6 +157,8 @@ impl FrameTimer {
         NODES_ANIMATED.with(|nodes| nodes.set(0));
         NODES_MOVING.with(|nodes| nodes.set(0));
         NODES_STILL.with(|nodes| nodes.set(0));
+        NODES_DRAWN.with(|nodes| nodes.set(0));
+        ENTRIES_COPIED.with(|entries| entries.set(0));
         let now = enabled().then(Instant::now);
         Self { start: now, last: now, passes: [Duration::ZERO; PASSES] }
     }
@@ -155,6 +184,8 @@ impl FrameTimer {
         s.nodes_animated += nodes_animated() as u64;
         s.nodes_moving += nodes_moving() as u64;
         s.nodes_still += nodes_still() as u64;
+        s.nodes_drawn += nodes_drawn() as u64;
+        s.entries_copied += entries_copied_in_frame() as u64;
         for (i, d) in self.passes.iter().enumerate() {
             s.sum[i] += *d;
             s.max[i] = s.max[i].max(*d);
@@ -175,7 +206,7 @@ impl FrameTimer {
         let texts =
             texts.iter().take(8).map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", ");
         log::info!(
-            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {}, nodes animated a frame {:.0}, of them moving {:.0} and in still subtrees {:.0}, texts changed in frames: {})",
+            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {}, nodes animated a frame {:.0}, of them moving {:.0} and in still subtrees {:.0}, nodes drawn a frame {:.0}, entries copied a frame {:.0}, texts changed in frames: {})",
             s.frames,
             ms(s.total_sum) / n,
             ms(s.total_max),
@@ -186,6 +217,8 @@ impl FrameTimer {
             s.nodes_animated as f64 / n,
             s.nodes_moving as f64 / n,
             s.nodes_still as f64 / n,
+            s.nodes_drawn as f64 / n,
+            s.entries_copied as f64 / n,
             texts
         );
         *s = Stats::default();

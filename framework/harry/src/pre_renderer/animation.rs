@@ -39,8 +39,10 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 pub struct StillSubtrees {
     /// The still subtrees, by the unique id of their root, with the opacity their parent gave
-    /// them when they were last animated.
-    still: HashMap<u32, f32>,
+    /// them when they were last animated and the frame that animated them.
+    still: HashMap<u32, (f32, u64)>,
+    /// The number of the frame whose animation pass runs or ran last.
+    frame: u64,
     /// For each node name, the unique ids of the nodes with that name and of their ancestors:
     /// what a change of the name's customizations makes walk again. Made for the kept tree.
     paths: HashMap<String, Vec<u32>>,
@@ -61,6 +63,7 @@ impl StillSubtrees {
         layout_kept: bool,
     ) {
         let last = self.last.replace(customizations.clone());
+        self.frame += 1;
         if !tree_kept {
             self.paths.clear();
         }
@@ -105,13 +108,22 @@ impl StillSubtrees {
 
     /// Whether the node `id`, given `parent_opacity`, can be left out with its subtree.
     fn is_still(&self, id: u32, parent_opacity: f32) -> bool {
-        self.still.get(&id).is_some_and(|opacity| *opacity == parent_opacity)
+        self.still.get(&id).is_some_and(|(opacity, _)| *opacity == parent_opacity)
+    }
+
+    /// The frame since which the subtree of the node `id` is still, when the animation pass
+    /// of this frame left it out: the frame that animated it last. A subtree that is still
+    /// since the same frame as when it was drawn before is drawn the same way again. None
+    /// also for a node this frame animated: something in it or above it changed, and what is
+    /// still below it is asked for by itself.
+    pub(crate) fn still_since(&self, id: u32) -> Option<u64> {
+        self.still.get(&id).map(|(_, since)| *since).filter(|since| *since < self.frame)
     }
 
     /// The node `id` was animated: `still` when nothing in its subtree asks for a frame.
     fn animated(&mut self, id: u32, parent_opacity: f32, still: bool) {
         if still {
-            self.still.insert(id, parent_opacity);
+            self.still.insert(id, (parent_opacity, self.frame));
         } else {
             self.still.remove(&id);
         }
