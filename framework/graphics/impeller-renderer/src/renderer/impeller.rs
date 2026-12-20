@@ -26,8 +26,8 @@ use crate::renderer::path;
 use crate::renderer::path::build_impeller_path;
 use crate::renderer::path::render_path;
 use crate::renderer::pictures::{
-    log_frame_stats, log_raster_stats, on_screen, raster_bounds, raster_bytes, raster_cache_enabled, raster_dst, raster_size,
-    scale_and_move, PictureCache, PictureStep, PictureWalk, RASTER_AFTER_HITS,
+    log_frame_stats, log_raster_stats, on_screen, raster_bounds, raster_budget, raster_bytes, raster_cache_enabled, raster_dst, raster_size,
+    scale_and_move, KeptDraw, PictureCache, PictureStep, PictureWalk, RASTER_AFTER_HITS,
 };
 use std::cell::{Cell, RefCell};
 use crate::renderer::rect::render_rect;
@@ -114,6 +114,9 @@ struct KeptPicture {
     hits: Cell<u32>,
     /// The picture drawn into a texture.
     raster: RefCell<Option<Raster>>,
+    /// The frame being drawn draws the picture itself. Not so inside a kept picture, which
+    /// is drawn as a whole: the rasters of what is in it are given up after the frame.
+    drawn: Cell<bool>,
 }
 
 /// A picture drawn into a texture: one textured rect in place of its shapes and texts.
@@ -237,33 +240,40 @@ impl ImpellerRenderer {
     /// # Safety
     ///
     /// The OpenGL context of this renderer is current on the calling thread.
-    unsafe fn raster_of(&self, picture: &KeptPicture, device: (f32, f32, f32, f32)) -> Option<Rect> {
+    unsafe fn raster_of(
+        &self,
+        picture: &KeptPicture,
+        device: (f32, f32, f32, f32),
+    ) -> Result<Rect, KeptDraw> {
         if !raster_cache_enabled() {
-            return None;
+            return Err(KeptDraw::NoBounds);
         }
-        let bounds = picture.bounds?;
+        let bounds = picture.bounds.ok_or(KeptDraw::NoBounds)?;
         let scale = (device.0, device.1);
         let kept = picture.raster.borrow().as_ref().map(|raster| (raster.size, raster.scale));
         if let Some((size, _)) = kept.filter(|(_, kept_scale)| *kept_scale == scale) {
-            return Some(raster_dst(&bounds, size, device));
+            return Ok(raster_dst(&bounds, size, device));
         }
         // None, or one made for another scale: that one goes, and its memory with it.
         picture.raster.borrow_mut().take();
-        if picture.hits.get() < RASTER_AFTER_HITS
-            || !on_screen(&bounds, device, (self.width, self.height))
-        {
-            return None;
+        if picture.hits.get() < RASTER_AFTER_HITS {
+            return Err(KeptDraw::Young);
+        }
+        if !on_screen(&bounds, device, (self.width, self.height)) {
+            return Err(KeptDraw::OffScreen);
         }
         let used: usize = self
             .pictures
             .values()
             .filter_map(|kept| kept.raster.borrow().as_ref().map(|r| raster_bytes(r.size.0, r.size.1)))
             .sum();
-        let size = raster_size(&bounds, scale, (self.width, self.height), used)?;
+        let size = raster_size(&bounds, scale, (self.width, self.height), used, raster_budget())
+            .ok_or(KeptDraw::NoRoom)?;
         // SAFETY: the context is current, as the caller says.
-        let texture = unsafe { self.rasterize(&picture.list, &bounds, scale, size) }?;
+        let texture = unsafe { self.rasterize(&picture.list, &bounds, scale, size) }
+            .ok_or(KeptDraw::Failed)?;
         *picture.raster.borrow_mut() = Some(Raster { texture, size, scale });
-        Some(raster_dst(&bounds, size, device))
+        Ok(raster_dst(&bounds, size, device))
     }
 
     /// Draws `list`, the recording of a picture, into a new texture of `size` pixels: the
@@ -805,6 +815,8 @@ impl Renderer for ImpellerRenderer {
         // From the coordinates of the open nodes to the screen's, as in the pass above: a
         // raster is made for the pixels its picture covers on the screen.
         let mut to_screen = vec![screen_transform(self.dpi, self.display_rotation)];
+        // How each kept picture of the frame was drawn, for the statistics.
+        let mut kept_draws = Vec::new();
         for (index, entry) in display_list.iter().enumerate() {
             match &entry.appearance {
                 DisplayListAppearance::PushTransform3D { transform, .. } => {
@@ -821,9 +833,15 @@ impl Renderer for ImpellerRenderer {
                 PictureStep::Skip => continue,
                 PictureStep::DrawKept(picture) => {
                     picture.hits.set(picture.hits.get().saturating_add(1));
+                    picture.drawn.set(true);
                     let device = to_screen.last().and_then(|m| m.as_ref()).and_then(scale_and_move);
-                    // SAFETY: the context of this renderer is current, see `render`.
-                    match device.and_then(|device| unsafe { self.raster_of(picture, device) }) {
+                    let raster = match device {
+                        // SAFETY: the context of this renderer is current, see `render`.
+                        Some(device) => unsafe { self.raster_of(picture, device) },
+                        None => Err(KeptDraw::Transform),
+                    };
+                    kept_draws.push(*raster.as_ref().err().unwrap_or(&KeptDraw::Raster));
+                    match raster.ok() {
                         Some(dst) => {
                             if let Some(raster) = picture.raster.borrow().as_ref() {
                                 let (width, height) = (raster.size.0 as f32, raster.size.1 as f32);
@@ -856,6 +874,7 @@ impl Renderer for ImpellerRenderer {
                         bounds: raster_bounds(entries),
                         hits: Cell::new(0),
                         raster: RefCell::new(None),
+                        drawn: Cell::new(true),
                     };
                     dlb.draw_display_list(&self.pictures.insert(id, content_hash, kept).list, 1.0);
                     continue;
@@ -1123,12 +1142,19 @@ impl Renderer for ImpellerRenderer {
         }
         drop(build_span);
         log_frame_stats(walk.stats(&self.pictures));
+        // A picture the frame did not draw itself is inside a kept one that was drawn as a
+        // whole: its own raster is not needed, and its memory is for the ones that are.
+        for kept in self.pictures.values() {
+            if !kept.drawn.replace(false) {
+                kept.raster.borrow_mut().take();
+            }
+        }
         let rasters: Vec<usize> = self
             .pictures
             .values()
             .filter_map(|kept| kept.raster.borrow().as_ref().map(|r| raster_bytes(r.size.0, r.size.1)))
             .collect();
-        log_raster_stats(rasters.len(), rasters.iter().sum());
+        log_raster_stats(rasters.len(), rasters.iter().sum(), &kept_draws);
 
         let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
         let dl = dlb.create_display_list();

@@ -143,6 +143,18 @@ pub const RASTER_AFTER_HITS: u32 = 2;
 /// fit is drawn from its recording.
 pub const RASTER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
+/// The budget in force: `RASTER_BUDGET_BYTES`, or what HAR_RASTER_BUDGET_MB says, to find on
+/// a device what a screen needs.
+pub fn raster_budget() -> usize {
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("HAR_RASTER_BUDGET_MB")
+            .ok()
+            .and_then(|megabytes| megabytes.parse::<usize>().ok())
+            .map_or(RASTER_BUDGET_BYTES, |megabytes| megabytes * 1024 * 1024)
+    })
+}
+
 /// The longest side of a raster, in pixels: what every GLES 3 device has as a texture.
 const RASTER_MAX_SIDE: u32 = 4096;
 
@@ -260,14 +272,15 @@ pub fn raster_bounds(entries: &[DisplayListEntry]) -> Option<Rect> {
 }
 
 /// The size in pixels of the raster of a picture with `bounds`, drawn at `scale` (x, y) on a
-/// screen of `screen` pixels, when `used` bytes of rasters are kept already. None when the
-/// picture gets no raster: it is empty, larger than two screens or than a texture may be, or
-/// over the budget.
+/// screen of `screen` pixels, when `used` of `budget` bytes of rasters are kept already. None
+/// when the picture gets no raster: it is empty, larger than two screens or than a texture
+/// may be, or over the budget.
 pub fn raster_size(
     bounds: &Rect,
     scale: (f32, f32),
     screen: (u32, u32),
     used: usize,
+    budget: usize,
 ) -> Option<(u32, u32)> {
     let width = (bounds.width * scale.0).ceil();
     let height = (bounds.height * scale.1).ceil();
@@ -277,7 +290,7 @@ pub fn raster_size(
     let (width, height) = (width as u32, height as u32);
     let pixels = width as usize * height as usize;
     let two_screens = 2 * screen.0 as usize * screen.1 as usize;
-    (pixels <= two_screens && used + raster_bytes(width, height) <= RASTER_BUDGET_BYTES)
+    (pixels <= two_screens && used + raster_bytes(width, height) <= budget)
         .then_some((width, height))
 }
 
@@ -370,18 +383,54 @@ pub fn log_frame_stats(stats: FrameStats) {
     }
 }
 
-/// HAR_PICTURE_STATS=1: logs a line every 60 frames that says how many rasters are kept and
-/// what memory they take.
-pub fn log_raster_stats(rasters: usize, bytes: usize) {
+/// How a frame drew a kept picture: from its raster, or from its recording and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptDraw {
+    /// From its raster.
+    Raster,
+    /// Rasters are off, or the picture can have none (`raster_bounds`).
+    NoBounds,
+    /// The picture is under a rotation, a skew, a flip or a perspective.
+    Transform,
+    /// It was not drawn from the cache often enough yet (`RASTER_AFTER_HITS`).
+    Young,
+    /// It does not show on the screen.
+    OffScreen,
+    /// It is too large, or the budget is used up (`raster_size`).
+    NoRoom,
+    /// The raster could not be made.
+    Failed,
+}
+
+/// The names of `KeptDraw` in a statistics line, in the order of the enum.
+const KEPT_DRAW_NAMES: [&str; 7] =
+    ["raster", "no bounds", "transform", "young", "off screen", "no room", "failed"];
+
+/// HAR_PICTURE_STATS=1: logs a line every 60 frames that says how many rasters are kept,
+/// what memory they take, and how the kept pictures of those frames were drawn.
+pub fn log_raster_stats(rasters: usize, bytes: usize, draws: &[KeptDraw]) {
     if !picture_stats_enabled() {
         return;
     }
-    static FRAMES: Mutex<u32> = Mutex::new(0);
-    let Ok(mut frames) = FRAMES.lock() else { return };
-    *frames += 1;
-    if *frames >= STATS_FRAMES {
-        *frames = 0;
-        log::info!("rasters: {rasters} kept, {:.1} MiB", bytes as f64 / (1024.0 * 1024.0));
+    static SUM: Mutex<(u32, [u32; 7])> = Mutex::new((0, [0; 7]));
+    let Ok(mut sum) = SUM.lock() else { return };
+    sum.0 += 1;
+    for draw in draws {
+        sum.1[*draw as usize] += 1;
+    }
+    if sum.0 >= STATS_FRAMES {
+        let drawn = KEPT_DRAW_NAMES
+            .iter()
+            .zip(sum.1)
+            .filter(|(_, count)| *count > 0)
+            .map(|(name, count)| format!("{name} {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        log::info!(
+            "rasters: {rasters} kept, {:.1} MiB; kept pictures drawn over {STATS_FRAMES} frames: {drawn}",
+            bytes as f64 / (1024.0 * 1024.0)
+        );
+        *sum = (0, [0; 7]);
     }
 }
 
@@ -583,18 +632,18 @@ mod tests {
     fn test_raster_size_keeps_to_the_screen_and_the_budget() {
         let screen = (1920, 1080);
         let page = Rect::new(0.0, 0.0, 960.0, 540.0);
-        assert_eq!(raster_size(&page, (2.0, 2.0), screen, 0), Some((1920, 1080)));
-        assert_eq!(raster_size(&page, (1.0, 1.0), screen, 0), Some((960, 540)));
+        assert_eq!(raster_size(&page, (2.0, 2.0), screen, 0, RASTER_BUDGET_BYTES), Some((1920, 1080)));
+        assert_eq!(raster_size(&page, (1.0, 1.0), screen, 0, RASTER_BUDGET_BYTES), Some((960, 540)));
 
         let full = RASTER_BUDGET_BYTES - raster_bytes(960, 540);
-        assert_eq!(raster_size(&page, (1.0, 1.0), screen, full), Some((960, 540)), "the last that fits");
-        assert_eq!(raster_size(&page, (1.0, 1.0), screen, full + 1), None, "over the budget");
+        assert_eq!(raster_size(&page, (1.0, 1.0), screen, full, RASTER_BUDGET_BYTES), Some((960, 540)), "the last that fits");
+        assert_eq!(raster_size(&page, (1.0, 1.0), screen, full + 1, RASTER_BUDGET_BYTES), None, "over the budget");
 
         let long_list = Rect::new(0.0, 0.0, 1920.0, 2161.0);
-        assert_eq!(raster_size(&long_list, (1.0, 1.0), screen, 0), None, "more than two screens");
+        assert_eq!(raster_size(&long_list, (1.0, 1.0), screen, 0, RASTER_BUDGET_BYTES), None, "more than two screens");
         let wide = Rect::new(0.0, 0.0, 5000.0, 10.0);
-        assert_eq!(raster_size(&wide, (1.0, 1.0), screen, 0), None, "wider than a texture");
-        assert_eq!(raster_size(&Rect::zero(), (1.0, 1.0), screen, 0), None, "empty");
+        assert_eq!(raster_size(&wide, (1.0, 1.0), screen, 0, RASTER_BUDGET_BYTES), None, "wider than a texture");
+        assert_eq!(raster_size(&Rect::zero(), (1.0, 1.0), screen, 0, RASTER_BUDGET_BYTES), None, "empty");
     }
 
     #[test]
