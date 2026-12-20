@@ -29,7 +29,7 @@ use har_platform_api::looper::ExternalScene;
 use har_platform_api::looper::HarGlDisplay;
 use har_platform_api::looper::{
     filter_messages, DisplayId, ExternalRenderer, ExternalRendererMessage, Looper, LooperMessage,
-    LooperOptions, RedrawTarget, RenderToken, RendererHelper, TickOutput, UiEventListener,
+    LooperOptions, RedrawPacer, RedrawTarget, RenderToken, RendererHelper, TickOutput, UiEventListener,
     UserInputDispatcher, ViewDescriptor, ViewDescriptors,
 };
 use har_platform_api::power::{PowerAdvisor, PowerHints};
@@ -98,6 +98,8 @@ pub struct LooperImpl<FactoryType: RendererHelper> {
     /// Tells the device of user input and of the time the frames take, so that the frames
     /// are not computed at the low frequency of a governor that saw no load.
     power: PowerAdvisor,
+    /// Leaves a redraw to the next frame of an animation that runs.
+    redraw_pacer: RedrawPacer,
 }
 
 /// A touch sequence that an external scene owns from its start to its end.
@@ -230,6 +232,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             render_complete_callback: Box::new(on_frame_complete_callback),
             scene_touches: HashMap::new(),
             power: PowerAdvisor::new(power_hints()),
+            redraw_pacer: RedrawPacer::default(),
         };
         looper.add_display(options)?;
         Ok(looper)
@@ -460,6 +463,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                     Ok(())
                 })();
 
+                self.redraw_pacer.frame_drawn(views.next_frame_follows(), Instant::now());
                 let previous = self.last_view_descriptors.replace(views);
                 if let Some(prev) = previous {
                     let token = prev.into_render_token();
@@ -905,6 +909,10 @@ impl<FactoryType: RendererHelper> LooperImpl<FactoryType> {
     fn force_redraw(&mut self, target: RedrawTarget) {
         #[cfg(feature = "tracing-android")]
         let _span = tracing::info_span!("looper: force_redraw", ?target).entered();
+        // While an animation runs, its next frame shows what the redraw is for.
+        if !self.redraw_pacer.redraw_now(Instant::now()) {
+            return;
+        }
         if let Some(view_descriptors) = &self.last_view_descriptors {
             let mut token = self.fps_monitor.frame_start();
             for view_descriptor in view_descriptors.views().iter() {
