@@ -19,6 +19,7 @@ use crate::presentation::{Presenter, UiUpdateRequestTimer};
 use crate::side_effects::SideEffects;
 use crate::state::{FigmaDocumentLoader, StateAction};
 use customizations::render_customizations::RenderCustomizations;
+use crate::pre_renderer::pass_timing;
 use customizations::{AnimationSpec, CustomizationProvider, UpdatePolicy};
 use har_platform_api::commlib::api::{DocumentSwitch, DocumentUpdate, GenericResponse};
 use std::collections::HashMap;
@@ -354,6 +355,7 @@ where
         let mut ui_update_timer =
             UiUpdateRequestTimer::new(TaskScheduler::default(), self.action_tx());
 
+        let mut waits = pass_timing::WaitTimer::default();
         let mut new_doc_available = false;
         let mut current_doc: Option<Arc<DesignComposeDefinition>> = None;
         // Per-display caches for rendering state, including previously rendered trees
@@ -428,6 +430,9 @@ where
             if state_changed {
                 self.is_dirty = true;
             }
+            if self.is_dirty {
+                waits.dirty();
+            }
 
             // We can only render if there is a document available. Skip otherwise, but keep
             // going.
@@ -436,8 +441,10 @@ where
                 if self.is_dirty {
                     if let Some(render_token) = self.render_budget.try_acquire_render_token() {
                         self.is_dirty = false;
+                        waits.frame_starts();
                         // Present the application state on the UI model
                         PresenterType::present(&mut self.model, &self.state);
+                        pass_timing::part_done(pass_timing::Part::Present);
 
                         // Start a new frame token for performance monitoring and FPS tracking.
                         let mut fps_token = fps_monitor.frame_start();
@@ -451,7 +458,7 @@ where
                         let now = Instant::now();
                         let mut current_update_policy = None;
                         let capacity = render_token.bump_capacity();
-                        let view_descriptors = render_token
+                        let mut view_descriptors = render_token
                             .try_with_view_descriptors(|bump| {
                                 self.render_displays(
                                     doc,
@@ -473,6 +480,12 @@ where
                                 panic!("Render budget bump allocation failed: {:?}", e);
                             });
                         let update_policy = current_update_policy;
+                        // An animation runs: the frame after this one is made at once, and
+                        // the looper leaves a redraw of this one to it.
+                        view_descriptors.set_next_frame_follows(matches!(
+                            update_policy,
+                            Some(UpdatePolicy::NextFrame)
+                        ));
 
                         // Notify the looper about a new frame available.
                         let result = self.broadcast_frame(
@@ -482,6 +495,7 @@ where
                             new_doc_available,
                         );
 
+                        waits.frame_sent();
                         if result.is_ok() {
                             new_doc_available = false;
                             if let Some(update_policy) = update_policy {
@@ -748,6 +762,7 @@ where
 
                 // Add debug outlines
                 self.model.apply_debug_outlines(&mut customizations);
+                pass_timing::part_done(pass_timing::Part::Apply);
 
                 // The customizations are generated from the model state which is global,
                 // so they are identical for all displays. We only send them once (on the
@@ -772,6 +787,7 @@ where
                     });
                 }
 
+                pass_timing::part_done(pass_timing::Part::External);
                 // Get the set of design tokens and variables from the model.
                 let design_tokens_and_variables = self.model.get_design_tokens_and_variables();
                 let local_variable_collection = self.model.get_local_variable_collection();
@@ -800,6 +816,7 @@ where
                     pre_render_cache.baseline_cache.clone(),
                 );
 
+                pass_timing::part_done(pass_timing::Part::Setup);
                 let (dl, new_policy) = pre_renderer.render(
                     &root_node_name,
                     pre_render_cache,
@@ -807,6 +824,9 @@ where
                     bump,
                     bump_capacity,
                 )?;
+                pass_timing::part_done(pass_timing::Part::Render);
+                drop(pre_renderer);
+                pass_timing::part_done(pass_timing::Part::Drop);
 
                 // Collect the per-display view descriptor, to be sent for rendering in
                 // a batch.
@@ -1018,6 +1038,9 @@ mod reducer_tests {
     #[derive(Default, HarUiModel, NoDesignTokensOrVariables)]
     pub struct MyUiModel {
         some_text: String,
+        /// The frames for which the model still asks for the next one at once, as a
+        /// customizer does while its animation runs.
+        animating_frames: u32,
     }
     impl DesignDocument for MyUiModel {
         fn apply(&mut self, customizations: &mut RenderCustomizations) -> Vec<UpdatePolicy> {
@@ -1028,6 +1051,10 @@ mod reducer_tests {
             customizations.set_interactive("root_node_2", true);
             customizations.set_interactive("#my_text", true);
             customizations.set_text_content("#my_text", self.some_text.clone());
+            if self.animating_frames > 0 {
+                self.animating_frames -= 1;
+                return vec![UpdatePolicy::NextFrame];
+            }
             // The middle value is the smallest. We expect to see that returned.
             vec![
                 UpdatePolicy::UpdateInMillis(Duration::from_secs(10)),
@@ -1313,6 +1340,58 @@ mod reducer_tests {
         handle.join().unwrap();
     }
 
+    /// The frames of a running animation tell the looper that the next one follows, and the
+    /// frame that ends it does not: the looper leaves a redraw to an announced frame
+    /// (`RedrawPacer`), and must not wait for one that does not come.
+    #[test]
+    fn test_a_frame_of_a_running_animation_says_that_the_next_one_follows() {
+        let max_recv_duration = Duration::from_secs(25);
+        let (side_effects_tx, _side_effects_rx) = channel();
+        let (looper_tx, looper_rx) = channel();
+        let (actions_tx, actions_rx) = channel();
+        let reducer: TestReducer = DefaultReducer::new(
+            MyState::new("state_value".into()),
+            MyUiModel { animating_frames: 2, ..Default::default() },
+            side_effects_tx,
+            vec![DisplayId::new(0)],
+            actions_tx,
+            actions_rx,
+            None,
+            None::<MyPerformanceMonitor>,
+            None::<MyLayoutHelperManager>,
+            2, // render_ahead_budget
+        );
+        let actions_tx = reducer.action_tx();
+        let handle =
+            reducer.execute::<MyPresenter, StubDocumentLoader>(looper_tx, StubDocumentLoader::new());
+        let (responder, _response_rx) = ChannelResponder::create_with_receiver();
+        actions_tx
+            .send(Actions::SwapDocument(
+                DocumentSwitch { document_id: "test_document".to_string() },
+                responder,
+            ))
+            .expect("Cannot send action");
+
+        // The frames come by themselves while the animation runs. The looper gives each
+        // frame's token back when it has drawn the next one.
+        let mut follows = Vec::new();
+        for _ in 0..3 {
+            let frame = match looper_rx.recv_timeout(max_recv_duration).expect("a frame") {
+                LooperMessage::DocumentAndDisplayList(_, frame, _) => frame,
+                LooperMessage::DisplayListAndCamera(frame) => frame,
+                other => panic!("Expected a frame, got {other:?}"),
+            };
+            follows.push(frame.next_frame_follows());
+            actions_tx
+                .send(Actions::FrameComplete(frame.into_render_token()))
+                .expect("Cannot send action");
+        }
+        assert_eq!(follows, [true, true, false], "two frames of the animation and its last one");
+
+        actions_tx.send(Actions::Exit).expect("Cannot send action");
+        handle.join().unwrap();
+    }
+
     /// After a swap nothing keeps the previous document: the reducer hands its reference to
     /// `drop_in_background` (tested on its own for the thread it drops on), and the looper had
     /// the only other one.
@@ -1578,7 +1657,10 @@ mod reducer_tests {
         let (actions_tx, actions_rx) = channel();
         let mut reducer: TestReducer = DefaultReducer::new(
             MyState::new("state".to_string()),
-            MyUiModel { some_text: "a text that a copy of the table copies".to_string() },
+            MyUiModel {
+                some_text: "a text that a copy of the table copies".to_string(),
+                ..Default::default()
+            },
             side_effects_tx,
             vec![DisplayId::new(0)],
             actions_tx,

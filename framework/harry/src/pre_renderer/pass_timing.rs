@@ -83,6 +83,32 @@ thread_local! {
     static NODES_DRAWN: Cell<u32> = const { Cell::new(0) };
     /// The entries the display list pass copied from the frame before instead.
     static ENTRIES_COPIED: Cell<u32> = const { Cell::new(0) };
+    /// The walks of a whole tree for its nodes around live content, of all frames.
+    static LIVE_WALKS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The display list pass walks the whole tree for its nodes around live content.
+pub(crate) fn live_walk() {
+    LIVE_WALKS.with(|walks| walks.set(walks.get() + 1));
+}
+
+/// The walks of a whole tree for its nodes around live content that this thread made.
+#[cfg(test)]
+pub(crate) fn live_walks() -> u32 {
+    LIVE_WALKS.with(Cell::get)
+}
+
+/// With timing on, logs once which node the picture `id` is: the renderer's statistics
+/// (HAR_PICTURE_STATS=1) name pictures by their id.
+pub(crate) fn picture_named(id: u32, name: &str) {
+    if !enabled() {
+        return;
+    }
+    static NAMED: OnceLock<Mutex<std::collections::HashSet<u32>>> = OnceLock::new();
+    let Ok(mut named) = NAMED.get_or_init(Default::default).lock() else { return };
+    if named.len() < 512 && named.insert(id) {
+        log::info!("picture {id} is {name}");
+    }
 }
 
 /// The display list pass walks a node to make its entries. Counted also with timing off.
@@ -142,6 +168,120 @@ pub(crate) fn texts_changed<'n>(names: impl Iterator<Item = &'n str>) {
     let Ok(mut s) = stats().lock() else { return };
     for name in names {
         *s.texts_changed.entry(name.to_string()).or_default() += 1;
+    }
+}
+
+/// The parts of a frame as the reducer sees it, in their order.
+#[derive(Clone, Copy)]
+pub(crate) enum Part {
+    /// The presenter: the application state onto the UI model.
+    Present,
+    /// The UI model makes the customizations of the frame.
+    Apply,
+    /// The copy of the customizations for the external renderers.
+    External,
+    /// `PreRenderer::new`.
+    Setup,
+    /// `PreRenderer::render`: the passes that `FrameTimer` times.
+    Render,
+    /// The pre-renderer is dropped, and the customizations with it.
+    Drop,
+    /// The frame goes to the looper.
+    Send,
+}
+
+const PARTS: usize = 7;
+const PART_NAMES: [&str; PARTS] =
+    ["present", "apply", "for external renderers", "setup", "render", "drop", "send"];
+
+thread_local! {
+    /// When the last part of the frame this thread makes ended.
+    static PART_LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The time of each part of that frame.
+    static PART_TIMES: Cell<[Duration; PARTS]> = const { Cell::new([Duration::ZERO; PARTS]) };
+}
+
+/// Ends `part` of the frame: the time since the part before is charged to it. A no-op when
+/// timing is off.
+pub(crate) fn part_done(part: Part) {
+    let Some(last) = PART_LAST.with(Cell::get) else { return };
+    let now = Instant::now();
+    PART_TIMES.with(|times| {
+        let mut parts = times.get();
+        parts[part as usize] += now - last;
+        times.set(parts);
+    });
+    PART_LAST.with(|last| last.set(Some(now)));
+}
+
+/// Times what the reducer waits for between two frames of an animation, and the frame as
+/// the reducer sees it (presenting, the customizations, `PreRenderer::render`, sending).
+/// Logged as averages every 30 frames. All methods are no-ops when timing is off.
+#[derive(Default)]
+pub(crate) struct WaitTimer {
+    sent: Option<Instant>,
+    dirty: Option<Instant>,
+    started: Option<Instant>,
+    frames: u32,
+    /// The sums of: the wait for the action that asks for the frame, the wait for a render
+    /// token after it, the frame.
+    sums: [Duration; 3],
+    /// The sums of the parts of the frame.
+    parts: [Duration; PARTS],
+}
+
+impl WaitTimer {
+    /// A wait longer than this is no wait between the frames of an animation: nothing moved.
+    const IDLE: Duration = Duration::from_millis(200);
+
+    /// The state asks for a frame.
+    pub(crate) fn dirty(&mut self) {
+        if enabled() && self.dirty.is_none() {
+            self.dirty = Some(Instant::now());
+        }
+    }
+
+    /// A render token is there: the frame starts.
+    pub(crate) fn frame_starts(&mut self) {
+        self.started = enabled().then(Instant::now);
+        PART_LAST.with(|last| last.set(self.started));
+        PART_TIMES.with(|times| times.set([Duration::ZERO; PARTS]));
+    }
+
+    /// The frame was sent to the looper.
+    pub(crate) fn frame_sent(&mut self) {
+        let (Some(started), Some(dirty)) = (self.started.take(), self.dirty.take()) else {
+            return;
+        };
+        part_done(Part::Send);
+        let now = Instant::now();
+        let for_action = self.sent.map(|sent| dirty.saturating_duration_since(sent));
+        self.sent = Some(now);
+        let Some(for_action) = for_action.filter(|wait| *wait < Self::IDLE) else { return };
+        self.frames += 1;
+        self.sums[0] += for_action;
+        self.sums[1] += started.saturating_duration_since(dirty);
+        self.sums[2] += now - started;
+        for (sum, part) in self.parts.iter_mut().zip(PART_TIMES.with(Cell::get)) {
+            *sum += part;
+        }
+        if self.frames < REPORT_EVERY {
+            return;
+        }
+        let ms = |sum: Duration| sum.as_secs_f64() * 1000.0 / REPORT_EVERY as f64;
+        let parts = (0..PARTS)
+            .map(|part| format!("{} {:.1}", PART_NAMES[part], ms(self.parts[part])))
+            .collect::<Vec<_>>()
+            .join(", ");
+        log::info!(
+            "reducer ms a frame over {REPORT_EVERY} frames: waited for the action {:.1}, for a token {:.1}, frame {:.1} = {parts}",
+            ms(self.sums[0]),
+            ms(self.sums[1]),
+            ms(self.sums[2])
+        );
+        self.frames = 0;
+        self.sums = [Duration::ZERO; 3];
+        self.parts = [Duration::ZERO; PARTS];
     }
 }
 

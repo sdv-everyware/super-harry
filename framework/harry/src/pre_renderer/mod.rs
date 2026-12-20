@@ -24,7 +24,7 @@ pub(crate) use generation::BumpExt;
 pub(crate) mod layout;
 mod meters;
 mod overrides;
-mod pass_timing;
+pub(crate) mod pass_timing;
 #[cfg(test)]
 mod test_utils;
 
@@ -337,6 +337,9 @@ impl<'a> PreRenderer<'a> {
             };
         let mut dl = DisplayList::new(entries);
         let mut kept = std::mem::take(&mut pre_render_cache.kept_entries);
+        if !reuse_resolved_tree {
+            kept.tree_rebuilt();
+        }
         let generated = self.generate_dl(
             &mut dl,
             &squoosh_view,
@@ -949,18 +952,30 @@ mod tests {
         Frames { previous, last: entries, walked, drawn, copied, first }
     }
 
-    /// `entries` without the content hashes of the pictures: they count the writes of the
-    /// drawn state, so a new tree has others than a kept one for the same drawing.
+    /// What `entries` draw: the entries without the marks of the pictures. Which subtrees
+    /// are pictures depends on what was still in the frames before, and the hashes count the
+    /// writes of the drawn state: a new tree has other ones than a kept one for the same
+    /// drawing.
     fn drawing(entries: &[String]) -> Vec<String> {
+        entries.iter().filter(|entry| !entry.contains("Picture {")).cloned().collect()
+    }
+
+    /// The entries that end the pictures of the pages "A" and "B", with their hashes.
+    fn page_hashes(entries: &[String]) -> Vec<&str> {
+        let pages = picture_ends(entries)
+            .into_iter()
+            .filter(|end| end.contains("id: 10,") || end.contains("id: 20,"))
+            .collect::<Vec<_>>();
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        pages
+    }
+
+    /// The unique ids of the nodes that are pictures in `entries`, in their order.
+    fn pictures(entries: &[String]) -> Vec<u32> {
         entries
             .iter()
-            .map(|entry| match entry.find("content_hash: ") {
-                Some(at) => {
-                    let end = entry[at + 14..].find(' ').map_or(entry.len(), |space| at + 14 + space);
-                    format!("{}{}", &entry[..at], &entry[end..])
-                }
-                None => entry.clone(),
-            })
+            .filter_map(|entry| entry.strip_prefix("BeginPicture { id: "))
+            .map(|rest| rest.split(' ').next().unwrap().parse().unwrap())
             .collect()
     }
 
@@ -1024,6 +1039,12 @@ mod tests {
             picture_ends(&previous),
             "the pictures keep their hashes: the renderer draws them again, moved"
         );
+        assert_eq!(
+            pictures(&moved),
+            [10, 11, 12, 20],
+            "the boxes of A are pictures beside what changed: a renderer keeps each"
+        );
+        assert_eq!(pictures(&first), [10, 20], "a first frame has the pages only");
     }
 
     #[test]
@@ -1038,7 +1059,13 @@ mod tests {
                 page_a_at(-50.0),
             ]);
         assert_eq!(drawn, 7, "every node: the entries of the subtrees were kept as one");
-        assert_eq!(picture_ends(&walked), picture_ends(&copied_whole));
+        assert_eq!(
+            pictures(&copied_whole),
+            [1, 10, 20],
+            "nothing changed: the tree is one picture, with the pages in it"
+        );
+        assert_eq!(pictures(&walked), [10, 11, 12, 20]);
+        assert_eq!(page_hashes(&walked), page_hashes(&copied_whole));
         assert_eq!(drawing(&walked), drawing(&first));
     }
 
@@ -1048,7 +1075,12 @@ mod tests {
             frames_and_a_first_frame(vec![page_a_at(0.0), page_a_at(0.0)]);
         assert_eq!(walked, 0);
         assert_eq!(drawing(&kept), drawing(&first));
-        assert_eq!(kept, previous, "the pictures keep their hashes: the renderer draws them again");
+        assert_eq!(drawing(&kept), drawing(&previous));
+        assert_eq!(
+            page_hashes(&kept),
+            page_hashes(&previous),
+            "the pictures keep their hashes: the renderer draws them again"
+        );
     }
 
     #[test]

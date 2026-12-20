@@ -88,8 +88,7 @@ impl<'a> PreRenderer<'a> {
     ) -> Result<(), rustutils::bump::AllocError> {
         // Shared for the walk, not copied: the walk only reads them.
         let customizations = self.customizations.clone();
-        let live = nodes_around_live_content(view, &customizations);
-        kept.begin_frame(&live);
+        let live = kept.begin_frame(view, &customizations);
         let mut walk = Walk { live: &live, still, kept };
         let result = self.generate_dl_recursive(
             dl,
@@ -238,13 +237,19 @@ impl<'a> PreRenderer<'a> {
         // that keeps its drawing draws all of it again in every frame, as the live content in
         // it cannot be kept. Its children are pictures of their own instead: the cards of a
         // page that shows a camera are kept, each for itself, and the camera is drawn live.
+        // A subtree that the animation pass left out beside something that changed is a
+        // picture as well (`still_since`, the subtrees whose entries are kept): while a
+        // slider is dragged the cards around it are kept, each for itself, and only what is
+        // above the slider is drawn again.
         let is_live = walk.live.contains(&view.unique_id());
         let is_picture = !is_live
             && (level == 1
                 || view_name.contains("@$List-")
                 || view_customization.get_node_position_override().is_some()
-                || parent.is_some_and(|parent| walk.live.contains(&parent.unique_id())));
+                || parent.is_some_and(|parent| walk.live.contains(&parent.unique_id()))
+                || still_since.is_some());
         if is_picture {
+            pass_timing::picture_named(view.unique_id(), view_name);
             dl.push(DisplayListEntry {
                 bounds,
                 absolute_bounds,
@@ -958,12 +963,8 @@ impl<'a> PreRenderer<'a> {
 /// node itself included. Live content is drawn from outside the display list and changes
 /// without it: an external image (a camera, a video). A renderer cannot keep a drawing of
 /// such a node, so the walk makes its children pictures of their own. Empty, and without a
-/// walk of the tree, when no customization asks for an external image. The customizations of
-/// list items are not looked at: the rows of a list are pictures already.
-fn nodes_around_live_content(
-    view: &SquooshView,
-    customizations: &RenderCustomizations,
-) -> HashSet<u32> {
+/// walk of the tree, when `names`, the nodes with live content, is empty.
+fn nodes_around_live_content(view: &SquooshView, names: &[&str]) -> HashSet<u32> {
     fn visit(view: &SquooshView, names: &HashSet<&str>, live: &mut HashSet<u32>) -> bool {
         let mut is_live = names.contains(view.node_name());
         for child in view.children() {
@@ -974,16 +975,24 @@ fn nodes_around_live_content(
         }
         is_live
     }
-    let names: HashSet<&str> = customizations
+    let mut live = HashSet::new();
+    if !names.is_empty() {
+        pass_timing::live_walk();
+        visit(view, &names.iter().copied().collect(), &mut live);
+    }
+    live
+}
+
+/// The names of the nodes that a customization gives an external image, sorted. The
+/// customizations of list items are not looked at: the rows of a list are pictures already.
+fn live_content_names(customizations: &RenderCustomizations) -> Vec<&str> {
+    let mut names: Vec<&str> = customizations
         .iter()
         .filter(|(_, customization)| customization.get_external_image_content().is_some())
         .map(|(name, _)| name.as_str())
         .collect();
-    let mut live = HashSet::new();
-    if !names.is_empty() {
-        visit(view, &names, &mut live);
-    }
-    live
+    names.sort_unstable();
+    names
 }
 
 /// What the walk of a frame reads and keeps beside the tree.
@@ -1014,7 +1023,12 @@ pub struct KeptEntries {
     subtrees: HashMap<u32, KeptSubtree>,
     /// The nodes around live content of the frame before: they decide which nodes are
     /// pictures, so entries made with other ones are not kept.
-    live: HashSet<u32>,
+    live: Arc<HashSet<u32>>,
+    /// The names of the nodes with live content that `live` was found for, in the tree of
+    /// the frame before. None: the tree is another one. While both are the same, `live` is
+    /// too: finding it is a walk of the whole tree, also of what is not drawn, and a frame
+    /// of an animation has no time for it.
+    live_names: Option<Vec<String>>,
     /// The walk is inside a subtree whose entries it keeps as a whole.
     keeping: bool,
     /// The number of the frame being walked.
@@ -1044,13 +1058,33 @@ fn kept_entries_enabled() -> bool {
 
 impl KeptEntries {
     /// Starts the walk of a frame whose nodes around live content are `live`.
-    fn begin_frame(&mut self, live: &HashSet<u32>) {
+    /// Returns the nodes around live content in `view`'s tree (`nodes_around_live_content`).
+    fn begin_frame(
+        &mut self,
+        view: &SquooshView,
+        customizations: &RenderCustomizations,
+    ) -> Arc<HashSet<u32>> {
         self.frame += 1;
         self.keeping = false;
-        if self.live != *live {
-            self.subtrees.clear();
-            self.live = live.clone();
+        let names = live_content_names(customizations);
+        let same = self.live_names.as_ref().is_some_and(|known| {
+            known.len() == names.len() && known.iter().zip(&names).all(|(known, name)| known == name)
+        });
+        if !same {
+            let live = nodes_around_live_content(view, &names);
+            if *self.live != live {
+                self.subtrees.clear();
+                self.live = Arc::new(live);
+            }
+            self.live_names = Some(names.into_iter().map(str::to_string).collect());
         }
+        self.live.clone()
+    }
+
+    /// The tree of the next frame is a new one: its nodes around live content are found
+    /// again.
+    pub(crate) fn tree_rebuilt(&mut self) {
+        self.live_names = None;
     }
 
     /// Ends the walk of a frame: what it neither made nor copied is given up.
@@ -2211,6 +2245,62 @@ mod tests {
     }
 
     #[test]
+    fn test_a_kept_tree_is_walked_once_for_its_live_nodes() {
+        use crate::pre_render_cache::PreRenderCache;
+        use dc_bundle::definition::NodeQuery;
+        use dc_bundle::variable::VariableMap;
+
+        let doc = DesignComposeDefinition {
+            variable_map: protobuf::MessageField::some(VariableMap::default()),
+            ..Default::default()
+        };
+        let mut repository = SquooshVariantRepository::new(None);
+        repository.insert(NodeQuery::name("root").encode(), two_widgets());
+        // A frame through the whole pipeline, on the tree that `cache` keeps: the ids of its
+        // pictures.
+        let mut frame = |cache: &mut PreRenderCache, customizations: RenderCustomizations| {
+            let mut backing = vec![core::mem::MaybeUninit::new(0u8); 16 * 1024 * 1024];
+            let capacity = backing.len();
+            let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
+            let mut prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
+            let (dl, _) = prerenderer.render("root", cache, vec![], &mut bump, capacity).unwrap();
+            picture_hashes(&dl).into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        // The weather shows a camera. The clock fades, which keeps the tree.
+        let with_camera = |clock_opacity: f32| {
+            let mut customizations = RenderCustomizations::new();
+            customizations.set_external_image("weather/label", ExternalImageContent::new("camera"));
+            customizations.set_opacity("clock/label", clock_opacity);
+            customizations
+        };
+        let walks = pass_timing::live_walks();
+
+        let mut cache = PreRenderCache::default();
+        assert_eq!(frame(&mut cache, with_camera(1.0)), [10], "the clock, beside the camera");
+        assert_eq!(pass_timing::live_walks() - walks, 1);
+        assert_eq!(frame(&mut cache, with_camera(0.5)), [10]);
+        assert_eq!(frame(&mut cache, with_camera(0.2)), [10]);
+        assert_eq!(pass_timing::live_walks() - walks, 1, "the kept tree is not walked again");
+
+        // A text where the design has another one: a new tree, with new nodes to find.
+        let mut renamed = with_camera(0.2);
+        renamed.set_text_content("clock/label", "07:31");
+        assert_eq!(frame(&mut cache, renamed.clone()), [10]);
+        assert_eq!(pass_timing::live_walks() - walks, 2, "a new tree is walked");
+        assert_eq!(frame(&mut cache, renamed), [10]);
+        assert_eq!(pass_timing::live_walks() - walks, 2);
+
+        // The camera goes, and no node is live. It comes back: the nodes are found again.
+        let mut without = RenderCustomizations::new();
+        without.set_text_content("clock/label", "07:31");
+        assert!(frame(&mut cache, without).contains(&20), "the weather is a picture again");
+        let mut back = with_camera(1.0);
+        back.set_text_content("clock/label", "07:31");
+        assert_eq!(frame(&mut cache, back), [10]);
+        assert_eq!(pass_timing::live_walks() - walks, 3);
+    }
+
+    #[test]
     fn test_the_frames_of_a_kept_tree_keep_their_picture_hashes() {
         use crate::pre_render_cache::PreRenderCache;
         use dc_bundle::definition::NodeQuery;
@@ -2229,7 +2319,10 @@ mod tests {
             let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
             let mut prerenderer = create_test_prerenderer(&doc, customizations, &mut repository);
             let (dl, _) = prerenderer.render("root", cache, vec![], &mut bump, capacity).unwrap();
-            picture_hashes(&dl)
+            // The two widgets. The root is a picture too while nothing in the tree changes.
+            let mut hashes = picture_hashes(&dl);
+            hashes.retain(|(id, _)| [10, 20].contains(id));
+            hashes
         };
 
         let mut cache = PreRenderCache::default();
