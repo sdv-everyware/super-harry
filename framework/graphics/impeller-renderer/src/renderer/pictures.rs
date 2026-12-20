@@ -27,6 +27,9 @@
 //! with each entry, so that the decisions can be tested without a GL context.
 
 use display_list::{DisplayListAppearance, DisplayListEntry};
+use squoosh::drawable::bounds::Rect;
+use squoosh::drawable::style::{BoxShadow, StrokeWeight, Style};
+use squoosh::drawable::transform::Transform;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -123,6 +126,189 @@ impl<T> PictureCache<T> {
     fn len(&self) -> usize {
         self.pictures.len()
     }
+
+    /// The kept pictures.
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.pictures.values().map(|(_, picture)| picture)
+    }
+}
+
+/// A kept picture is drawn into a texture, a raster, when it was drawn from the cache this
+/// many frames in a row: it is then likely to be drawn again, and a texture is one draw call
+/// where the recording is all of its shapes and texts once more. A picture that changes every
+/// frame never gets there and costs no texture.
+pub const RASTER_AFTER_HITS: u32 = 2;
+
+/// The memory all rasters together may take, at four bytes a pixel. A picture that does not
+/// fit is drawn from its recording.
+pub const RASTER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// The longest side of a raster, in pixels: what every GLES 3 device has as a texture.
+const RASTER_MAX_SIDE: u32 = 4096;
+
+/// Pixels around what the entries say they draw: antialiasing, and glyphs that reach out of
+/// their line a little.
+const RASTER_MARGIN: f32 = 2.0;
+
+/// Whether rasters are made at all. HAR_RASTER_CACHE=0 turns them off, to compare a frame
+/// with and without them on a device.
+pub fn raster_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| !std::env::var("HAR_RASTER_CACHE").is_ok_and(|v| v == "0"))
+}
+
+/// The scale and the move of `m` (x scale, y scale, x, y), when it is nothing more than a
+/// positive scale and a move. Transforms take row vectors: a point goes to `p * m`. A raster
+/// is made for such a transform only: under a rotation, a skew, a flip or a perspective its
+/// pixels would not be the pixels of the screen.
+pub fn scale_and_move(m: &Transform) -> Option<(f32, f32, f32, f32)> {
+    const EPSILON: f32 = 1e-4;
+    let plain = m.m12.abs() < EPSILON
+        && m.m21.abs() < EPSILON
+        && m.m14.abs() < EPSILON
+        && m.m24.abs() < EPSILON
+        && (m.m44 - 1.0).abs() < EPSILON
+        && m.m11 > EPSILON
+        && m.m22 > EPSILON;
+    plain.then_some((m.m11, m.m22, m.m41, m.m42))
+}
+
+/// How far outside its shape a style draws: its outer shadows, the shadow of its text and
+/// its stroke, which may lie outside the edge.
+fn ink_outset(style: &Style) -> f32 {
+    let shadows = style.box_shadow.iter().filter_map(|shadow| match shadow {
+        BoxShadow::Outset(s) => {
+            Some(s.offset_x.abs().max(s.offset_y.abs()) + s.spread_radius.max(0.0) + 2.0 * s.blur_radius)
+        }
+        BoxShadow::Inset(_) => None,
+    });
+    let text_shadow = style
+        .text_shadow
+        .as_ref()
+        .map(|s| s.offset_x.abs().max(s.offset_y.abs()) + 2.0 * s.blur_radius);
+    let stroke = match style.stroke.stroke_weight {
+        StrokeWeight::Uniform(weight) => weight,
+        StrokeWeight::Individual { top, right, bottom, left } => top.max(right).max(bottom).max(left),
+    };
+    shadows.chain(text_shadow).fold(stroke.max(0.0), f32::max)
+}
+
+/// The rect that holds everything the entries of a picture draw, in the coordinates of the
+/// picture: what a raster of it has to cover. `entries` are the entries between the markers
+/// of the picture. None when no raster can stand for the picture:
+/// - an external image is in it, which changes without the display list;
+/// - a transform in it has a perspective, so that no rect on the plane holds what it draws;
+/// - it draws nothing.
+pub fn raster_bounds(entries: &[DisplayListEntry]) -> Option<Rect> {
+    // The transforms of the open nodes, each with the ones around it applied.
+    let mut transforms = vec![Transform::identity()];
+    // left, top, right, bottom
+    let mut ink: Option<(f32, f32, f32, f32)> = None;
+    for entry in entries {
+        let own = Rect::new(0.0, 0.0, entry.bounds.width, entry.bounds.height);
+        let (rect, outset) = match &entry.appearance {
+            DisplayListAppearance::PushTransform3D { transform, .. } => {
+                let outer = transforms.last()?;
+                let m = transform.clone() * outer.clone();
+                const EPSILON: f32 = 1e-4;
+                if m.m14.abs() > EPSILON || m.m24.abs() > EPSILON || (m.m44 - 1.0).abs() > EPSILON {
+                    return None;
+                }
+                transforms.push(m);
+                continue;
+            }
+            DisplayListAppearance::PopTransform3D { .. } => {
+                if transforms.len() > 1 {
+                    transforms.pop();
+                }
+                continue;
+            }
+            DisplayListAppearance::ExternalImage { .. } => return None,
+            DisplayListAppearance::Rect { rect, style }
+            | DisplayListAppearance::RoundedRect { rect, style, .. } => (*rect, ink_outset(style)),
+            DisplayListAppearance::Text { area, style, .. }
+            | DisplayListAppearance::StyledText { area, style, .. } => (*area, ink_outset(style)),
+            DisplayListAppearance::Path { style, .. }
+            | DisplayListAppearance::VectorRect { style, .. }
+            | DisplayListAppearance::Arc { style, .. } => (own, ink_outset(style)),
+            DisplayListAppearance::Image { .. } => (own, 0.0),
+            DisplayListAppearance::PushMaskLayer { mask_layer, .. } => (mask_layer.rect, 0.0),
+            // The stroke of the outline is 10 wide, half of it outside.
+            DisplayListAppearance::DebugOutline { rect, .. } => (*rect, 5.0),
+            DisplayListAppearance::PushClipRegion { .. }
+            | DisplayListAppearance::PopClipRegion { .. }
+            | DisplayListAppearance::PopMaskLayer { .. }
+            | DisplayListAppearance::BeginPicture { .. }
+            | DisplayListAppearance::EndPicture { .. } => continue,
+        };
+        let m = transforms.last()?;
+        let outset = outset + RASTER_MARGIN;
+        // The shape and the node's own box: a shape may be given smaller than it is drawn.
+        for rect in [rect, own] {
+            let (left, top) = (rect.x - outset, rect.y - outset);
+            let (right, bottom) = (rect.x + rect.width + outset, rect.y + rect.height + outset);
+            for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+                let (x, y) = (x * m.m11 + y * m.m21 + m.m41, x * m.m12 + y * m.m22 + m.m42);
+                let (l, t, r, b) = ink.unwrap_or((x, y, x, y));
+                ink = Some((l.min(x), t.min(y), r.max(x), b.max(y)));
+            }
+        }
+    }
+    let (left, top, right, bottom) = ink?;
+    let all_finite = [left, top, right, bottom].iter().all(|v| v.is_finite());
+    all_finite.then(|| Rect::new(left.floor(), top.floor(), (right - left).ceil() + 1.0, (bottom - top).ceil() + 1.0))
+}
+
+/// The size in pixels of the raster of a picture with `bounds`, drawn at `scale` (x, y) on a
+/// screen of `screen` pixels, when `used` bytes of rasters are kept already. None when the
+/// picture gets no raster: it is empty, larger than two screens or than a texture may be, or
+/// over the budget.
+pub fn raster_size(
+    bounds: &Rect,
+    scale: (f32, f32),
+    screen: (u32, u32),
+    used: usize,
+) -> Option<(u32, u32)> {
+    let width = (bounds.width * scale.0).ceil();
+    let height = (bounds.height * scale.1).ceil();
+    if !(width >= 1.0 && height >= 1.0) || width > RASTER_MAX_SIDE as f32 || height > RASTER_MAX_SIDE as f32 {
+        return None;
+    }
+    let (width, height) = (width as u32, height as u32);
+    let pixels = width as usize * height as usize;
+    let two_screens = 2 * screen.0 as usize * screen.1 as usize;
+    (pixels <= two_screens && used + raster_bytes(width, height) <= RASTER_BUDGET_BYTES)
+        .then_some((width, height))
+}
+
+/// Whether a picture with `bounds` shows on a screen of `screen` pixels under `device` (x
+/// scale, y scale, x, y). A picture that waits beside the screen, a sheet that is closed or
+/// a keyboard that is down, gets no raster: it would take the memory of the ones that show.
+pub fn on_screen(bounds: &Rect, device: (f32, f32, f32, f32), screen: (u32, u32)) -> bool {
+    let (scale_x, scale_y, move_x, move_y) = device;
+    let (left, top) = (bounds.x * scale_x + move_x, bounds.y * scale_y + move_y);
+    let (right, bottom) = (left + bounds.width * scale_x, top + bounds.height * scale_y);
+    right > 0.0 && bottom > 0.0 && left < screen.0 as f32 && top < screen.1 as f32
+}
+
+/// The memory of a raster of `width` by `height` pixels.
+pub fn raster_bytes(width: u32, height: u32) -> usize {
+    width as usize * height as usize * 4
+}
+
+/// Where the raster of a picture is drawn, in the coordinates of the picture: at `bounds`,
+/// moved by less than a pixel so that its pixels fall on the pixels of the screen, and as
+/// large as its `size` in pixels is under `device` (x scale, y scale, x, y: the picture's
+/// coordinates to the screen's). A texture drawn between pixels is blurred, text most of all.
+pub fn raster_dst(bounds: &Rect, size: (u32, u32), device: (f32, f32, f32, f32)) -> Rect {
+    let (scale_x, scale_y, move_x, move_y) = device;
+    let on_pixel = |at: f32, scale: f32, moved: f32| ((at * scale + moved).round() - moved) / scale;
+    Rect::new(
+        on_pixel(bounds.x, scale_x, move_x),
+        on_pixel(bounds.y, scale_y, move_y),
+        size.0 as f32 / scale_x,
+        size.1 as f32 / scale_y,
+    )
 }
 
 /// What a frame did with its pictures (`PictureWalk::stats`).
@@ -181,6 +367,21 @@ pub fn log_frame_stats(stats: FrameStats) {
     static SUM: Mutex<StatsSum> = Mutex::new(StatsSum { frames: 0, hits: 0, records: 0 });
     if let Some(line) = SUM.lock().ok().and_then(|mut sum| sum.add(stats)) {
         log::info!("{line}");
+    }
+}
+
+/// HAR_PICTURE_STATS=1: logs a line every 60 frames that says how many rasters are kept and
+/// what memory they take.
+pub fn log_raster_stats(rasters: usize, bytes: usize) {
+    if !picture_stats_enabled() {
+        return;
+    }
+    static FRAMES: Mutex<u32> = Mutex::new(0);
+    let Ok(mut frames) = FRAMES.lock() else { return };
+    *frames += 1;
+    if *frames >= STATS_FRAMES {
+        *frames = 0;
+        log::info!("rasters: {rasters} kept, {:.1} MiB", bytes as f64 / (1024.0 * 1024.0));
     }
 }
 
@@ -283,7 +484,149 @@ impl PictureWalk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use squoosh::drawable::bounds::Rect;
+    use squoosh::drawable::style::ShadowStyle;
+    use std::sync::Arc;
+
+    /// An entry of a node `width` by `height`.
+    fn sized(appearance: DisplayListAppearance<'static>, width: f32, height: f32) -> DisplayListEntry<'static> {
+        DisplayListEntry {
+            bounds: Rect::new(0.0, 0.0, width, height),
+            absolute_bounds: Rect::zero(),
+            appearance,
+            name: None,
+            interactive: false,
+        }
+    }
+
+    /// A rect of 100 by 40 drawn with `style`.
+    fn rect_with(style: Style) -> DisplayListEntry<'static> {
+        let rect = Rect::new(0.0, 0.0, 100.0, 40.0);
+        sized(DisplayListAppearance::Rect { rect, style: Arc::new(style) }, 100.0, 40.0)
+    }
+
+    fn push(transform: Transform) -> DisplayListEntry<'static> {
+        sized(DisplayListAppearance::PushTransform3D { transform, level: 2 }, 0.0, 0.0)
+    }
+
+    fn pop() -> DisplayListEntry<'static> {
+        sized(DisplayListAppearance::PopTransform3D { level: 2 }, 0.0, 0.0)
+    }
+
+    /// `bounds` as left, top, right, bottom.
+    fn edges(bounds: Option<Rect>) -> Option<(f32, f32, f32, f32)> {
+        bounds.map(|b| (b.x, b.y, b.x + b.width, b.y + b.height))
+    }
+
+    #[test]
+    fn test_raster_bounds_hold_the_shapes_where_their_transforms_put_them() {
+        let list = [
+            rect_with(Style::default()),
+            push(Transform::make_translate(300.0, 50.0, 0.0)),
+            rect_with(Style::default()),
+            pop(),
+        ];
+        let (left, top, right, bottom) = edges(raster_bounds(&list)).unwrap();
+        assert!(left <= -RASTER_MARGIN && top <= -RASTER_MARGIN, "{left} {top}");
+        assert!(right >= 400.0 + RASTER_MARGIN && bottom >= 90.0 + RASTER_MARGIN, "{right} {bottom}");
+        assert!(right < 410.0 && bottom < 100.0, "no larger than needed: {right} {bottom}");
+    }
+
+    #[test]
+    fn test_raster_bounds_hold_a_shadow_and_a_stroke() {
+        let plain = edges(raster_bounds(&[rect_with(Style::default())])).unwrap();
+        let shadow = ShadowStyle {
+            blur_radius: 8.0,
+            spread_radius: 2.0,
+            color: har_graphics_types::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            offset_x: 0.0,
+            offset_y: 6.0,
+        };
+        let style = Style { box_shadow: vec![BoxShadow::Outset(shadow)], ..Default::default() };
+        let with_shadow = edges(raster_bounds(&[rect_with(style)])).unwrap();
+        assert!(with_shadow.3 >= plain.3 + 6.0 + 2.0 + 8.0, "{with_shadow:?} {plain:?}");
+        assert!(with_shadow.0 <= plain.0 - 8.0, "the blur reaches every side: {with_shadow:?}");
+
+        let stroke = squoosh::drawable::style::Stroke {
+            stroke_weight: StrokeWeight::Uniform(4.0),
+            ..Default::default()
+        };
+        let style = Style { stroke, ..Default::default() };
+        let with_stroke = edges(raster_bounds(&[rect_with(style)])).unwrap();
+        assert!(with_stroke.0 <= plain.0 - 4.0 && with_stroke.2 >= plain.2 + 4.0, "{with_stroke:?}");
+    }
+
+    #[test]
+    fn test_raster_bounds_hold_a_rotated_shape() {
+        let list = [push(Transform::make_rotate_z(std::f32::consts::FRAC_PI_2)), rect_with(Style::default()), pop()];
+        let (left, top, right, bottom) = edges(raster_bounds(&list)).unwrap();
+        assert!(right - left >= 40.0 && bottom - top >= 100.0, "100 by 40 turned: {left} {top} {right} {bottom}");
+        assert!(right - left < 60.0, "{left} {right}");
+    }
+
+    #[test]
+    fn test_no_raster_for_live_content_a_perspective_or_nothing() {
+        let camera = sized(
+            DisplayListAppearance::ExternalImage { tag: "camera".into(), rect: Rect::zero(), opacity: 1.0 },
+            100.0,
+            40.0,
+        );
+        assert_eq!(raster_bounds(&[rect_with(Style::default()), camera]), None);
+
+        let mut perspective = Transform::identity();
+        perspective.m14 = 0.001;
+        assert_eq!(raster_bounds(&[push(perspective), rect_with(Style::default()), pop()]), None);
+
+        assert_eq!(raster_bounds(&[push(Transform::identity()), pop()]), None);
+    }
+
+    #[test]
+    fn test_raster_size_keeps_to_the_screen_and_the_budget() {
+        let screen = (1920, 1080);
+        let page = Rect::new(0.0, 0.0, 960.0, 540.0);
+        assert_eq!(raster_size(&page, (2.0, 2.0), screen, 0), Some((1920, 1080)));
+        assert_eq!(raster_size(&page, (1.0, 1.0), screen, 0), Some((960, 540)));
+
+        let full = RASTER_BUDGET_BYTES - raster_bytes(960, 540);
+        assert_eq!(raster_size(&page, (1.0, 1.0), screen, full), Some((960, 540)), "the last that fits");
+        assert_eq!(raster_size(&page, (1.0, 1.0), screen, full + 1), None, "over the budget");
+
+        let long_list = Rect::new(0.0, 0.0, 1920.0, 2161.0);
+        assert_eq!(raster_size(&long_list, (1.0, 1.0), screen, 0), None, "more than two screens");
+        let wide = Rect::new(0.0, 0.0, 5000.0, 10.0);
+        assert_eq!(raster_size(&wide, (1.0, 1.0), screen, 0), None, "wider than a texture");
+        assert_eq!(raster_size(&Rect::zero(), (1.0, 1.0), screen, 0), None, "empty");
+    }
+
+    #[test]
+    fn test_a_raster_is_drawn_on_the_pixels_of_the_screen() {
+        let bounds = Rect::new(-2.0, -2.0, 104.0, 44.0);
+        // The picture is at 10.3, 20.6 on a screen with two pixels a unit.
+        let device = (2.0, 2.0, 20.6, 41.2);
+        let dst = raster_dst(&bounds, (208, 88), device);
+        let on_screen = |at: f32, scale: f32, moved: f32| at * scale + moved;
+        let (x, y) = (on_screen(dst.x, 2.0, 20.6), on_screen(dst.y, 2.0, 41.2));
+        assert!((x - x.round()).abs() < 1e-3 && (y - y.round()).abs() < 1e-3, "{x} {y}");
+        assert!((dst.x - bounds.x).abs() <= 0.25 + 1e-3, "moved by half a pixel at most: {}", dst.x);
+        assert_eq!((dst.width, dst.height), (104.0, 44.0), "one pixel of the raster a pixel of the screen");
+    }
+
+    #[test]
+    fn test_a_picture_beside_the_screen_gets_no_raster() {
+        let screen = (1920, 1080);
+        let sheet = Rect::new(0.0, 0.0, 960.0, 300.0);
+        assert!(on_screen(&sheet, (2.0, 2.0, 0.0, 0.0), screen));
+        assert!(on_screen(&sheet, (2.0, 2.0, 0.0, 1079.0), screen), "its first row shows");
+        assert!(!on_screen(&sheet, (2.0, 2.0, 0.0, 1080.0), screen), "closed: below the screen");
+        assert!(!on_screen(&sheet, (2.0, 2.0, -1920.0, 0.0), screen), "a page to the left");
+    }
+
+    #[test]
+    fn test_scale_and_move_takes_no_rotation_and_no_flip() {
+        let scaled = Transform::make_translate(5.0, 7.0, 0.0) * Transform::make_scale(2.0, 2.0, 1.0);
+        assert_eq!(scale_and_move(&scaled), Some((2.0, 2.0, 10.0, 14.0)));
+        assert_eq!(scale_and_move(&Transform::make_rotate_z(0.3)), None);
+        assert_eq!(scale_and_move(&Transform::make_scale(1.0, -1.0, 1.0)), None);
+    }
 
     fn entry(
         name: &'static str,
