@@ -31,7 +31,7 @@ use squoosh::drawable::bounds::Rect;
 use squoosh::drawable::style::{BoxShadow, StrokeWeight, Style};
 use squoosh::drawable::transform::Transform;
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 /// A picture id in the frame being drawn.
@@ -51,11 +51,13 @@ pub struct PictureCache<T> {
     pictures: HashMap<u32, (u64, T)>,
     /// The pictures of the frame being drawn.
     frame: HashMap<u32, FramePicture>,
+    /// The kept pictures that the frame being drawn has with another content.
+    changed: HashSet<u32>,
 }
 
 impl<T> Default for PictureCache<T> {
     fn default() -> Self {
-        Self { pictures: HashMap::new(), frame: HashMap::new() }
+        Self { pictures: HashMap::new(), frame: HashMap::new(), changed: HashSet::new() }
     }
 }
 
@@ -65,9 +67,16 @@ impl<T> PictureCache<T> {
     /// The hash of a picture is on its end marker, so the hashes are collected here, before
     /// the first entry is drawn. A picture counts only when its markers pair up, nested like
     /// brackets, and its id is used once. Anything else is drawn as plain entries. Kept
-    /// pictures whose content changed or that the frame does not mention are dropped.
-    pub fn begin_frame(&mut self, display_list: &[DisplayListEntry]) {
+    /// pictures whose content changed are dropped. One that the frame does not mention is
+    /// dropped unless `keep_unseen` says to keep it: a page that left the screen comes back,
+    /// and what was made for it (a texture) is then there at once.
+    pub fn begin_frame(
+        &mut self,
+        display_list: &[DisplayListEntry],
+        keep_unseen: impl Fn(&T) -> bool,
+    ) {
         self.frame.clear();
+        self.changed.clear();
         let mut open = Vec::new();
         for entry in display_list {
             match &entry.appearance {
@@ -95,8 +104,21 @@ impl<T> PictureCache<T> {
                 _ => {}
             }
         }
-        let frame = &self.frame;
-        self.pictures.retain(|id, (hash, _)| frame.get(id) == Some(&FramePicture::Closed(*hash)));
+        let (frame, changed) = (&self.frame, &mut self.changed);
+        self.pictures.retain(|id, (hash, picture)| match frame.get(id) {
+            Some(FramePicture::Closed(content_hash)) if content_hash == hash => true,
+            None => keep_unseen(picture),
+            Some(_) => {
+                changed.insert(*id);
+                false
+            }
+        });
+    }
+
+    /// Whether the picture `id` was kept with another content than the frame being drawn
+    /// has for it. Not so for a picture that is new to the cache.
+    pub fn changed(&self, id: u32) -> bool {
+        self.changed.contains(&id)
     }
 
     /// The content hash of the picture `id` in the frame being drawn.
@@ -157,6 +179,10 @@ pub fn raster_budget() -> usize {
 
 /// The longest side of a raster, in pixels: what every GLES 3 device has as a texture.
 const RASTER_MAX_SIDE: u32 = 4096;
+
+/// The largest raster, in screens: a strip of pages that slides as one picture is some
+/// screens wide. Larger pictures are drawn from their recording.
+const RASTER_MAX_SCREENS: usize = 4;
 
 /// Pixels around what the entries say they draw: antialiasing, and glyphs that reach out of
 /// their line a little.
@@ -273,7 +299,7 @@ pub fn raster_bounds(entries: &[DisplayListEntry]) -> Option<Rect> {
 
 /// The size in pixels of the raster of a picture with `bounds`, drawn at `scale` (x, y) on a
 /// screen of `screen` pixels, when `used` of `budget` bytes of rasters are kept already. None
-/// when the picture gets no raster: it is empty, larger than two screens or than a texture
+/// when the picture gets no raster: it is empty, larger than four screens or than a texture
 /// may be, or over the budget.
 pub fn raster_size(
     bounds: &Rect,
@@ -289,8 +315,8 @@ pub fn raster_size(
     }
     let (width, height) = (width as u32, height as u32);
     let pixels = width as usize * height as usize;
-    let two_screens = 2 * screen.0 as usize * screen.1 as usize;
-    (pixels <= two_screens && used + raster_bytes(width, height) <= budget)
+    let largest = RASTER_MAX_SCREENS * screen.0 as usize * screen.1 as usize;
+    (pixels <= largest && used + raster_bytes(width, height) <= budget)
         .then_some((width, height))
 }
 
@@ -406,17 +432,56 @@ pub enum KeptDraw {
 const KEPT_DRAW_NAMES: [&str; 7] =
     ["raster", "no bounds", "transform", "young", "off screen", "no room", "failed"];
 
+/// The entries a frame drew one by one, and the ones it drew again from a recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntriesDrawn {
+    /// Entries outside every picture.
+    pub outside: u32,
+    /// Entries of pictures the frame recorded.
+    pub recorded: u32,
+    /// Entries of kept pictures that the frame drew from their recording, not from a raster.
+    pub replayed: u32,
+    /// The entries drawn one by one (`outside` and `recorded`) by kind, see `ENTRY_KINDS`.
+    pub kinds: [u32; 7],
+}
+
+/// The kinds of entries in `EntriesDrawn::kinds`.
+const ENTRY_KINDS: [&str; 7] = ["transforms", "clips", "masks", "rects", "texts", "paths", "images"];
+
+/// The index of `appearance` in `ENTRY_KINDS`. None for a picture marker.
+pub fn entry_kind(appearance: &DisplayListAppearance) -> Option<usize> {
+    use DisplayListAppearance as A;
+    Some(match appearance {
+        A::PushTransform3D { .. } | A::PopTransform3D { .. } => 0,
+        A::PushClipRegion { .. } | A::PopClipRegion { .. } => 1,
+        A::PushMaskLayer { .. } | A::PopMaskLayer { .. } => 2,
+        A::Rect { .. } | A::RoundedRect { .. } | A::DebugOutline { .. } => 3,
+        A::Text { .. } | A::StyledText { .. } => 4,
+        A::Path { .. } | A::VectorRect { .. } | A::Arc { .. } => 5,
+        A::Image { .. } | A::ExternalImage { .. } => 6,
+        A::BeginPicture { .. } | A::EndPicture { .. } => return None,
+    })
+}
+
 /// HAR_PICTURE_STATS=1: logs a line every 60 frames that says how many rasters are kept,
-/// what memory they take, and how the kept pictures of those frames were drawn.
-pub fn log_raster_stats(rasters: usize, bytes: usize, draws: &[KeptDraw]) {
+/// what memory they take, how the kept pictures of those frames were drawn, and how many
+/// entries a frame drew one by one.
+pub fn log_raster_stats(rasters: usize, bytes: usize, draws: &[KeptDraw], entries: EntriesDrawn) {
     if !picture_stats_enabled() {
         return;
     }
-    static SUM: Mutex<(u32, [u32; 7])> = Mutex::new((0, [0; 7]));
+    static SUM: Mutex<(u32, [u32; 7], [u32; 3], [u32; 7])> =
+        Mutex::new((0, [0; 7], [0; 3], [0; 7]));
     let Ok(mut sum) = SUM.lock() else { return };
     sum.0 += 1;
     for draw in draws {
         sum.1[*draw as usize] += 1;
+    }
+    sum.2[0] += entries.outside;
+    sum.2[1] += entries.recorded;
+    sum.2[2] += entries.replayed;
+    for (total, kind) in sum.3.iter_mut().zip(entries.kinds) {
+        *total += kind;
     }
     if sum.0 >= STATS_FRAMES {
         let drawn = KEPT_DRAW_NAMES
@@ -426,12 +491,153 @@ pub fn log_raster_stats(rasters: usize, bytes: usize, draws: &[KeptDraw]) {
             .map(|(name, count)| format!("{name} {count}"))
             .collect::<Vec<_>>()
             .join(", ");
+        let kinds = ENTRY_KINDS
+            .iter()
+            .zip(sum.3)
+            .map(|(name, count)| format!("{name} {}", count / STATS_FRAMES))
+            .collect::<Vec<_>>()
+            .join(", ");
         log::info!(
-            "rasters: {rasters} kept, {:.1} MiB; kept pictures drawn over {STATS_FRAMES} frames: {drawn}",
-            bytes as f64 / (1024.0 * 1024.0)
+            "rasters: {rasters} kept, {:.1} MiB; kept pictures drawn over {STATS_FRAMES} frames: {drawn}; entries drawn a frame: {} outside pictures, {} recorded ({kinds}), {} from recordings",
+            bytes as f64 / (1024.0 * 1024.0),
+            sum.2[0] / STATS_FRAMES,
+            sum.2[1] / STATS_FRAMES,
+            sum.2[2] / STATS_FRAMES
         );
-        *sum = (0, [0; 7]);
+        *sum = (0, [0; 7], [0; 3], [0; 7]);
     }
+}
+
+/// HAR_PICTURE_STATS=1: logs, once for each picture and reason, a kept picture that is drawn
+/// from its recording and not from a raster, with its size.
+pub fn log_no_raster(id: u32, why: KeptDraw, bounds: Option<&Rect>, scale: (f32, f32)) {
+    if !picture_stats_enabled() || matches!(why, KeptDraw::Raster | KeptDraw::Young) {
+        return;
+    }
+    static SEEN: Mutex<Vec<(u32, KeptDraw)>> = Mutex::new(Vec::new());
+    let Ok(mut seen) = SEEN.lock() else { return };
+    if seen.contains(&(id, why)) || seen.len() >= 64 {
+        return;
+    }
+    seen.push((id, why));
+    match bounds {
+        Some(bounds) => log::info!(
+            "picture {id} gets no raster ({why:?}): {:.0} x {:.0} at {:.0}, {:.0}, scale {:.2} x {:.2}",
+            bounds.width,
+            bounds.height,
+            bounds.x,
+            bounds.y,
+            scale.0,
+            scale.1
+        ),
+        None => log::info!("picture {id} gets no raster ({why:?})"),
+    }
+}
+
+/// HAR_PICTURE_STATS=1: the time a frame spent in the parts of `render`, in the order of
+/// `RENDER_PARTS`, logged as averages every 60 frames. `rasters_made` counts the rasters the
+/// frame made; their time is part of the build.
+pub fn log_render_times(parts: [std::time::Duration; 4], rasters_made: u32) {
+    if !picture_stats_enabled() {
+        return;
+    }
+    static SUM: Mutex<(u32, [std::time::Duration; 4], u32)> =
+        Mutex::new((0, [std::time::Duration::ZERO; 4], 0));
+    let Ok(mut sum) = SUM.lock() else { return };
+    sum.0 += 1;
+    for (total, part) in sum.1.iter_mut().zip(parts) {
+        *total += part;
+    }
+    sum.2 += rasters_made;
+    if sum.0 >= STATS_FRAMES {
+        let times = RENDER_PARTS
+            .iter()
+            .zip(sum.1)
+            .map(|(name, time)| {
+                format!("{name} {:.1}", time.as_secs_f64() * 1000.0 / STATS_FRAMES as f64)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        log::info!(
+            "render ms a frame over {STATS_FRAMES} frames: {times}; rasters made: {}",
+            sum.2
+        );
+        *sum = (0, [std::time::Duration::ZERO; 4], 0);
+    }
+}
+
+/// The parts of `render` that `log_render_times` reports: building the display list of the
+/// frame from the entries, of which making rasters, drawing it, and the swap.
+const RENDER_PARTS: [&str; 4] = ["build", "of it rasters", "draw", "swap"];
+
+/// Which rasters to give up so that a new one of `need` bytes fits `budget`. `kept` are the
+/// rasters there are, each with its bytes and the frame that drew it last; `frame` is the
+/// frame being drawn. The ones not drawn for the longest time go first, and none that this
+/// frame drew. Returns their indices in `kept`, or None when the new raster does not fit
+/// even then.
+pub fn rasters_to_give_up(
+    kept: &[(usize, u64)],
+    need: usize,
+    budget: usize,
+    frame: u64,
+) -> Option<Vec<usize>> {
+    let mut used: usize = kept.iter().map(|(bytes, _)| bytes).sum();
+    let mut oldest: Vec<usize> =
+        (0..kept.len()).filter(|index| kept[*index].1 < frame).collect();
+    oldest.sort_by_key(|index| kept[*index].1);
+    let mut give_up = Vec::new();
+    for index in oldest {
+        if used + need <= budget {
+            break;
+        }
+        used -= kept[index].0;
+        give_up.push(index);
+    }
+    (used + need <= budget).then_some(give_up)
+}
+
+/// HAR_PICTURE_STATS=1: counts a picture that a frame recorded or drew again from its
+/// recording (`how` says which), with the number of its entries, and logs every 60 frames the
+/// pictures that cost most this way. `frame_done` ends a frame.
+pub fn count_drawn_picture(id: u32, how: &'static str, entries: usize) {
+    if !picture_stats_enabled() {
+        return;
+    }
+    let Ok(mut drawn) = drawn_pictures().lock() else { return };
+    let picture = drawn.1.entry((id, how)).or_insert((0, 0));
+    picture.0 += 1;
+    picture.1 = entries as u32;
+}
+
+/// See `count_drawn_picture`.
+pub fn drawn_pictures_frame_done() {
+    if !picture_stats_enabled() {
+        return;
+    }
+    let Ok(mut drawn) = drawn_pictures().lock() else { return };
+    drawn.0 += 1;
+    if drawn.0 < STATS_FRAMES {
+        return;
+    }
+    let mut pictures: Vec<_> = drawn.1.drain().collect();
+    pictures.sort_by_key(|(_, (frames, entries))| std::cmp::Reverse(frames * entries));
+    let most = pictures
+        .iter()
+        .take(10)
+        .map(|((id, how), (frames, entries))| {
+            format!("{id} {how} in {frames} frames with {entries} entries")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    log::info!("pictures drawn entry by entry over {STATS_FRAMES} frames: {most}");
+    drawn.0 = 0;
+}
+
+type DrawnPictures = (u32, std::collections::HashMap<(u32, &'static str), (u32, u32)>);
+
+fn drawn_pictures() -> &'static Mutex<DrawnPictures> {
+    static DRAWN: OnceLock<Mutex<DrawnPictures>> = OnceLock::new();
+    DRAWN.get_or_init(|| Mutex::new((0, std::collections::HashMap::new())))
 }
 
 /// What the renderer does with one entry of the display list.
@@ -522,6 +728,11 @@ impl PictureWalk {
             _ if self.skipping => PictureStep::Skip,
             _ => PictureStep::Draw,
         }
+    }
+
+    /// The walk is inside a picture that was drawn from the cache.
+    pub fn skipping(&self) -> bool {
+        self.skipping
     }
 
     /// What the frame did with its pictures, once its last entry is walked.
@@ -639,8 +850,14 @@ mod tests {
         assert_eq!(raster_size(&page, (1.0, 1.0), screen, full, RASTER_BUDGET_BYTES), Some((960, 540)), "the last that fits");
         assert_eq!(raster_size(&page, (1.0, 1.0), screen, full + 1, RASTER_BUDGET_BYTES), None, "over the budget");
 
-        let long_list = Rect::new(0.0, 0.0, 1920.0, 2161.0);
-        assert_eq!(raster_size(&long_list, (1.0, 1.0), screen, 0, RASTER_BUDGET_BYTES), None, "more than two screens");
+        let strip_of_pages = Rect::new(0.0, 0.0, 3840.0, 1080.0);
+        assert_eq!(
+            raster_size(&strip_of_pages, (1.0, 1.0), screen, 0, RASTER_BUDGET_BYTES),
+            Some((3840, 1080)),
+            "two pages side by side"
+        );
+        let long_list = Rect::new(0.0, 0.0, 3000.0, 3000.0);
+        assert_eq!(raster_size(&long_list, (1.0, 1.0), screen, 0, RASTER_BUDGET_BYTES), None, "more than four screens");
         let wide = Rect::new(0.0, 0.0, 5000.0, 10.0);
         assert_eq!(raster_size(&wide, (1.0, 1.0), screen, 0, RASTER_BUDGET_BYTES), None, "wider than a texture");
         assert_eq!(raster_size(&Rect::zero(), (1.0, 1.0), screen, 0, RASTER_BUDGET_BYTES), None, "empty");
@@ -657,6 +874,21 @@ mod tests {
         assert!((x - x.round()).abs() < 1e-3 && (y - y.round()).abs() < 1e-3, "{x} {y}");
         assert!((dst.x - bounds.x).abs() <= 0.25 + 1e-3, "moved by half a pixel at most: {}", dst.x);
         assert_eq!((dst.width, dst.height), (104.0, 44.0), "one pixel of the raster a pixel of the screen");
+    }
+
+    #[test]
+    fn test_the_rasters_not_drawn_for_longest_make_room_for_a_new_one() {
+        const MB: usize = 1024 * 1024;
+        // Bytes and the frame that drew the raster last. Frame 9 is being drawn.
+        let kept = [(8 * MB, 9), (8 * MB, 3), (8 * MB, 7), (8 * MB, 5)];
+        assert_eq!(rasters_to_give_up(&kept, 4 * MB, 36 * MB, 9), Some(vec![]), "it fits");
+        assert_eq!(rasters_to_give_up(&kept, 8 * MB, 36 * MB, 9), Some(vec![1]));
+        assert_eq!(rasters_to_give_up(&kept, 16 * MB, 36 * MB, 9), Some(vec![1, 3]));
+        assert_eq!(
+            rasters_to_give_up(&kept, 30 * MB, 36 * MB, 9),
+            None,
+            "the raster this frame drew stays, and with it there is no room"
+        );
     }
 
     #[test]
@@ -707,7 +939,7 @@ mod tests {
     /// the names of the entries, a picture in brackets. Returns what the frame shows and the
     /// ids of the pictures it recorded.
     fn draw(cache: &mut PictureCache<String>, list: &[DisplayListEntry]) -> (String, Vec<u32>) {
-        cache.begin_frame(list);
+        cache.begin_frame(list, |_| false);
         let mut walk = PictureWalk::default();
         let mut builder = String::new();
         let mut outer_builders = Vec::new();
@@ -748,35 +980,57 @@ mod tests {
     #[test]
     fn a_picture_is_found_by_id_and_hash_only() {
         let mut cache = PictureCache::<&str>::default();
-        cache.begin_frame(&[begin(1), end(1, 10), begin(2), end(2, 10)]);
+        cache.begin_frame(&[begin(1), end(1, 10), begin(2), end(2, 10)], |_| false);
         assert!(cache.get(1).is_none());
         cache.insert(1, 10, "row one");
         assert_eq!(cache.get(1), Some(&"row one"));
         assert!(cache.get(2).is_none(), "another subtree with the same hash");
 
-        cache.begin_frame(&[begin(1), end(1, 10)]);
+        cache.begin_frame(&[begin(1), end(1, 10)], |_| false);
         assert_eq!(cache.get(1), Some(&"row one"), "the next frame draws it the same");
-        cache.begin_frame(&[begin(1), end(1, 11)]);
+        cache.begin_frame(&[begin(1), end(1, 11)], |_| false);
         assert!(cache.get(1).is_none(), "the content changed: recorded again");
+    }
+
+    #[test]
+    fn a_picture_the_frame_does_not_mention_is_kept_when_asked() {
+        let mut cache = PictureCache::<&str>::default();
+        let both = [begin(1), end(1, 10), begin(2), end(2, 20)];
+        cache.begin_frame(&both, |_| false);
+        cache.insert(1, 10, "a page with a texture");
+        cache.insert(2, 20, "a page");
+        let textured = |picture: &&str| picture.contains("texture");
+
+        cache.begin_frame(&[], textured);
+        assert_eq!(cache.len(), 1, "the one without a texture is dropped");
+        cache.begin_frame(&both, textured);
+        assert_eq!(cache.get(1), Some(&"a page with a texture"), "back, and drawn from the cache");
+        assert!(cache.get(2).is_none());
+        assert!(!cache.changed(2), "new to the cache, not changed");
+
+        cache.begin_frame(&[], textured);
+        cache.begin_frame(&[begin(1), end(1, 11)], textured);
+        assert!(cache.get(1).is_none(), "back with another content: recorded again");
+        assert!(cache.changed(1));
     }
 
     #[test]
     fn a_frame_drops_what_it_does_not_mention() {
         let mut cache = PictureCache::<&str>::default();
-        cache.begin_frame(&[begin(1), end(1, 10), begin(2), end(2, 20)]);
+        cache.begin_frame(&[begin(1), end(1, 10), begin(2), end(2, 20)], |_| false);
         cache.insert(1, 10, "a");
         cache.insert(2, 20, "b");
-        cache.begin_frame(&[begin(1), end(1, 10), begin(2), end(2, 20)]);
+        cache.begin_frame(&[begin(1), end(1, 10), begin(2), end(2, 20)], |_| false);
         assert_eq!(cache.len(), 2);
 
-        cache.begin_frame(&[begin(1), end(1, 10)]);
+        cache.begin_frame(&[begin(1), end(1, 10)], |_| false);
         assert_eq!(cache.len(), 1, "2 was not mentioned");
         assert_eq!(cache.get(1), Some(&"a"));
-        cache.begin_frame(&[begin(1), end(1, 10), begin(2), end(2, 20)]);
+        cache.begin_frame(&[begin(1), end(1, 10), begin(2), end(2, 20)], |_| false);
         assert!(cache.get(2).is_none(), "2 is recorded again when it comes back");
 
         cache.clear();
-        cache.begin_frame(&[begin(1), end(1, 10)]);
+        cache.begin_frame(&[begin(1), end(1, 10)], |_| false);
         assert!(cache.get(1).is_none());
     }
 
@@ -819,7 +1073,7 @@ mod tests {
     fn a_frame_counts_what_it_did_with_its_pictures() {
         /// Walks a frame as the renderer does and returns its statistics.
         fn stats(cache: &mut PictureCache<()>, list: &[DisplayListEntry]) -> FrameStats {
-            cache.begin_frame(list);
+            cache.begin_frame(list, |_| false);
             let mut walk = PictureWalk::default();
             for entry in list {
                 if let PictureStep::EndRecording { id, content_hash } =

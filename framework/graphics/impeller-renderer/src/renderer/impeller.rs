@@ -26,8 +26,8 @@ use crate::renderer::path;
 use crate::renderer::path::build_impeller_path;
 use crate::renderer::path::render_path;
 use crate::renderer::pictures::{
-    log_frame_stats, log_raster_stats, on_screen, raster_bounds, raster_budget, raster_bytes, raster_cache_enabled, raster_dst, raster_size,
-    scale_and_move, KeptDraw, PictureCache, PictureStep, PictureWalk, RASTER_AFTER_HITS,
+    log_frame_stats, log_raster_stats, on_screen, raster_bounds, raster_budget, raster_bytes, rasters_to_give_up, raster_cache_enabled, raster_dst, raster_size,
+    count_drawn_picture, drawn_pictures_frame_done, entry_kind, log_no_raster, log_render_times, scale_and_move, EntriesDrawn, KeptDraw, PictureCache, PictureStep, PictureWalk, RASTER_AFTER_HITS,
 };
 use std::cell::{Cell, RefCell};
 use crate::renderer::rect::render_rect;
@@ -93,6 +93,11 @@ pub struct ImpellerRenderer {
     typography_context: impeller::TypographyContext,
     /// The pictures of the last frame, drawn again while their content is the same.
     pictures: PictureCache<KeptPicture>,
+    /// The number of the frame being drawn.
+    frame: u64,
+    /// The time the frame being drawn spent making rasters, and how many it made.
+    raster_time: Cell<std::time::Duration>,
+    rasters_made: Cell<u32>,
     dpi: f32,
     display_rotation: DisplayRotation,
     screenshot: Option<Vec<u8>>,
@@ -114,9 +119,10 @@ struct KeptPicture {
     hits: Cell<u32>,
     /// The picture drawn into a texture.
     raster: RefCell<Option<Raster>>,
-    /// The frame being drawn draws the picture itself. Not so inside a kept picture, which
-    /// is drawn as a whole: the rasters of what is in it are given up after the frame.
-    drawn: Cell<bool>,
+    /// The frame that drew the picture itself last. A picture inside a kept one that is
+    /// drawn as a whole is not drawn itself: its raster stays for when it is, until the
+    /// memory is needed for another (`pictures::rasters_to_give_up`).
+    last_drawn: Cell<u64>,
 }
 
 /// A picture drawn into a texture: one textured rect in place of its shapes and texts.
@@ -202,6 +208,9 @@ impl Default for ImpellerRenderer {
             fbo: None,
             typography_context: impeller::TypographyContext::default(),
             pictures: PictureCache::default(),
+            frame: 0,
+            raster_time: Cell::new(std::time::Duration::ZERO),
+            rasters_made: Cell::new(0),
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::default(),
             screenshot: None,
@@ -262,16 +271,33 @@ impl ImpellerRenderer {
         if !on_screen(&bounds, device, (self.width, self.height)) {
             return Err(KeptDraw::OffScreen);
         }
-        let used: usize = self
-            .pictures
-            .values()
-            .filter_map(|kept| kept.raster.borrow().as_ref().map(|r| raster_bytes(r.size.0, r.size.1)))
-            .sum();
-        let size = raster_size(&bounds, scale, (self.width, self.height), used, raster_budget())
+        let size = raster_size(&bounds, scale, (self.width, self.height), 0, usize::MAX)
             .ok_or(KeptDraw::NoRoom)?;
+        // The rasters not drawn for the longest time make room, when the budget is used up.
+        let with_raster = || self.pictures.values().filter(|kept| kept.raster.borrow().is_some());
+        let rasters: Vec<(usize, u64)> = with_raster()
+            .filter_map(|kept| {
+                let bytes = kept.raster.borrow().as_ref().map(|r| raster_bytes(r.size.0, r.size.1));
+                bytes.map(|bytes| (bytes, kept.last_drawn.get()))
+            })
+            .collect();
+        let need = raster_bytes(size.0, size.1);
+        let give_up = rasters_to_give_up(&rasters, need, raster_budget(), self.frame)
+            .ok_or(KeptDraw::NoRoom)?;
+        let given_up: Vec<&KeptPicture> = with_raster()
+            .enumerate()
+            .filter(|(index, _)| give_up.contains(index))
+            .map(|(_, kept)| kept)
+            .collect();
+        for kept in given_up {
+            kept.raster.borrow_mut().take();
+        }
+        let raster_start = std::time::Instant::now();
         // SAFETY: the context is current, as the caller says.
-        let texture = unsafe { self.rasterize(&picture.list, &bounds, scale, size) }
-            .ok_or(KeptDraw::Failed)?;
+        let texture = unsafe { self.rasterize(&picture.list, &bounds, scale, size) };
+        self.raster_time.set(self.raster_time.get() + raster_start.elapsed());
+        self.rasters_made.set(self.rasters_made.get() + 1);
+        let texture = texture.ok_or(KeptDraw::Failed)?;
         *picture.raster.borrow_mut() = Some(Raster { texture, size, scale });
         Ok(raster_dst(&bounds, size, device))
     }
@@ -445,6 +471,9 @@ impl ImpellerRenderer {
             fbo: None,
             typography_context: impeller::TypographyContext::new(),
             pictures: PictureCache::default(),
+            frame: 0,
+            raster_time: Cell::new(std::time::Duration::ZERO),
+            rasters_made: Cell::new(0),
             dpi: DEFAULT_DPI,
             display_rotation: DisplayRotation::CW0,
             screenshot: None,
@@ -776,6 +805,9 @@ impl Renderer for ImpellerRenderer {
             self.holes = holes;
         }
 
+        let render_start = std::time::Instant::now();
+        self.raster_time.set(std::time::Duration::ZERO);
+        self.rasters_made.set(0);
         let mut dlb = DisplayListBuilder::new(None);
 
         // Clear the surface.
@@ -807,7 +839,9 @@ impl Renderer for ImpellerRenderer {
         // from what that frame recorded, and its entries are skipped. Any other picture is
         // recorded into a builder of its own and kept: `dlb` is that builder until the picture
         // ends, and the builders of the pictures around it wait in `outer_builders`.
-        self.pictures.begin_frame(display_list);
+        // A picture that the frame does not draw keeps its raster for when it is drawn again
+        // (a page that slid off the screen), until the memory is needed for another one.
+        self.pictures.begin_frame(display_list, |kept| kept.raster.borrow().is_some());
         let mut walk = PictureWalk::default();
         let mut outer_builders = Vec::new();
         // Where the entries of the pictures being recorded start, the innermost last.
@@ -817,6 +851,12 @@ impl Renderer for ImpellerRenderer {
         let mut to_screen = vec![screen_transform(self.dpi, self.display_rotation)];
         // How each kept picture of the frame was drawn, for the statistics.
         let mut kept_draws = Vec::new();
+        self.frame += 1;
+        let frame = self.frame;
+        let mut entries_drawn = EntriesDrawn::default();
+        // The entries of a kept picture that is drawn from its recording are counted while
+        // the walk skips them.
+        let mut replaying = false;
         for (index, entry) in display_list.iter().enumerate() {
             match &entry.appearance {
                 DisplayListAppearance::PushTransform3D { transform, .. } => {
@@ -829,18 +869,43 @@ impl Renderer for ImpellerRenderer {
                 _ => {}
             }
             match walk.step(&self.pictures, &entry.appearance) {
-                PictureStep::Draw => {}
-                PictureStep::Skip => continue,
+                PictureStep::Draw => {
+                    if let Some(kind) = entry_kind(&entry.appearance) {
+                        entries_drawn.kinds[kind] += 1;
+                    }
+                    if recording_from.is_empty() {
+                        entries_drawn.outside += 1;
+                    } else {
+                        entries_drawn.recorded += 1;
+                    }
+                }
+                PictureStep::Skip => {
+                    entries_drawn.replayed += (replaying && walk.skipping()) as u32;
+                    continue;
+                }
                 PictureStep::DrawKept(picture) => {
                     picture.hits.set(picture.hits.get().saturating_add(1));
-                    picture.drawn.set(true);
+                    picture.last_drawn.set(frame);
                     let device = to_screen.last().and_then(|m| m.as_ref()).and_then(scale_and_move);
                     let raster = match device {
                         // SAFETY: the context of this renderer is current, see `render`.
                         Some(device) => unsafe { self.raster_of(picture, device) },
                         None => Err(KeptDraw::Transform),
                     };
-                    kept_draws.push(*raster.as_ref().err().unwrap_or(&KeptDraw::Raster));
+                    let how = *raster.as_ref().err().unwrap_or(&KeptDraw::Raster);
+                    kept_draws.push(how);
+                    replaying = !matches!(how, KeptDraw::Raster | KeptDraw::OffScreen);
+                    if let DisplayListAppearance::BeginPicture { id } = &entry.appearance {
+                        if replaying {
+                            let end = display_list[index..].iter().position(|entry| {
+                                matches!(&entry.appearance,
+                                    DisplayListAppearance::EndPicture { id: end, .. } if end == id)
+                            });
+                            count_drawn_picture(*id, "replayed", end.unwrap_or(0));
+                        }
+                        let scale = device.map_or((0.0, 0.0), |device| (device.0, device.1));
+                        log_no_raster(*id, how, picture.bounds.as_ref(), scale);
+                    }
                     match raster.ok() {
                         Some(dst) => {
                             if let Some(raster) = picture.raster.borrow().as_ref() {
@@ -854,6 +919,8 @@ impl Renderer for ImpellerRenderer {
                                 );
                             }
                         }
+                        // A picture that does not show on the screen is not drawn at all.
+                        None if how == KeptDraw::OffScreen => {}
                         None => dlb.draw_display_list(&picture.list, 1.0),
                     }
                     continue;
@@ -869,12 +936,14 @@ impl Renderer for ImpellerRenderer {
                         dlb = outer;
                     }
                     let entries = recording_from.pop().map_or(&[][..], |from| &display_list[from..index]);
+                    let how = if self.pictures.changed(id) { "recorded changed" } else { "recorded new" };
+                    count_drawn_picture(id, how, entries.len());
                     let kept = KeptPicture {
                         list: recorded,
                         bounds: raster_bounds(entries),
                         hits: Cell::new(0),
                         raster: RefCell::new(None),
-                        drawn: Cell::new(true),
+                        last_drawn: Cell::new(frame),
                     };
                     dlb.draw_display_list(&self.pictures.insert(id, content_hash, kept).list, 1.0);
                     continue;
@@ -1142,26 +1211,22 @@ impl Renderer for ImpellerRenderer {
         }
         drop(build_span);
         log_frame_stats(walk.stats(&self.pictures));
-        // A picture the frame did not draw itself is inside a kept one that was drawn as a
-        // whole: its own raster is not needed, and its memory is for the ones that are.
-        for kept in self.pictures.values() {
-            if !kept.drawn.replace(false) {
-                kept.raster.borrow_mut().take();
-            }
-        }
         let rasters: Vec<usize> = self
             .pictures
             .values()
             .filter_map(|kept| kept.raster.borrow().as_ref().map(|r| raster_bytes(r.size.0, r.size.1)))
             .collect();
-        log_raster_stats(rasters.len(), rasters.iter().sum(), &kept_draws);
+        log_raster_stats(rasters.len(), rasters.iter().sum(), &kept_draws, entries_drawn);
+        drawn_pictures_frame_done();
 
+        let build_time = render_start.elapsed();
         let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
         let dl = dlb.create_display_list();
         if let Some(surface) = &mut self.impeller_surface {
             surface.draw_display_list(&dl);
         }
         drop(draw_span);
+        let draw_time = render_start.elapsed() - build_time;
 
         if let Some(pixels) = &mut self.screenshot {
             if let Some(source_fbo) = self.fbo {
@@ -1236,6 +1301,7 @@ impl Renderer for ImpellerRenderer {
         }
 
         let swap_span = tracing::info_span!("Swap buffers").entered();
+        let swap_start = std::time::Instant::now();
 
         // SAFETY: The OpenGL context was made current at the beginning of this function,
         // fulfilling the requirement for swap_buffers to be called with an active context.
@@ -1246,6 +1312,10 @@ impl Renderer for ImpellerRenderer {
         }
 
         drop(swap_span);
+        log_render_times(
+            [build_time, self.raster_time.get(), draw_time, swap_start.elapsed()],
+            self.rasters_made.get(),
+        );
     }
 
     unsafe fn clear(&mut self) -> Result<(), HarError> {
