@@ -204,13 +204,16 @@ impl<'a> PreRenderer<'a> {
         // the children of the root, the rows of lists, which a scrolling list moves with
         // position overrides, and any other node that a position override moves (a card or a
         // page that slides): what moves as a whole is drawn once and then only placed.
-        // A node around live content (`nodes_around_live_content`) cannot be kept as one
-        // drawing, so its children are pictures of their own: the cards of a page that shows a
-        // camera are kept, each for itself, while the camera's own node is drawn live.
-        let is_picture = level == 1
-            || view_name.contains("@$List-")
-            || view_customization.get_node_position_override().is_some()
-            || parent.is_some_and(|parent| live.contains(&parent.unique_id()));
+        // A node around live content (`nodes_around_live_content`) is no picture: a renderer
+        // that keeps its drawing draws all of it again in every frame, as the live content in
+        // it cannot be kept. Its children are pictures of their own instead: the cards of a
+        // page that shows a camera are kept, each for itself, and the camera is drawn live.
+        let is_live = live.contains(&view.unique_id());
+        let is_picture = !is_live
+            && (level == 1
+                || view_name.contains("@$List-")
+                || view_customization.get_node_position_override().is_some()
+                || parent.is_some_and(|parent| live.contains(&parent.unique_id())));
         // Where a position override puts the node is in the transform above: it belongs to
         // the pictures around the node, not to its own.
         pictures.add(view_customization.get_node_position_override());
@@ -1989,14 +1992,11 @@ mod tests {
 
         // Without live content the page is one picture.
         assert_eq!(markers(RenderCustomizations::new()), "begin 10, text 07:30, end 10");
-        // The camera is drawn live: no drawing of the page or of its card can be kept. The
-        // card beside it is a picture of its own, and so is the camera's node.
-        assert_eq!(
-            markers(with_camera()),
-            "begin 10, begin 11, text 07:30, end 11, begin 13, begin 14, end 14, end 13, end 10"
-        );
+        // The camera is drawn live: the page, the camera's card and the camera are no
+        // pictures. The card beside the camera is a picture of its own.
+        assert_eq!(markers(with_camera()), "begin 11, text 07:30, end 11");
 
-        // A change in the card beside the camera leaves the camera's card as it was.
+        // A change in the card beside the camera changes that card's picture.
         let mut root = page_with_two_cards("07:30");
         let hashes = |root: &SquooshView| {
             generate(root, with_camera(), picture_hashes)
@@ -2009,8 +2009,7 @@ mod tests {
         label.set_text("07:31".to_string());
         let after = hashes(&root);
         assert_ne!(after[&11], before[&11], "the card with the label");
-        assert_eq!(after[&13], before[&13], "the card with the camera");
-        assert_eq!(after[&14], before[&14], "the camera");
+        assert_eq!(after.len(), 1, "the card with the label is the only picture");
     }
 
     #[test]
