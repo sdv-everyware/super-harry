@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use crate::pre_renderer::pass_timing;
 use crate::text_helper::TextHelper;
 use customizations::render_customizations::RenderCustomizations;
 use dc_bundle::geometry::Size;
@@ -230,6 +231,7 @@ impl DynamicLayout {
         }
 
         // Start by visiting the root View.
+        let timing = pass_timing::layout_starts();
         const INVALID_LAYOUT_ID: i32 = -1;
         visit_layout(
             root,
@@ -242,6 +244,8 @@ impl DynamicLayout {
             &text_helper,
             false,
         );
+
+        let visited = pass_timing::layout_part_done(timing);
 
         // Extract root dimensions to pass to layout manager.
         // We default to 500.0 to match legacy hardcoded behavior if size is missing,
@@ -256,6 +260,7 @@ impl DynamicLayout {
         // Now that everything has been added to the layout, we can compute it from the root down.
         // Untracked: a layout is read where it is needed, nobody asks which ones changed.
         layout_manager.compute_node_layout_untracked(ROOT_LAYOUT_ID, root_width, root_height);
+        pass_timing::layout_done("the whole tree", view_to_layout.len(), timing, visited);
 
         DynamicLayout {
             layout_manager,
@@ -276,6 +281,7 @@ impl DynamicLayout {
         changed: &[(u32, Option<Arc<RenderCustomizations>>)],
         text_helper: &TextHelper,
     ) {
+        let timing = pass_timing::layout_starts();
         if let Ok(mut helper) = self.measure_helper.lock() {
             *helper = text_helper.clone();
         }
@@ -291,8 +297,10 @@ impl DynamicLayout {
             }
             self.layout_manager.mark_dirty(*layout_id);
         }
+        let visited = pass_timing::layout_part_done(timing);
         let (width, height) = self.root_size;
         self.layout_manager.compute_node_layout_untracked(ROOT_LAYOUT_ID, width, height);
+        pass_timing::layout_done("changed texts", changed.len(), timing, visited);
     }
 
     fn create_measure_func(
@@ -327,6 +335,7 @@ impl DynamicLayout {
             };
             // A text in a list item: look its content up in the item's customizations, as
             // generation does when it draws it.
+            let measuring = pass_timing::layout_starts();
             let item_helper;
             let text_helper = if view.subtree_customization.is_some() {
                 item_helper =
@@ -335,14 +344,16 @@ impl DynamicLayout {
             } else {
                 &*text_helper
             };
-            if let Some(size) = text_helper.measure_view_size(
+            let measured = text_helper.measure_view_size(
                 view.unique_id,
                 &view.name,
                 &view.drawable,
                 &view.style,
                 available_width,
                 available_height,
-            ) {
+            );
+            pass_timing::text_measured(measuring);
+            if let Some(size) = measured {
                 log::trace!("Measured: {:?} ({}, {})", view.name, size.width, size.height);
                 (size.width, size.height)
             } else {

@@ -198,6 +198,52 @@ pub(crate) fn texts_changed<'n>(names: impl Iterator<Item = &'n str>) {
     }
 }
 
+/// The time the layout's measure callback took since the last `layout_done`, in nanoseconds,
+/// and its calls.
+static MEASURED: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU32) =
+    (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU32::new(0));
+
+/// The start of a layout computation, or of a part of one, with timing on.
+pub(crate) fn layout_starts() -> Option<Instant> {
+    enabled().then(Instant::now)
+}
+
+/// The time since `start`, with timing on.
+pub(crate) fn layout_part_done(start: Option<Instant>) -> Duration {
+    start.map_or(Duration::ZERO, |start| start.elapsed())
+}
+
+/// The layout's measure callback that started at `start` measured a text.
+pub(crate) fn text_measured(start: Option<Instant>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(start) = start {
+        MEASURED.0.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        MEASURED.1.fetch_add(1, Relaxed);
+    }
+}
+
+/// A layout computation that started at `start` is done: `what` was laid out with `count`
+/// nodes, `visited` of the time went into giving the nodes to the layout manager. Logs where
+/// the time went: the nodes, the manager's computation, and of that measuring texts.
+pub(crate) fn layout_done(what: &str, count: usize, start: Option<Instant>, visited: Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(start) = start else { return };
+    let total = start.elapsed();
+    let measured = Duration::from_nanos(MEASURED.0.swap(0, Relaxed));
+    let calls = MEASURED.1.swap(0, Relaxed);
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    if ms(total) < 5.0 {
+        return;
+    }
+    log::info!(
+        "layout of {what} ({count} nodes) ms: total {:.1} = the nodes given to the manager {:.1} + computed {:.1}, of it {:.1} measuring texts in {calls} calls",
+        ms(total),
+        ms(visited),
+        ms(total.saturating_sub(visited)),
+        ms(measured)
+    );
+}
+
 /// The parts of a frame as the reducer sees it, in their order.
 #[derive(Clone, Copy)]
 pub(crate) enum Part {
