@@ -35,11 +35,11 @@ use crate::renderer::resources::Image;
 use crate::renderer::resources::Resources;
 use crate::renderer::rounded_rect::render_rounded_rect;
 use crate::renderer::rounded_rect::rounding_radii_from_dc_corner_radius;
-use crate::renderer::text::render_styled_text;
-use crate::renderer::text::render_text;
+use crate::renderer::kept_texts::KeptTexts;
+use crate::renderer::text::style_to_text_style;
 use crate::renderer::utils::squoosh_rect_2_impeller;
 use crate::renderer::utils::squoosh_transform_2_impeller_rowmatrix4;
-use display_list::{ClipRegion, DisplayListAppearance, DisplayListEntry};
+use display_list::{ClipRegion, DisplayListAppearance, DisplayListEntry, StyledTextRunRef};
 use std::collections::HashSet;
 
 use external_image::ExternalImage;
@@ -93,6 +93,8 @@ pub struct ImpellerRenderer {
     typography_context: impeller::TypographyContext,
     /// The pictures of the last frame, drawn again while their content is the same.
     pictures: PictureCache<KeptPicture>,
+    /// The texts the last frames laid out.
+    texts: KeptTexts,
     /// The number of the frame being drawn.
     frame: u64,
     /// The time the frame being drawn spent making rasters, and how many it made.
@@ -208,6 +210,7 @@ impl Default for ImpellerRenderer {
             fbo: None,
             typography_context: impeller::TypographyContext::default(),
             pictures: PictureCache::default(),
+            texts: KeptTexts::default(),
             frame: 0,
             raster_time: Cell::new(std::time::Duration::ZERO),
             rasters_made: Cell::new(0),
@@ -233,6 +236,7 @@ impl Drop for ImpellerRenderer {
         }
         // The kept pictures hold textures: they go first, while the context is there.
         self.pictures.clear();
+        self.texts.clear();
         self.resources = Resources::default();
         self.raw_image_storage = ResourceManager::default();
         self.typography_context = impeller::TypographyContext::default();
@@ -471,6 +475,7 @@ impl ImpellerRenderer {
             fbo: None,
             typography_context: impeller::TypographyContext::new(),
             pictures: PictureCache::default(),
+            texts: KeptTexts::default(),
             frame: 0,
             raster_time: Cell::new(std::time::Duration::ZERO),
             rasters_made: Cell::new(0),
@@ -741,6 +746,7 @@ impl Renderer for ImpellerRenderer {
         if result {
             // A kept picture has its texts in the fonts that were there when it was recorded.
             self.pictures.clear();
+            self.texts.clear();
             Ok(())
         } else {
             Err(HarError::Msg("Failed to register font".to_string()))
@@ -750,6 +756,7 @@ impl Renderer for ImpellerRenderer {
     fn clear_fonts(&mut self) -> Result<(), HarError> {
         self.typography_context = impeller::TypographyContext::new();
         self.pictures.clear();
+        self.texts.clear();
         Ok(())
     }
 
@@ -802,6 +809,7 @@ impl Renderer for ImpellerRenderer {
         if holes != self.holes {
             log::info!("External images on display planes: {holes:?}");
             self.pictures.clear();
+            self.texts.clear();
             self.holes = holes;
         }
 
@@ -841,7 +849,12 @@ impl Renderer for ImpellerRenderer {
         // ends, and the builders of the pictures around it wait in `outer_builders`.
         // A picture that the frame does not draw keeps its raster for when it is drawn again
         // (a page that slid off the screen), until the memory is needed for another one.
+        self.texts.begin_frame();
+        let texts_laid_out = self.texts.laid_out();
+        let scan_start = std::time::Instant::now();
         self.pictures.begin_frame(display_list, |kept| kept.raster.borrow().is_some());
+        let scan_time = scan_start.elapsed();
+        let (mut text_time, mut record_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         let mut walk = PictureWalk::default();
         let mut outer_builders = Vec::new();
         // Where the entries of the pictures being recorded start, the innermost last.
@@ -931,7 +944,9 @@ impl Renderer for ImpellerRenderer {
                     continue;
                 }
                 PictureStep::EndRecording { id, content_hash } => {
+                    let record_start = std::time::Instant::now();
                     let recorded = dlb.create_display_list();
+                    record_time += record_start.elapsed();
                     if let Some(outer) = outer_builders.pop() {
                         dlb = outer;
                     }
@@ -1034,17 +1049,24 @@ impl Renderer for ImpellerRenderer {
                     );
                 }
                 DisplayListAppearance::Text { text, style, area } => {
-                    render_text(
+                    let text_start = std::time::Instant::now();
+                    let run = StyledTextRunRef {
+                        text: std::borrow::Cow::Borrowed(text.as_ref()),
+                        style: style_to_text_style(style),
+                    };
+                    self.texts.draw(
                         &mut dlb,
                         &self.typography_context,
-                        text,
+                        &[run],
                         style,
                         &self.resources,
                         &squoosh_rect_2_impeller(area),
                     );
+                    text_time += text_start.elapsed();
                 }
                 DisplayListAppearance::StyledText { text, style, area } => {
-                    render_styled_text(
+                    let text_start = std::time::Instant::now();
+                    self.texts.draw(
                         &mut dlb,
                         &self.typography_context,
                         text,
@@ -1052,6 +1074,7 @@ impl Renderer for ImpellerRenderer {
                         &self.resources,
                         &squoosh_rect_2_impeller(area),
                     );
+                    text_time += text_start.elapsed();
                 }
                 DisplayListAppearance::Path { path, stroke, style } => {
                     let rect = bounds_as_size(entry);
@@ -1222,6 +1245,7 @@ impl Renderer for ImpellerRenderer {
         let build_time = render_start.elapsed();
         let draw_span = tracing::info_span!("Create and draw ImpellerDisplayList").entered();
         let dl = dlb.create_display_list();
+        let list_time = render_start.elapsed() - build_time;
         if let Some(surface) = &mut self.impeller_surface {
             surface.draw_display_list(&dl);
         }
@@ -1313,8 +1337,18 @@ impl Renderer for ImpellerRenderer {
 
         drop(swap_span);
         log_render_times(
-            [build_time, self.raster_time.get(), draw_time, swap_start.elapsed()],
+            [
+                build_time,
+                scan_time,
+                self.raster_time.get(),
+                text_time,
+                record_time,
+                draw_time,
+                list_time,
+                swap_start.elapsed(),
+            ],
             self.rasters_made.get(),
+            self.texts.laid_out() - texts_laid_out,
         );
     }
 
@@ -1358,6 +1392,7 @@ impl Renderer for ImpellerRenderer {
         self.height = height;
         // The kept pictures were recorded for the old surface.
         self.pictures.clear();
+        self.texts.clear();
 
         // Resize the Impeller surface.
         let size = ImpellerISize { width: self.width as i64, height: self.height as i64 };
@@ -1636,6 +1671,7 @@ impl Renderer for ImpellerRenderer {
                     e
                 );
                 self.pictures.clear();
+                self.texts.clear();
                 return create_and_bind_new_texture(
                     &mut self.resources,
                     self.impeller_context.as_ref().expect("Impeller context missing"),
@@ -1654,6 +1690,7 @@ impl Renderer for ImpellerRenderer {
             log::trace!("Creating external image: {} {}x{}", &tag, width, height);
             // A kept picture that draws the tag holds the old texture, or none: recorded again.
             self.pictures.clear();
+            self.texts.clear();
             create_and_bind_new_texture(
                 &mut self.resources,
                 self.impeller_context.as_ref().expect("Impeller context missing"),

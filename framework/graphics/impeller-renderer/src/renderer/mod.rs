@@ -20,6 +20,7 @@ pub use impeller::*;
 mod arc;
 mod debug;
 mod image;
+mod kept_texts;
 mod paints;
 mod path;
 mod pictures;

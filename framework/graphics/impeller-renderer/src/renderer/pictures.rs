@@ -537,18 +537,19 @@ pub fn log_no_raster(id: u32, why: KeptDraw, bounds: Option<&Rect>, scale: (f32,
 /// HAR_PICTURE_STATS=1: the time a frame spent in the parts of `render`, in the order of
 /// `RENDER_PARTS`, logged as averages every 60 frames. `rasters_made` counts the rasters the
 /// frame made; their time is part of the build.
-pub fn log_render_times(parts: [std::time::Duration; 4], rasters_made: u32) {
+pub fn log_render_times(parts: [std::time::Duration; 8], rasters_made: u32, texts_laid_out: u64) {
     if !picture_stats_enabled() {
         return;
     }
-    static SUM: Mutex<(u32, [std::time::Duration; 4], u32)> =
-        Mutex::new((0, [std::time::Duration::ZERO; 4], 0));
+    static SUM: Mutex<(u32, [std::time::Duration; 8], u32, u64)> =
+        Mutex::new((0, [std::time::Duration::ZERO; 8], 0, 0));
     let Ok(mut sum) = SUM.lock() else { return };
     sum.0 += 1;
     for (total, part) in sum.1.iter_mut().zip(parts) {
         *total += part;
     }
     sum.2 += rasters_made;
+    sum.3 += texts_laid_out;
     if sum.0 >= STATS_FRAMES {
         let times = RENDER_PARTS
             .iter()
@@ -559,16 +560,20 @@ pub fn log_render_times(parts: [std::time::Duration; 4], rasters_made: u32) {
             .collect::<Vec<_>>()
             .join(", ");
         log::info!(
-            "render ms a frame over {STATS_FRAMES} frames: {times}; rasters made: {}",
-            sum.2
+            "render ms a frame over {STATS_FRAMES} frames: {times}; rasters made: {}, texts laid out: {}",
+            sum.2,
+            sum.3
         );
-        *sum = (0, [std::time::Duration::ZERO; 4], 0);
+        *sum = (0, [std::time::Duration::ZERO; 8], 0, 0);
     }
 }
 
 /// The parts of `render` that `log_render_times` reports: building the display list of the
-/// frame from the entries, of which making rasters, drawing it, and the swap.
-const RENDER_PARTS: [&str; 4] = ["build", "of it rasters", "draw", "swap"];
+/// frame from the entries, of which finding the pictures of the frame, making rasters, texts
+/// and ending the recordings of pictures; drawing it, of which making Impeller's list; and
+/// the swap.
+const RENDER_PARTS: [&str; 8] =
+    ["build", "of it scan", "rasters", "texts", "recordings", "draw", "of it list", "swap"];
 
 /// Which rasters to give up so that a new one of `need` bytes fits `budget`. `kept` are the
 /// rasters there are, each with its bytes and the frame that drew it last; `frame` is the
