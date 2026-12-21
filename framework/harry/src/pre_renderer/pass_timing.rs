@@ -15,7 +15,8 @@
 //! Per-pass timing of `PreRenderer::render`, for finding where a frame goes on slow CPUs.
 //!
 //! Off unless the process runs with `HAR_PASS_TIMING=1`. When on, one info line every
-//! `REPORT_EVERY` frames with the average and the maximum of each pass in milliseconds.
+//! `REPORT_EVERY` frames with the average and the maximum of each pass in milliseconds, and
+//! one line a frame for the `TRACED_AFTER_REBUILD` frames after the tree was built again.
 
 use customizations::render_customizations::RenderCustomizations;
 use std::cell::Cell;
@@ -39,6 +40,17 @@ pub(crate) enum Pass {
 const PASSES: usize = 5;
 const NAMES: [&str; PASSES] = ["resolve", "layout", "animate", "dl", "finish"];
 const REPORT_EVERY: u32 = 30;
+/// After a frame that built the tree again, this many frames are logged one by one: what a
+/// rebuild costs is in the frames after it as well (subtrees kept still and kept entries
+/// start anew).
+const TRACED_AFTER_REBUILD: u32 = 40;
+
+/// The frames still to log one by one (`TRACED_AFTER_REBUILD`).
+static TRACED_LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn traced_left() -> u32 {
+    TRACED_LEFT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 #[derive(Default)]
 struct Stats {
@@ -272,6 +284,20 @@ impl WaitTimer {
         let now = Instant::now();
         let for_action = self.sent.map(|sent| dirty.saturating_duration_since(sent));
         self.sent = Some(now);
+        if traced_left() > 0 {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            let parts = PART_TIMES.with(Cell::get);
+            let parts = (0..PARTS)
+                .map(|part| format!("{} {:.1}", PART_NAMES[part], ms(parts[part])))
+                .collect::<Vec<_>>()
+                .join(", ");
+            log::info!(
+                "after a rebuild, the reducer's frame ms: waited for the action {:.1}, for a token {:.1}, frame {:.1} = {parts}",
+                for_action.map_or(0.0, ms),
+                ms(started.saturating_duration_since(dirty)),
+                ms(now - started)
+            );
+        }
         let Some(for_action) = for_action.filter(|wait| *wait < Self::IDLE) else { return };
         self.frames += 1;
         self.sums[0] += for_action;
@@ -332,6 +358,28 @@ impl FrameTimer {
     pub(crate) fn finish(self, rebuilt: bool, relaid: bool, texts_relaid: bool) {
         let Some(start) = self.start else { return };
         let total = start.elapsed();
+        if rebuilt {
+            TRACED_LEFT.store(TRACED_AFTER_REBUILD, std::sync::atomic::Ordering::Relaxed);
+        }
+        let left = traced_left();
+        if left > 0 {
+            TRACED_LEFT.store(left - 1, std::sync::atomic::Ordering::Relaxed);
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            let passes = (0..PASSES)
+                .map(|i| format!("{} {:.1}", NAMES[i], ms(self.passes[i])))
+                .collect::<Vec<_>>()
+                .join(", ");
+            log::info!(
+                "after a rebuild, frame {}: total {:.1} = {passes} (tree rebuilt {rebuilt}, layout computed {relaid}, texts relaid {texts_relaid}, nodes animated {}, of them moving {} and in still subtrees {}, nodes drawn {}, entries copied {})",
+                TRACED_AFTER_REBUILD - left,
+                ms(total),
+                nodes_animated(),
+                nodes_moving(),
+                nodes_still(),
+                nodes_drawn(),
+                entries_copied_in_frame()
+            );
+        }
         let Ok(mut s) = stats().lock() else { return };
         s.frames += 1;
         s.tree_rebuilds += rebuilt as u32;
