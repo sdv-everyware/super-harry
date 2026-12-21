@@ -1121,9 +1121,11 @@ impl KeptEntries {
         subtree.used = self.frame;
         let shift = (origin.0 - subtree.origin.0, origin.1 - subtree.origin.1);
         let mut texts = ArenaTexts(allocator);
+        let copy_start = pass_timing::copy_starts();
         for entry in &subtree.entries {
             dl.push(entry.copy_into(&mut texts, shift)?);
         }
+        pass_timing::copy_done(copy_start);
         pass_timing::entries_copied(subtree.entries.len());
         Ok(Some(subtree.hash))
     }

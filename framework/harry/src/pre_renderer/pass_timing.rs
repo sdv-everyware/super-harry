@@ -52,6 +52,7 @@ struct Stats {
     nodes_still: u64,
     nodes_drawn: u64,
     entries_copied: u64,
+    copy_time: Duration,
     /// The names of the texts, and of the lists, whose content changed, with in how many
     /// frames.
     texts_changed: HashMap<String, u32>,
@@ -83,6 +84,8 @@ thread_local! {
     static NODES_DRAWN: Cell<u32> = const { Cell::new(0) };
     /// The entries the display list pass copied from the frame before instead.
     static ENTRIES_COPIED: Cell<u32> = const { Cell::new(0) };
+    /// The time the display list pass took to copy them, with timing on.
+    static COPY_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     /// The walks of a whole tree for its nodes around live content, of all frames.
     static LIVE_WALKS: Cell<u32> = const { Cell::new(0) };
 }
@@ -125,6 +128,18 @@ pub(crate) fn nodes_drawn() -> u32 {
 /// timing off.
 pub(crate) fn entries_copied(count: usize) {
     ENTRIES_COPIED.with(|entries| entries.set(entries.get() + count as u32));
+}
+
+/// The start of a copy of kept entries, with timing on.
+pub(crate) fn copy_starts() -> Option<Instant> {
+    enabled().then(Instant::now)
+}
+
+/// The copy that started at `start` is done.
+pub(crate) fn copy_done(start: Option<Instant>) {
+    if let Some(start) = start {
+        COPY_TIME.with(|time| time.set(time.get() + start.elapsed()));
+    }
 }
 
 /// The entries the display list pass copied in the last frame of this thread.
@@ -299,6 +314,7 @@ impl FrameTimer {
         NODES_STILL.with(|nodes| nodes.set(0));
         NODES_DRAWN.with(|nodes| nodes.set(0));
         ENTRIES_COPIED.with(|entries| entries.set(0));
+        COPY_TIME.with(|time| time.set(Duration::ZERO));
         let now = enabled().then(Instant::now);
         Self { start: now, last: now, passes: [Duration::ZERO; PASSES] }
     }
@@ -326,6 +342,7 @@ impl FrameTimer {
         s.nodes_still += nodes_still() as u64;
         s.nodes_drawn += nodes_drawn() as u64;
         s.entries_copied += entries_copied_in_frame() as u64;
+        s.copy_time += COPY_TIME.with(Cell::get);
         for (i, d) in self.passes.iter().enumerate() {
             s.sum[i] += *d;
             s.max[i] = s.max[i].max(*d);
@@ -346,7 +363,7 @@ impl FrameTimer {
         let texts =
             texts.iter().take(8).map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", ");
         log::info!(
-            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {}, nodes animated a frame {:.0}, of them moving {:.0} and in still subtrees {:.0}, nodes drawn a frame {:.0}, entries copied a frame {:.0}, texts changed in frames: {})",
+            "pre-render ms avg/max over {} frames: total {:.1}/{:.1}, {} (tree rebuilt {}, layout computed {}, texts relaid {}, nodes animated a frame {:.0}, of them moving {:.0} and in still subtrees {:.0}, nodes drawn a frame {:.0}, entries copied a frame {:.0} in {:.1} ms, texts changed in frames: {})",
             s.frames,
             ms(s.total_sum) / n,
             ms(s.total_max),
@@ -359,6 +376,7 @@ impl FrameTimer {
             s.nodes_still as f64 / n,
             s.nodes_drawn as f64 / n,
             s.entries_copied as f64 / n,
+            ms(s.copy_time) / n,
             texts
         );
         *s = Stats::default();
