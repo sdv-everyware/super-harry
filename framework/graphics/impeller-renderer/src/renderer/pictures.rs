@@ -139,6 +139,11 @@ impl<T> PictureCache<T> {
         &self.pictures.entry(id).insert_entry((content_hash, picture)).into_mut().1
     }
 
+    /// Drops the picture `id`: what was recorded for it is right for one frame only.
+    pub fn remove(&mut self, id: u32) {
+        self.pictures.remove(&id);
+    }
+
     /// Drops every picture: the renderer lost or replaced something they were recorded with.
     pub fn clear(&mut self) {
         self.pictures.clear();
@@ -1034,6 +1039,11 @@ mod tests {
         cache.begin_frame(&[begin(1), end(1, 10), begin(2), end(2, 20)], |_| false);
         assert!(cache.get(2).is_none(), "2 is recorded again when it comes back");
 
+        cache.remove(1);
+        cache.begin_frame(&[begin(1), end(1, 10)], |_| true);
+        assert!(cache.get(1).is_none(), "right for one frame only: recorded again");
+
+        cache.insert(1, 10, "a");
         cache.clear();
         cache.begin_frame(&[begin(1), end(1, 10)], |_| false);
         assert!(cache.get(1).is_none());

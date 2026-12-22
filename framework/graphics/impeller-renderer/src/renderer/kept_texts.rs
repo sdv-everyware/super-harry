@@ -28,11 +28,21 @@
 //! A text with a shadow or a stroke is several paragraphs one over the other. An opacity for
 //! the list as a whole would blend them as one layer, where the entry asks for each of them
 //! to have it. Such a text is drawn as before, and not kept.
+//!
+//! Impeller draws a list of text with an opacity through a layer: a render pass of its own
+//! for each text, in each frame. A text whose opacity is changing is therefore drawn from a
+//! raster, a texture made from its list once, which takes one textured rect. Only while it
+//! changes: a raster has the pixels of one place on the screen, and what stays is drawn
+//! from the glyphs. So a picture with such a raster in it is not to be kept
+//! (`rasters_drawn`).
 
 use crate::renderer::resources::Resources;
 use crate::renderer::text::render_styled_text;
 use display_list::StyledTextRunRef;
-use impeller::{DisplayList, DisplayListBuilder, ImpellerRect, TypographyContext};
+use impeller::{
+    DisplayList, DisplayListBuilder, ImpellerColor, ImpellerRect, ImpellerTextureSampling, Paint,
+    Texture, TypographyContext,
+};
 use squoosh::drawable::style::Style;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -40,6 +50,51 @@ use std::sync::Arc;
 
 /// For how many frames a text is kept that no frame draws.
 const KEPT_FOR_FRAMES: u64 = 300;
+
+/// A text drawn into a texture, at full opacity.
+pub struct TextRaster {
+    pub texture: Texture,
+    /// The size of the texture in pixels.
+    pub size: (u32, u32),
+    /// The scale from the text's coordinates to the screen's it was made for.
+    pub scale: (f32, f32),
+}
+
+/// What makes and places the rasters of texts: the renderer, which has the GL context.
+pub trait TextRasters {
+    /// The scale that a text of the entry being drawn has on the screen. None when no raster
+    /// can stand for it there (it is rotated, or rasters are off).
+    fn scale(&self) -> Option<(f32, f32)>;
+    /// A raster of `list`, a text at the origin in an area of `size`. None when it gets none.
+    fn make(&self, list: &DisplayList, size: (f32, f32)) -> Option<TextRaster>;
+    /// Where `raster` is drawn for the text in the area `rect`, in the entry's coordinates.
+    fn place(&self, raster: &TextRaster, rect: &ImpellerRect) -> ImpellerRect;
+}
+
+/// The opacities a text was drawn with in a frame and in the one before. One text may be
+/// drawn several times in a frame: two labels that say the same, each with its own opacity.
+#[derive(Default)]
+struct Opacities {
+    frame: u64,
+    now: Vec<f32>,
+    before: Vec<f32>,
+}
+
+impl Opacities {
+    /// Notes that `frame` draws the text with `opacity`. Whether that opacity is changing:
+    /// the frame before drew the text too, but never with this one.
+    fn changing(&mut self, frame: u64, opacity: f32) -> bool {
+        if self.frame != frame {
+            self.before = std::mem::take(&mut self.now);
+            if self.frame + 1 != frame {
+                self.before.clear();
+            }
+            self.frame = frame;
+        }
+        self.now.push(opacity);
+        !self.before.is_empty() && !self.before.contains(&opacity)
+    }
+}
 
 /// One text as it was laid out.
 struct KeptText {
@@ -55,6 +110,11 @@ struct KeptText {
     list: DisplayList,
     /// The frame that drew the text last.
     used: u64,
+    opacities: Opacities,
+    /// The text as a texture, once its opacity changed.
+    raster: Option<TextRaster>,
+    /// The frame that drew the raster last.
+    raster_used: u64,
 }
 
 /// The texts the last frames drew.
@@ -65,6 +125,11 @@ pub struct KeptTexts {
     frame: u64,
     /// How many texts were laid out, of all frames.
     laid_out: u64,
+    /// How often a raster was drawn in place of a text, of all frames.
+    rasters_drawn: u64,
+    /// The frame that asked for a raster last. One a frame: a dozen labels that begin to fade
+    /// together would cost a frame of their own.
+    raster_asked: u64,
 }
 
 /// Whether a text in `style` can be drawn from a kept list with an opacity, see the module.
@@ -93,6 +158,11 @@ impl KeptTexts {
         let frame = self.frame;
         self.texts.retain(|_, texts| {
             texts.retain(|text| text.used + KEPT_FOR_FRAMES >= frame);
+            for text in texts.iter_mut() {
+                if text.raster_used + KEPT_FOR_FRAMES < frame {
+                    text.raster = None;
+                }
+            }
             !texts.is_empty()
         });
     }
@@ -107,7 +177,14 @@ impl KeptTexts {
         self.laid_out
     }
 
+    /// How often a text was drawn from its raster so far. What was recorded while this grew
+    /// has the pixels of one place in it.
+    pub fn rasters_drawn(&self) -> u64 {
+        self.rasters_drawn
+    }
+
     /// Draws the text `runs` in `style` into the area `rect`, as `render_styled_text` does.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         dlb: &mut DisplayListBuilder,
@@ -116,6 +193,7 @@ impl KeptTexts {
         style: &Arc<Style>,
         resources: &Resources,
         rect: &ImpellerRect,
+        rasters: &dyn TextRasters,
     ) {
         if style.opacity <= 0.0 {
             return;
@@ -157,6 +235,9 @@ impl KeptTexts {
                     size,
                     list: builder.create_display_list(),
                     used: frame,
+                    opacities: Opacities::default(),
+                    raster: None,
+                    raster_used: 0,
                 });
                 texts.last_mut().expect("just pushed")
             }
@@ -164,6 +245,30 @@ impl KeptTexts {
         text.used = frame;
         if !Arc::ptr_eq(&text.seen, style) {
             text.seen = style.clone();
+        }
+        if text.opacities.changing(frame, style.opacity) && style.opacity < 1.0 {
+            if let Some(scale) = rasters.scale() {
+                let fits = text.raster.as_ref().is_some_and(|raster| raster.scale == scale);
+                if !fits && self.raster_asked != frame {
+                    self.raster_asked = frame;
+                    text.raster = rasters.make(&text.list, size);
+                }
+                if let Some(raster) = text.raster.as_ref().filter(|raster| raster.scale == scale) {
+                    let (width, height) = (raster.size.0 as f32, raster.size.1 as f32);
+                    let mut paint = Paint::new();
+                    paint.set_color(&ImpellerColor::from_rgba(1.0, 1.0, 1.0, style.opacity));
+                    dlb.draw_texture_rect(
+                        &raster.texture,
+                        &ImpellerRect { x: 0.0, y: 0.0, width, height },
+                        &rasters.place(raster, rect),
+                        ImpellerTextureSampling::kImpellerTextureSamplingLinear,
+                        Some(&paint),
+                    );
+                    text.raster_used = frame;
+                    self.rasters_drawn += 1;
+                    return;
+                }
+            }
         }
         dlb.save();
         dlb.translate(rect.x, rect.y);
@@ -188,14 +293,97 @@ mod tests {
         }
     }
 
+    /// Counts how often a raster is asked for. There is no GL context to make one with, so
+    /// every text is drawn from its list.
+    #[derive(Default)]
+    struct Asked {
+        rotated: bool,
+        times: std::cell::Cell<u32>,
+    }
+
+    impl TextRasters for Asked {
+        fn scale(&self) -> Option<(f32, f32)> {
+            (!self.rotated).then_some((1.0, 1.0))
+        }
+        fn make(&self, _: &DisplayList, _: (f32, f32)) -> Option<TextRaster> {
+            self.times.set(self.times.get() + 1);
+            None
+        }
+        fn place(&self, _: &TextRaster, rect: &ImpellerRect) -> ImpellerRect {
+            ImpellerRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+        }
+    }
+
     /// Draws `text` in `style` into an area of `size`, as a frame does.
     fn draw(texts: &mut KeptTexts, text: &str, style: Style, size: (f32, f32)) {
+        texts.begin_frame();
+        draw_in_frame(texts, text, style, size, &Asked::default());
+    }
+
+    /// Draws one text of a frame that has begun.
+    fn draw_in_frame(
+        texts: &mut KeptTexts,
+        text: &str,
+        style: Style,
+        size: (f32, f32),
+        asked: &Asked,
+    ) {
         let tc = TypographyContext::new();
         let mut dlb = DisplayListBuilder::new(None);
         let runs = [StyledTextRunRef { text: text.into(), style: style_to_text_style(&style) }];
         let rect = ImpellerRect { x: 10.0, y: 20.0, width: size.0, height: size.1 };
+        texts.draw(&mut dlb, &tc, &runs, &Arc::new(style), &Resources::new(), &rect, asked);
+    }
+
+    #[test]
+    fn a_raster_is_asked_for_only_while_the_opacity_changes() {
+        let asked = Asked::default();
+        let mut texts = KeptTexts::default();
+        let mut frame = |opacity: f32| {
+            let before = asked.times.get();
+            texts.begin_frame();
+            draw_in_frame(&mut texts, "Rooms", style(opacity), (100.0, 40.0), &asked);
+            asked.times.get() - before
+        };
+        assert_eq!(frame(0.4), 0, "the first frame with the text");
+        assert_eq!(frame(0.4), 0, "a text that is always a little transparent");
+        assert_eq!(frame(0.6), 1, "it changes");
+        assert_eq!(frame(0.8), 1);
+        assert_eq!(frame(0.8), 0, "it stays");
+        assert_eq!(frame(1.0), 0, "at full opacity there is no layer to spare");
         texts.begin_frame();
-        texts.draw(&mut dlb, &tc, &runs, &Arc::new(style), &Resources::new(), &rect);
+        texts.begin_frame();
+        let before = asked.times.get();
+        draw_in_frame(&mut texts, "Rooms", style(0.5), (100.0, 40.0), &asked);
+        assert_eq!(asked.times.get(), before, "it was away: nothing it changed from");
+    }
+
+    #[test]
+    fn two_labels_that_say_the_same_do_not_make_each_other_change() {
+        let asked = Asked::default();
+        let mut texts = KeptTexts::default();
+        for _ in 0..4 {
+            texts.begin_frame();
+            for opacity in [0.5, 0.7] {
+                draw_in_frame(&mut texts, "On", style(opacity), (100.0, 40.0), &asked);
+            }
+        }
+        assert_eq!(asked.times.get(), 0);
+    }
+
+    #[test]
+    fn a_frame_asks_for_one_raster_and_a_rotated_text_for_none() {
+        let asked = Asked::default();
+        let rotated = Asked { rotated: true, ..Default::default() };
+        let mut texts = KeptTexts::default();
+        for opacity in [0.2, 0.4] {
+            texts.begin_frame();
+            draw_in_frame(&mut texts, "Home", style(opacity), (100.0, 40.0), &rotated);
+            draw_in_frame(&mut texts, "Overview", style(opacity), (100.0, 40.0), &asked);
+            draw_in_frame(&mut texts, "Rooms", style(opacity), (100.0, 40.0), &asked);
+        }
+        assert_eq!(asked.times.get(), 1);
+        assert_eq!(rotated.times.get(), 0);
     }
 
     #[test]

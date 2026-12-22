@@ -35,7 +35,7 @@ use crate::renderer::resources::Image;
 use crate::renderer::resources::Resources;
 use crate::renderer::rounded_rect::render_rounded_rect;
 use crate::renderer::rounded_rect::rounding_radii_from_dc_corner_radius;
-use crate::renderer::kept_texts::KeptTexts;
+use crate::renderer::kept_texts::{KeptTexts, TextRaster, TextRasters};
 use crate::renderer::text::style_to_text_style;
 use crate::renderer::utils::squoosh_rect_2_impeller;
 use crate::renderer::utils::squoosh_transform_2_impeller_rowmatrix4;
@@ -134,6 +134,52 @@ struct Raster {
     size: (u32, u32),
     /// The scale the picture was drawn with. Under another scale the raster is made again.
     scale: (f32, f32),
+}
+
+/// The largest raster of a text, in bytes: a headline. A larger text is drawn as it is.
+const TEXT_RASTER_BYTES: usize = 1024 * 1024;
+
+/// The texts of one entry on the screen, for `KeptTexts`.
+struct TextsOnScreen<'r> {
+    renderer: &'r ImpellerRenderer,
+    /// x scale, y scale, x, y: the entry's coordinates to the screen's. None when they are
+    /// more than a scale and a move apart.
+    device: Option<(f32, f32, f32, f32)>,
+}
+
+/// What the raster of a text at the origin in an area of `size` covers: the area, and
+/// glyphs that reach out of their line, by a quarter of its height at most.
+fn text_raster_bounds(size: (f32, f32)) -> Rect {
+    let margin = (size.1 / 4.0).ceil().clamp(2.0, 32.0);
+    let (width, height) = (size.0.ceil() + 2.0 * margin, size.1.ceil() + 2.0 * margin);
+    Rect::new(-margin, -margin, width, height)
+}
+
+impl TextRasters for TextsOnScreen<'_> {
+    fn scale(&self) -> Option<(f32, f32)> {
+        self.device.filter(|_| raster_cache_enabled()).map(|(x, y, _, _)| (x, y))
+    }
+
+    fn make(&self, list: &impeller::DisplayList, size: (f32, f32)) -> Option<TextRaster> {
+        let scale = self.scale()?;
+        let bounds = text_raster_bounds(size);
+        let screen = (self.renderer.width, self.renderer.height);
+        let size = raster_size(&bounds, scale, screen, 0, TEXT_RASTER_BYTES)?;
+        let start = std::time::Instant::now();
+        // SAFETY: texts are drawn in `render`, where the context of the renderer is current.
+        let texture = unsafe { self.renderer.rasterize(list, &bounds, scale, size) };
+        self.renderer.raster_time.set(self.renderer.raster_time.get() + start.elapsed());
+        self.renderer.rasters_made.set(self.renderer.rasters_made.get() + 1);
+        texture.map(|texture| TextRaster { texture, size, scale })
+    }
+
+    fn place(&self, raster: &TextRaster, rect: &ImpellerRect) -> ImpellerRect {
+        let mut bounds = text_raster_bounds((rect.width, rect.height));
+        bounds.x += rect.x;
+        bounds.y += rect.y;
+        let device = self.device.unwrap_or((raster.scale.0, raster.scale.1, 0.0, 0.0));
+        squoosh_rect_2_impeller(&raster_dst(&bounds, raster.size, device))
+    }
 }
 
 static_assertions::assert_not_impl_any!(ImpellerRenderer: Send);
@@ -849,8 +895,13 @@ impl Renderer for ImpellerRenderer {
         // ends, and the builders of the pictures around it wait in `outer_builders`.
         // A picture that the frame does not draw keeps its raster for when it is drawn again
         // (a page that slid off the screen), until the memory is needed for another one.
-        self.texts.begin_frame();
-        let texts_laid_out = self.texts.laid_out();
+        // The texts are out of the renderer while the entries are drawn: a text that fades has
+        // the renderer make a raster of it.
+        let mut texts = std::mem::take(&mut self.texts);
+        texts.begin_frame();
+        let texts_laid_out = texts.laid_out();
+        // The pictures with the raster of a text in them, not kept beyond the frame.
+        let mut for_this_frame = Vec::new();
         let scan_start = std::time::Instant::now();
         self.pictures.begin_frame(display_list, |kept| kept.raster.borrow().is_some());
         let scan_time = scan_start.elapsed();
@@ -940,7 +991,7 @@ impl Renderer for ImpellerRenderer {
                 }
                 PictureStep::BeginRecording => {
                     outer_builders.push(std::mem::replace(&mut dlb, DisplayListBuilder::new(None)));
-                    recording_from.push(index + 1);
+                    recording_from.push((index + 1, texts.rasters_drawn()));
                     continue;
                 }
                 PictureStep::EndRecording { id, content_hash } => {
@@ -950,7 +1001,12 @@ impl Renderer for ImpellerRenderer {
                     if let Some(outer) = outer_builders.pop() {
                         dlb = outer;
                     }
-                    let entries = recording_from.pop().map_or(&[][..], |from| &display_list[from..index]);
+                    let (from, rasters_before) =
+                        recording_from.pop().unwrap_or((index, texts.rasters_drawn()));
+                    let entries = &display_list[from..index];
+                    if texts.rasters_drawn() != rasters_before {
+                        for_this_frame.push(id);
+                    }
                     let how = if self.pictures.changed(id) { "recorded changed" } else { "recorded new" };
                     count_drawn_picture(id, how, entries.len());
                     let kept = KeptPicture {
@@ -1054,25 +1110,33 @@ impl Renderer for ImpellerRenderer {
                         text: std::borrow::Cow::Borrowed(text.as_ref()),
                         style: style_to_text_style(style),
                     };
-                    self.texts.draw(
+                    texts.draw(
                         &mut dlb,
                         &self.typography_context,
                         &[run],
                         style,
                         &self.resources,
                         &squoosh_rect_2_impeller(area),
+                        &TextsOnScreen {
+                            renderer: self,
+                            device: to_screen.last().and_then(|m| m.as_ref()).and_then(scale_and_move),
+                        },
                     );
                     text_time += text_start.elapsed();
                 }
                 DisplayListAppearance::StyledText { text, style, area } => {
                     let text_start = std::time::Instant::now();
-                    self.texts.draw(
+                    texts.draw(
                         &mut dlb,
                         &self.typography_context,
                         text,
                         style,
                         &self.resources,
                         &squoosh_rect_2_impeller(area),
+                        &TextsOnScreen {
+                            renderer: self,
+                            device: to_screen.last().and_then(|m| m.as_ref()).and_then(scale_and_move),
+                        },
                     );
                     text_time += text_start.elapsed();
                 }
@@ -1231,6 +1295,10 @@ impl Renderer for ImpellerRenderer {
                     dlb.draw_rect(&squoosh_rect_2_impeller(rect), &paint);
                 }
             }
+        }
+        self.texts = texts;
+        for id in for_this_frame {
+            self.pictures.remove(id);
         }
         drop(build_span);
         log_frame_stats(walk.stats(&self.pictures));
