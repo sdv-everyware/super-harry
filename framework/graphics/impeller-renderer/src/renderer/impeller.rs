@@ -958,7 +958,8 @@ impl Renderer for ImpellerRenderer {
                     };
                     let how = *raster.as_ref().err().unwrap_or(&KeptDraw::Raster);
                     kept_draws.push(how);
-                    replaying = !matches!(how, KeptDraw::Raster | KeptDraw::OffScreen);
+                    let left_out = how.leaves_out(!recording_from.is_empty());
+                    replaying = how != KeptDraw::Raster && !left_out;
                     if let DisplayListAppearance::BeginPicture { id } = &entry.appearance {
                         if replaying {
                             let end = display_list[index..].iter().position(|entry| {
@@ -983,8 +984,7 @@ impl Renderer for ImpellerRenderer {
                                 );
                             }
                         }
-                        // A picture that does not show on the screen is not drawn at all.
-                        None if how == KeptDraw::OffScreen => {}
+                        None if left_out => {}
                         None => dlb.draw_display_list(&picture.list, 1.0),
                     }
                     continue;

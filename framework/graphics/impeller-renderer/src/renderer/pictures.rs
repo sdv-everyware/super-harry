@@ -433,6 +433,16 @@ pub enum KeptDraw {
     Failed,
 }
 
+impl KeptDraw {
+    /// Whether the picture is left out: nothing of it shows on the screen. Not so while a
+    /// picture around it is being recorded: that recording is kept and drawn wherever the
+    /// outer picture moves, and what was beside the screen while a sheet came in would be
+    /// missing in it for as long as the sheet stands.
+    pub fn leaves_out(self, recording: bool) -> bool {
+        self == KeptDraw::OffScreen && !recording
+    }
+}
+
 /// The names of `KeptDraw` in a statistics line, in the order of the enum.
 const KEPT_DRAW_NAMES: [&str; 7] =
     ["raster", "no bounds", "transform", "young", "off screen", "no room", "failed"];
@@ -1022,6 +1032,15 @@ mod tests {
         cache.begin_frame(&[begin(1), end(1, 11)], textured);
         assert!(cache.get(1).is_none(), "back with another content: recorded again");
         assert!(cache.changed(1));
+    }
+
+    #[test]
+    fn what_is_beside_the_screen_is_left_out_of_the_frame_but_not_of_a_recording() {
+        assert!(KeptDraw::OffScreen.leaves_out(false));
+        assert!(!KeptDraw::OffScreen.leaves_out(true), "the recording is drawn elsewhere too");
+        for how in [KeptDraw::Raster, KeptDraw::Young, KeptDraw::NoRoom, KeptDraw::Failed] {
+            assert!(!how.leaves_out(false) && !how.leaves_out(true));
+        }
     }
 
     #[test]
