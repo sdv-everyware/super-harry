@@ -143,6 +143,9 @@ impl<'a> PreRenderer<'a> {
         allocator_capacity: usize,
     ) -> Result<(DisplayList<'bump>, UpdatePolicy), rustutils::bump::AllocError> {
         let mut timer = pass_timing::FrameTimer::start();
+        // What a text measured stays with the cache: a tree built again, and a layout
+        // computed again, measure only the texts that are new.
+        self.text_helper.keep_measured_texts(pre_render_cache.measured_texts.clone());
         let mut squoosh_view;
         let hashes = customization_hashes(&self.customizations);
         let (current_structural_layout_hash, current_display_hash) =
@@ -1276,6 +1279,49 @@ mod tests {
             );
             assert_eq!(shown, first_frame_at(at, dimmed), "as on a tree built for it");
         }
+    }
+
+    #[test]
+    fn test_a_tree_built_again_measures_only_the_texts_that_are_new() {
+        use crate::pre_renderer::layout::tests::CharWidthLayoutHelper;
+        use customizations::render_customizations::DisplayState;
+
+        let mut repository = list_of_rows();
+        let mut cache = PreRenderCache::default();
+        let now = Instant::now();
+        let mut customizations = rows(&TWO_ROWS);
+        let first = frame_at(&mut repository, &mut cache, now, customizations.clone());
+        let measured = CharWidthLayoutHelper::measured();
+        assert!(measured > 0, "the first layout measures its texts");
+
+        // The structure changes somewhere else: the tree and its layout are made again.
+        customizations.set_display("Elsewhere", DisplayState::Gone);
+        assert_ne!(
+            customization_hashes(&customizations).structural,
+            customization_hashes(&rows(&TWO_ROWS)).structural
+        );
+        let again = frame_at(&mut repository, &mut cache, now, customizations.clone());
+        assert_eq!(
+            CharWidthLayoutHelper::measured(),
+            measured,
+            "every text says what it said: none is measured again"
+        );
+        assert_eq!(again.texts, first.texts, "and each is drawn where it was");
+
+        // A row that says something else, and the structure changes back: the new text is
+        // measured, and what is drawn is what a tree built for it draws.
+        let longer = [("a", 1.0, "a longer text"), ("b", 1.0, "a")];
+        let changed = frame_at(&mut repository, &mut cache, now, rows(&longer));
+        let measured_for_the_new_text = CharWidthLayoutHelper::measured();
+        assert!(measured_for_the_new_text > measured, "a new text is measured");
+        let built_for_it = first_frame_at(now, rows(&longer));
+        let measured_by_a_tree_built_for_it =
+            CharWidthLayoutHelper::measured() - measured_for_the_new_text;
+        assert!(
+            measured_for_the_new_text - measured < measured_by_a_tree_built_for_it,
+            "only the new text: fewer calls than a tree that never measured the others makes"
+        );
+        assert_eq!(changed.texts, built_for_it.texts, "as on a tree built for it");
     }
 
     #[test]

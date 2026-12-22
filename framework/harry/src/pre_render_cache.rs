@@ -16,6 +16,87 @@ use squoosh::view::SquooshView;
 /// to typographic baselines.
 pub type BaselineCache = Arc<Mutex<HashMap<u32, f32>>>;
 
+/// The texts the layout helper measured, kept from frame to frame, see `MeasuredTexts`.
+pub type MeasuredTextCache = Arc<Mutex<MeasuredTexts>>;
+
+/// What the layout helper measured for a text: its content, its style and the area it was
+/// given say what comes out, so the same three are not measured twice.
+///
+/// A layout of the whole tree asks for every text of the screen, most of them more than
+/// once, and a tree that is built again asks for all of them again although nearly all say
+/// what they said. Measuring is the layout's main cost: a text costs a paragraph of the
+/// text engine.
+///
+/// Fonts loaded later change what a text measures: the helper's font generation is part of
+/// what is kept, and another generation starts anew.
+#[derive(Default)]
+pub struct MeasuredTexts {
+    generation: u64,
+    /// By content: the styles and areas it was measured with.
+    texts: HashMap<String, Vec<MeasuredText>>,
+    kept: usize,
+}
+
+struct MeasuredText {
+    style: Arc<squoosh::drawable::style::Style>,
+    area: [u32; 4],
+    measurement: har_platform_api::looper::TextMeasurement,
+}
+
+impl MeasuredTexts {
+    /// More than a screen has, with what a clock and a scrolled list add over time. Reached,
+    /// everything goes: the texts of the screen are measured once more.
+    const KEPT_AT_MOST: usize = 4096;
+
+    fn area_bits(area: &squoosh::drawable::bounds::Rect) -> [u32; 4] {
+        [area.x.to_bits(), area.y.to_bits(), area.width.to_bits(), area.height.to_bits()]
+    }
+
+    /// What `text` measured with `style` in `area` under the fonts of `generation`, if it
+    /// was measured.
+    pub(crate) fn get(
+        &mut self,
+        generation: u64,
+        text: &str,
+        style: &Arc<squoosh::drawable::style::Style>,
+        area: &squoosh::drawable::bounds::Rect,
+    ) -> Option<har_platform_api::looper::TextMeasurement> {
+        if self.generation != generation {
+            self.texts.clear();
+            self.kept = 0;
+            self.generation = generation;
+            return None;
+        }
+        let area = Self::area_bits(area);
+        self.texts.get(text)?.iter().find_map(|kept| {
+            (kept.area == area && (Arc::ptr_eq(&kept.style, style) || *kept.style == **style))
+                .then_some(kept.measurement)
+        })
+    }
+
+    /// Keeps what `text` measured with `style` in `area` under the fonts of `generation`.
+    pub(crate) fn keep(
+        &mut self,
+        generation: u64,
+        text: &str,
+        style: &Arc<squoosh::drawable::style::Style>,
+        area: &squoosh::drawable::bounds::Rect,
+        measurement: har_platform_api::looper::TextMeasurement,
+    ) {
+        if self.generation != generation || self.kept >= Self::KEPT_AT_MOST {
+            self.texts.clear();
+            self.kept = 0;
+            self.generation = generation;
+        }
+        self.texts.entry(text.to_string()).or_default().push(MeasuredText {
+            style: style.clone(),
+            area: Self::area_bits(area),
+            measurement,
+        });
+        self.kept += 1;
+    }
+}
+
 /// A cache that persists state between frames to optimize the rendering pipeline.
 ///
 /// # Purpose
@@ -86,6 +167,8 @@ pub struct PreRenderCache {
     /// A persistent cache mapping text view unique IDs to typographic baseline offsets
     /// across frames.
     pub baseline_cache: BaselineCache,
+    /// What the layout helper measured for the texts, across frames and across trees.
+    pub measured_texts: MeasuredTextCache,
 }
 
 
@@ -609,5 +692,63 @@ mod tests {
         let (_, disp1) = compute_customization_hashes(&c1);
         let (_, disp2) = compute_customization_hashes(&c2);
         assert_ne!(disp1, disp2, "Debug outline color change should affect display hash");
+    }
+}
+
+#[cfg(test)]
+mod measured_texts_tests {
+    use super::*;
+    use har_platform_api::looper::TextMeasurement;
+    use squoosh::drawable::bounds::{Rect, Size};
+    use squoosh::drawable::style::Style;
+
+    fn measurement(width: f32) -> TextMeasurement {
+        TextMeasurement { size: Size::new(width, 20.0), baseline: 15.0 }
+    }
+
+    #[test]
+    fn a_text_is_kept_for_its_content_its_style_and_its_area() {
+        let mut measured = MeasuredTexts::default();
+        let style = Arc::new(Style::default());
+        let area = Rect::new(0.0, 0.0, 200.0, 40.0);
+        measured.keep(0, "Kitchen", &style, &area, measurement(70.0));
+
+        // The same three, also with a style that is another copy of the same values.
+        assert_eq!(measured.get(0, "Kitchen", &style, &area), Some(measurement(70.0)));
+        let copy = Arc::new(Style::default());
+        assert_eq!(measured.get(0, "Kitchen", &copy, &area), Some(measurement(70.0)));
+
+        // Another content, another style, another area: each is measured.
+        assert_eq!(measured.get(0, "Bedroom", &style, &area), None);
+        let faint = Arc::new(Style { opacity: 0.5, ..Style::default() });
+        assert_eq!(measured.get(0, "Kitchen", &faint, &area), None);
+        let narrow = Rect::new(0.0, 0.0, 50.0, 40.0);
+        assert_eq!(measured.get(0, "Kitchen", &style, &narrow), None);
+    }
+
+    #[test]
+    fn other_fonts_measure_every_text_again() {
+        let mut measured = MeasuredTexts::default();
+        let style = Arc::new(Style::default());
+        let area = Rect::new(0.0, 0.0, 200.0, 40.0);
+        measured.keep(0, "Kitchen", &style, &area, measurement(70.0));
+
+        assert_eq!(measured.get(1, "Kitchen", &style, &area), None, "fonts were loaded since");
+        measured.keep(1, "Kitchen", &style, &area, measurement(90.0));
+        assert_eq!(measured.get(1, "Kitchen", &style, &area), Some(measurement(90.0)));
+    }
+
+    #[test]
+    fn what_is_kept_has_an_end() {
+        let mut measured = MeasuredTexts::default();
+        let style = Arc::new(Style::default());
+        let area = Rect::new(0.0, 0.0, 200.0, 40.0);
+        for second in 0..=MeasuredTexts::KEPT_AT_MOST {
+            measured.keep(0, &second.to_string(), &style, &area, measurement(10.0));
+        }
+        assert_eq!(measured.kept, 1, "full, it starts anew with the text that came");
+        assert_eq!(measured.get(0, "0", &style, &area), None);
+        let last = MeasuredTexts::KEPT_AT_MOST.to_string();
+        assert_eq!(measured.get(0, &last, &style, &area), Some(measurement(10.0)));
     }
 }

@@ -423,6 +423,18 @@ pub(crate) mod tests {
     /// Measures a text as 10 px per character, so the width tells which text was measured.
     pub(crate) struct CharWidthLayoutHelper;
 
+    thread_local! {
+        /// The texts the helpers of this thread, that is of this test, measured.
+        static MEASURED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    impl CharWidthLayoutHelper {
+        /// The texts the helpers of this test measured so far.
+        pub(crate) fn measured() -> u32 {
+            MEASURED.with(std::cell::Cell::get)
+        }
+    }
+
     impl LayoutHelper for CharWidthLayoutHelper {
         unsafe fn load_font(
             &mut self,
@@ -446,6 +458,7 @@ pub(crate) mod tests {
             appearance: &DisplayListAppearance,
         ) -> Result<Option<TextMeasurement>, har_platform_api::error::Error> {
             let DisplayListAppearance::Text { text, .. } = appearance else { return Ok(None) };
+            MEASURED.with(|measured| measured.set(measured.get() + 1));
             Ok(Some(TextMeasurement {
                 size: DcSize::new(10.0 * text.chars().count() as f32, 20.0),
                 baseline: 0.0,
