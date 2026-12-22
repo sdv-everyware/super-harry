@@ -1379,6 +1379,10 @@ mod tests {
     /// and the box "Extra" with a text in it. The templates for the slot are the variants
     /// "Switch", a text, and "Slider", which is higher and has a list "Inner" of its own for
     /// "Knob"s. A node "Extra" is in the slider too, as names may repeat.
+    ///
+    /// Below them are two instances of the component "Card", "Card one" and "Card two". Its
+    /// variant "state=edit" has another layout, a list "Keys" and an instance "Badge" of a
+    /// component of its own. "Card one" makes the "field" of whatever variant it has fainter.
     fn panel() -> SquooshVariantRepository {
         use squoosh::drawable::bounds::Size;
         use squoosh::drawable::drawable::Drawable;
@@ -1412,6 +1416,31 @@ mod tests {
                 .style(auto())
                 .build()
         };
+        // An instance has the first variant in the design.
+        let instance = |name: &str, id: u32, set: &str, overrides| {
+            let mut style = auto();
+            style.layout.margin.top = Dimension::Points(5.0);
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .variant(Some("state=default".to_string()))
+                .component_info(Some(new_component_info(name, name, set, overrides)))
+                .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+                .style(style)
+                .children(vec![text("of the design", id + 1)])
+                .build()
+        };
+        let faint = squoosh::drawable::style_override::StyleOverride {
+            opacity: Some(0.5),
+            ..Default::default()
+        };
+        let faint_field = std::collections::HashMap::from([(
+            "field".to_string(),
+            squoosh::overrides::SquooshComponentOverrides {
+                style: Some(faint),
+                ..Default::default()
+            },
+        )]);
         let mut root = node(
             "Root",
             1,
@@ -1421,6 +1450,8 @@ mod tests {
                 node("Slot", 3, None, vec![text("placeholder", 4)]),
                 node("Extra", 5, None, vec![text("extra text", 6)]),
                 text("Below", 7),
+                instance("Card one", 8, "Card", Some(faint_field)),
+                instance("Card two", 10, "Card", None),
             ],
         );
         root.style_mut().node_size = Size::new(800.0, 600.0);
@@ -1445,6 +1476,24 @@ mod tests {
             ),
         );
         add("Knob", node("Knob", 40, None, vec![text("label", 41), text("value", 42)]));
+        let plain = node("state=default", 50, Some("state=default"), vec![text("field", 51)]);
+        let mut edit = node(
+            "state=edit",
+            60,
+            Some("state=edit"),
+            vec![
+                text("field", 61),
+                node("Keys", 62, None, vec![]),
+                instance("Badge", 63, "Badge", None),
+            ],
+        );
+        edit.style_mut().layout.flex_direction = FlexDirection::Row;
+        repository.add_variant("Card", "state=default", plain);
+        repository.add_variant("Card", "state=edit", edit);
+        for (state, id) in [("state=low", 70), ("state=high", 72)] {
+            let badge = node(state, id, Some(state), vec![text(state, id + 1)]);
+            repository.add_variant("Badge", state, badge);
+        }
         repository
     }
 
@@ -1483,6 +1532,10 @@ mod tests {
         c.set_text_content("Title", "Kitchen");
         c.set_list_override("Slot", items(&[("c", "Switch", "on")]));
         c.set_list_override("Inner", items(&[("k", "Knob", "low")]));
+        c.set_list_override("Keys", items(&[("q", "Knob", "q")]));
+        c.set_override("Card one", "state=default");
+        c.set_override("Card two", "state=default");
+        c.set_override("Badge", "state=low");
         frames.push(c.clone());
         // another component in the slot, with a list and a node "Extra" of its own
         c.set_list_override("Slot", items(&[("c", "Slider", "sixty five")]));
@@ -1509,6 +1562,25 @@ mod tests {
         c.set_list_override("Slot", items(&[]));
         frames.push(c.clone());
         c.set_list_override("Slot", items(&[("c", "Switch", "on")]));
+        frames.push(c.clone());
+        // one card gets the other variant, with a list and an instance in it
+        c.set_override("Card two", "state=edit");
+        frames.push(c.clone());
+        // both cards have it, and something else changes too
+        c.set_override("Card one", "state=edit");
+        c.set_list_override("Keys", items(&[("q", "Knob", "q"), ("w", "Knob", "w")]));
+        frames.push(c.clone());
+        // the instance inside, the same variant twice, while a card goes back
+        c.set_override("Badge", "state=high");
+        c.set_override("Card two", "state=default");
+        frames.push(c.clone());
+        // a card that is gone changes its variant and comes back
+        c.set_display("Card one", Gone);
+        c.set_override("Card one", "state=default");
+        frames.push(c.clone());
+        c.set_display("Card one", Visible);
+        frames.push(c.clone());
+        c.set_override("Card one", "state=edit");
         frames.push(c);
         frames
     }
@@ -1552,7 +1624,7 @@ mod tests {
         let start = Instant::now();
         let mut in_transition = 0;
         for (index, mut customizations) in panel_changes().into_iter().enumerate() {
-            for list in ["Slot", "Inner"] {
+            for list in ["Slot", "Inner", "Card one", "Card two", "Badge"] {
                 let smooth = SmoothAnimation::new(
                     Duration::from_millis(100),
                     RepeatType::NoRepeat,
@@ -1608,13 +1680,13 @@ mod tests {
         render_at(&mut repository, &mut cache, now, changes[1].clone(), |_, _| ());
         assert_eq!(of(&cache, "Title"), title, "the same node, drawn as before");
         assert_eq!(of(&cache, "extra text").last(), extra_text.last(), "also below the slot");
-        let ids: Vec<u32> = {
+        for change in changes {
+            render_at(&mut repository, &mut cache, now, change, |_, _| ());
             let mut all = Vec::new();
             versions(cache.tree.as_ref().unwrap(), &mut all);
-            all.into_iter().map(|node| node.1).collect()
-        };
-        let unique: std::collections::HashSet<_> = ids.iter().collect();
-        assert_eq!(unique.len(), ids.len(), "every node has an id of its own");
+            let unique: std::collections::HashSet<_> = all.iter().map(|node| node.1).collect();
+            assert_eq!(unique.len(), all.len(), "every node has an id of its own");
+        }
     }
 
     #[test]

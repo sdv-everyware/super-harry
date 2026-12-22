@@ -97,6 +97,11 @@ impl<'a> PreRenderer<'a> {
             if let Some(variant_view) = self.squoosh_repository.get_squoosh_variant(&query_string) {
                 // Use the new encapsulated method to perform the swap
                 squoosh_view.swap_with_variant(variant_view, has_parent_component);
+                // Two instances of one variant would share the ids of the nodes in it, and the
+                // layout and what is kept from frame to frame are found by id.
+                for child in squoosh_view.children_mut() {
+                    *new_uid_start = Self::bump_list_item_uid(child, *new_uid_start);
+                }
             } else {
                 panic!(
                     "Could not find node {:?} in SquooshVariantRepository (variant: {:?}, query_string: {:?}), component: {:?}",
@@ -439,7 +444,7 @@ mod tests {
         );
         assert_eq!(parent_view.unique_id(), 100, "Original unique_id must be preserved");
 
-        // new_uid_start should NOT be incremented for component swap
+        // new_uid_start is only incremented for the children of the variant, it has none
         assert_eq!(new_uid_start, 1000);
     }
 

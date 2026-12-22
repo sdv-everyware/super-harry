@@ -319,7 +319,7 @@ impl DynamicLayout {
             log::warn!("no layout for the patched node {id}");
             return;
         };
-        if patched.shown_or_gone.contains(&id) {
+        if patched.restyled.contains(&id) {
             let is_text =
                 matches!(view.drawable(), Drawable::Text { .. } | Drawable::StyledText { .. });
             // The manager has the node: only its style is set.
@@ -370,10 +370,10 @@ impl DynamicLayout {
     }
 
     /// `apply_to_view` for the nodes that `patch_tree` put into `view`, and for what is in a
-    /// node that went or came back: the animation pass leaves out what is gone, and a
+    /// node that it styled anew: the animation pass leaves out what is gone, and a
     /// transition that starts when it is back starts from the bounds it had meanwhile.
     pub(crate) fn apply_to_patched(&self, view: &mut SquooshView, patched: &PatchedNodes) {
-        if patched.shown_or_gone.contains(&view.unique_id()) {
+        if patched.restyled.contains(&view.unique_id()) {
             self.apply_to_view(view);
             return;
         }
