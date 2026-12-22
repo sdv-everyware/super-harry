@@ -15,6 +15,7 @@
  */
 
 use crate::pre_renderer::pass_timing;
+use crate::pre_renderer::patch::PatchedNodes;
 use crate::text_helper::TextHelper;
 use customizations::render_customizations::RenderCustomizations;
 use dc_bundle::geometry::Size;
@@ -42,6 +43,8 @@ pub struct DynamicLayout {
     measure_helper: Arc<Mutex<TextHelper>>,
     /// The size the root was laid out with.
     root_size: (f32, f32),
+    /// The layout ID of the next node that comes in.
+    next_layout_id: i32,
 }
 
 /// A struct to hold data needed to measure a view.
@@ -60,6 +63,143 @@ pub struct MeasurableView {
 }
 
 const ROOT_LAYOUT_ID: i32 = 0;
+
+/// Adds `view` and what is in it to the layout manager, under the node `parent_layout_id`.
+#[allow(clippy::too_many_arguments)]
+fn visit_layout(
+    view: &SquooshView,
+    manager: &mut LayoutManager,
+    id: &mut i32,
+    parent_layout_id: i32,
+    child_index: i32,
+    view_to_layout: &mut HashMap<u32, i32>,
+    layout_to_view: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
+    text_helper: &TextHelper,
+    is_inside_baseline_row: bool,
+) {
+    let my_id: i32 = *id;
+    *id += 1;
+
+    // Adds the given layout ID and the relevant data from the given View
+    // to the layout_to_view map.
+    fn add_to_map(
+        my_id: i32,
+        view: &SquooshView,
+        map: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
+        is_inside_baseline_row: bool,
+        subtree_customization: Option<Arc<RenderCustomizations>>,
+    ) {
+        let map = &mut map.lock().expect("Failed to get access to layout map");
+        let name = view.node_name().to_string();
+        let drawable = view.drawable().clone();
+        let mut style = view.style().clone();
+        let unique_id = view.unique_id();
+
+        // Automatically promote vertical alignment style inside baseline rows
+        if is_inside_baseline_row {
+            style.text_align_vertical =
+                squoosh::drawable::text::TextAlignVertical::Baseline;
+        }
+
+        log::trace!("Assign my_id: {my_id} - unique_id: {unique_id} to name: {name}");
+        map.insert(
+            my_id,
+            MeasurableView { name, drawable, style, unique_id, subtree_customization },
+        );
+    }
+
+    // Store a mapping from View unique_id to layout id so we can look it up later
+    // Please ensure that we're inserting the customization where necessary.
+    log::trace!(
+        "Adding view with name {}, ID {}, as layout ID {} to layout",
+        view.node_name(),
+        view.unique_id(),
+        my_id
+    );
+    view_to_layout.insert(view.unique_id(), my_id);
+
+    match view.drawable() {
+        Drawable::Text { .. } | Drawable::StyledText { .. } => {
+            // Store a representation of the Text view in the layout
+            // map so it can be referenced in a measurement callback.
+            add_to_map(
+                my_id,
+                view,
+                layout_to_view,
+                is_inside_baseline_row,
+                text_helper.subtree_customization(),
+            );
+
+            let native_layout = view.style().layout.clone();
+
+            // Errors are logged, but add_style always returns Ok(())
+            let _ = manager.add_style(
+                my_id,
+                parent_layout_id,
+                child_index,
+                native_layout,
+                view.node_name().to_string(),
+                true,
+                None,
+                None,
+            );
+        }
+        _ => {
+            // Add this View to the LayoutManager, but don't use the measurement
+            // function on it, as its size doesn't depend on its own content
+            // (though it may vary with the content of its children).
+            let native_layout = view.style().layout.clone();
+
+            let _ = manager.add_style(
+                my_id,
+                parent_layout_id,
+                child_index,
+                native_layout,
+                view.node_name().to_string(),
+                false,
+                None,
+                None,
+            );
+
+            let base_customizations = text_helper.base_customizations();
+            let view_customization = base_customizations.get(view.node_name());
+
+            let current_is_baseline = matches!(
+                view.style().layout.align_items,
+                squoosh::drawable::layout::AlignItems::Baseline
+            );
+            let next_baseline_context = is_inside_baseline_row || current_is_baseline;
+
+            // Visit the layouts of each of this container's children.
+            for (new_child_index, (child, child_customization)) in
+                get_customized_children(view, view_customization).enumerate()
+            {
+                // TODO(b/460154248): Optimization: Avoid recursive cloning of TextHelper.
+                // We clone here to avoid holding a mutable borrow on text_helper while
+                // iterating over children derived from it.
+                let mut child_text_helper = text_helper.clone();
+
+                // When a list item provides customization, override the global
+                // customization set.
+                if let Some(customizations) = child_customization {
+                    child_text_helper.enter_customized_subtree(customizations);
+                }
+
+                visit_layout(
+                    child,
+                    manager,
+                    id,
+                    my_id,
+                    new_child_index.try_into().unwrap(),
+                    view_to_layout,
+                    layout_to_view,
+                    &child_text_helper,
+                    next_baseline_context,
+                );
+            }
+        }
+    }
+}
 
 /// A helper to compute dynamic layouts using Design Compose LayoutManager (v0.25.0+)
 impl DynamicLayout {
@@ -93,150 +233,14 @@ impl DynamicLayout {
         // Create the LayoutManager using the measurement closure above.
         let mut layout_manager = LayoutManager::new(measure_func);
 
-        // Helper to add layouts to the manager.
-        #[allow(clippy::too_many_arguments)]
-        fn visit_layout(
-            view: &SquooshView,
-            manager: &mut LayoutManager,
-            id: &mut i32,
-            parent_layout_id: i32,
-            child_index: i32,
-            view_to_layout: &mut HashMap<u32, i32>,
-            layout_to_view: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
-            text_helper: &TextHelper,
-            is_inside_baseline_row: bool,
-        ) {
-            let my_id: i32 = *id;
-            *id += 1;
-
-            // Adds the given layout ID and the relevant data from the given View
-            // to the layout_to_view map.
-            fn add_to_map(
-                my_id: i32,
-                view: &SquooshView,
-                map: &mut Arc<Mutex<HashMap<i32, MeasurableView>>>,
-                is_inside_baseline_row: bool,
-                subtree_customization: Option<Arc<RenderCustomizations>>,
-            ) {
-                let map = &mut map.lock().expect("Failed to get access to layout map");
-                let name = view.node_name().to_string();
-                let drawable = view.drawable().clone();
-                let mut style = view.style().clone();
-                let unique_id = view.unique_id();
-
-                // Automatically promote vertical alignment style inside baseline rows
-                if is_inside_baseline_row {
-                    style.text_align_vertical =
-                        squoosh::drawable::text::TextAlignVertical::Baseline;
-                }
-
-                log::trace!("Assign my_id: {my_id} - unique_id: {unique_id} to name: {name}");
-                map.insert(
-                    my_id,
-                    MeasurableView { name, drawable, style, unique_id, subtree_customization },
-                );
-            }
-
-            // Store a mapping from View unique_id to layout id so we can look it up later
-            // Please ensure that we're inserting the customization where necessary.
-            log::trace!(
-                "Adding view with name {}, ID {}, as layout ID {} to layout",
-                view.node_name(),
-                view.unique_id(),
-                my_id
-            );
-            view_to_layout.insert(view.unique_id(), my_id);
-
-            match view.drawable() {
-                Drawable::Text { .. } | Drawable::StyledText { .. } => {
-                    // Store a representation of the Text view in the layout
-                    // map so it can be referenced in a measurement callback.
-                    add_to_map(
-                        my_id,
-                        view,
-                        layout_to_view,
-                        is_inside_baseline_row,
-                        text_helper.subtree_customization(),
-                    );
-
-                    let native_layout = view.style().layout.clone();
-
-                    // Errors are logged, but add_style always returns Ok(())
-                    let _ = manager.add_style(
-                        my_id,
-                        parent_layout_id,
-                        child_index,
-                        native_layout,
-                        view.node_name().to_string(),
-                        true,
-                        None,
-                        None,
-                    );
-                }
-                _ => {
-                    // Add this View to the LayoutManager, but don't use the measurement
-                    // function on it, as its size doesn't depend on its own content
-                    // (though it may vary with the content of its children).
-                    let native_layout = view.style().layout.clone();
-
-                    let _ = manager.add_style(
-                        my_id,
-                        parent_layout_id,
-                        child_index,
-                        native_layout,
-                        view.node_name().to_string(),
-                        false,
-                        None,
-                        None,
-                    );
-
-                    let base_customizations = text_helper.base_customizations();
-                    let view_customization = base_customizations.get(view.node_name());
-
-                    let current_is_baseline = matches!(
-                        view.style().layout.align_items,
-                        squoosh::drawable::layout::AlignItems::Baseline
-                    );
-                    let next_baseline_context = is_inside_baseline_row || current_is_baseline;
-
-                    // Visit the layouts of each of this container's children.
-                    for (new_child_index, (child, child_customization)) in
-                        get_customized_children(view, view_customization).enumerate()
-                    {
-                        // TODO(b/460154248): Optimization: Avoid recursive cloning of TextHelper.
-                        // We clone here to avoid holding a mutable borrow on text_helper while
-                        // iterating over children derived from it.
-                        let mut child_text_helper = text_helper.clone();
-
-                        // When a list item provides customization, override the global
-                        // customization set.
-                        if let Some(customizations) = child_customization {
-                            child_text_helper.enter_customized_subtree(customizations);
-                        }
-
-                        visit_layout(
-                            child,
-                            manager,
-                            id,
-                            my_id,
-                            new_child_index.try_into().unwrap(),
-                            view_to_layout,
-                            layout_to_view,
-                            &child_text_helper,
-                            next_baseline_context,
-                        );
-                    }
-                }
-            }
-        }
-
         // Start by visiting the root View.
         let timing = pass_timing::layout_starts();
         const INVALID_LAYOUT_ID: i32 = -1;
+        let mut next_layout_id = ROOT_LAYOUT_ID;
         visit_layout(
             root,
             &mut layout_manager,
-            &mut ROOT_LAYOUT_ID.clone(),
+            &mut next_layout_id,
             INVALID_LAYOUT_ID,
             INVALID_LAYOUT_ID,
             &mut view_to_layout,
@@ -268,6 +272,118 @@ impl DynamicLayout {
             layout_to_view,
             measure_helper,
             root_size: (root_width, root_height),
+            next_layout_id,
+        }
+    }
+
+    /// Follows `patch_tree`: the nodes it took out of the tree leave the layout, those it put
+    /// into `root` come in, and a node that went or came back gets its new display. What
+    /// changes is computed with the next `relayout_texts`; the layout of everything else is
+    /// kept.
+    pub(crate) fn patch(
+        &mut self,
+        root: &SquooshView,
+        patched: &PatchedNodes,
+        text_helper: &TextHelper,
+    ) {
+        for before in patched.replaced.values() {
+            for child in before.children() {
+                self.remove_subtree(child);
+            }
+        }
+        self.patch_node(root, patched, text_helper, false);
+    }
+
+    fn remove_subtree(&mut self, view: &SquooshView) {
+        if let Some(layout_id) = self.view_to_layout.remove(&view.unique_id()) {
+            self.layout_manager.remove_view(layout_id, ROOT_LAYOUT_ID, false);
+            if let Ok(mut map) = self.layout_to_view.lock() {
+                map.remove(&layout_id);
+            }
+        }
+        for child in view.children() {
+            self.remove_subtree(child);
+        }
+    }
+
+    /// Walks to the patched nodes with what `visit_layout` hands down on its way to them.
+    fn patch_node(
+        &mut self,
+        view: &SquooshView,
+        patched: &PatchedNodes,
+        text_helper: &TextHelper,
+        is_inside_baseline_row: bool,
+    ) {
+        let id = view.unique_id();
+        let Some(&layout_id) = self.view_to_layout.get(&id) else {
+            log::warn!("no layout for the patched node {id}");
+            return;
+        };
+        if patched.shown_or_gone.contains(&id) {
+            let is_text =
+                matches!(view.drawable(), Drawable::Text { .. } | Drawable::StyledText { .. });
+            // The manager has the node: only its style is set.
+            let _ = self.layout_manager.add_style(
+                layout_id,
+                -1,
+                -1,
+                view.style().layout.clone(),
+                view.node_name().to_string(),
+                is_text,
+                None,
+                None,
+            );
+        }
+        let replaced = patched.replaced.contains_key(&id);
+        let is_baseline = matches!(
+            view.style().layout.align_items,
+            squoosh::drawable::layout::AlignItems::Baseline
+        );
+        let baseline_context = is_inside_baseline_row || is_baseline;
+        let view_customization = text_helper.base_customizations().get(view.node_name());
+        for (index, (child, item)) in
+            get_customized_children(view, view_customization).enumerate()
+        {
+            if !replaced && !patched.on_path.contains(&child.unique_id()) {
+                continue;
+            }
+            let mut child_text_helper = text_helper.clone();
+            if let Some(customizations) = item {
+                child_text_helper.enter_customized_subtree(customizations);
+            }
+            if replaced {
+                visit_layout(
+                    child,
+                    &mut self.layout_manager,
+                    &mut self.next_layout_id,
+                    layout_id,
+                    index as i32,
+                    &mut self.view_to_layout,
+                    &mut self.layout_to_view,
+                    &child_text_helper,
+                    baseline_context,
+                );
+            } else {
+                self.patch_node(child, patched, &child_text_helper, baseline_context);
+            }
+        }
+    }
+
+    /// `apply_to_view` for the nodes that `patch_tree` put into `view`, and for what is in a
+    /// node that went or came back: the animation pass leaves out what is gone, and a
+    /// transition that starts when it is back starts from the bounds it had meanwhile.
+    pub(crate) fn apply_to_patched(&self, view: &mut SquooshView, patched: &PatchedNodes) {
+        if patched.shown_or_gone.contains(&view.unique_id()) {
+            self.apply_to_view(view);
+            return;
+        }
+        let replaced = patched.replaced.contains_key(&view.unique_id());
+        for child in view.children_mut() {
+            if replaced {
+                self.apply_to_view(child);
+            } else if patched.on_path.contains(&child.unique_id()) {
+                self.apply_to_patched(child, patched);
+            }
         }
     }
 

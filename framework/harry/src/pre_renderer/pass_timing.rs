@@ -16,7 +16,8 @@
 //!
 //! Off unless the process runs with `HAR_PASS_TIMING=1`. When on, one info line every
 //! `REPORT_EVERY` frames with the average and the maximum of each pass in milliseconds, and
-//! one line a frame for the `TRACED_AFTER_REBUILD` frames after the tree was built again.
+//! one line a frame for the `TRACED_AFTER_REBUILD` frames after the tree was built again or
+//! patched.
 
 use customizations::render_customizations::RenderCustomizations;
 use std::cell::Cell;
@@ -242,6 +243,30 @@ pub(crate) fn layout_done(what: &str, count: usize, start: Option<Instant>, visi
         ms(total.saturating_sub(visited)),
         ms(measured)
     );
+}
+
+thread_local! {
+    /// The frames of this thread that patched the tree they kept.
+    static TREES_PATCHED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The frame changed the kept tree in place: `lists` nodes got other items, `names` are all
+/// that changed. Counted also with timing off; with it on, the frames after it are logged as
+/// after a rebuild.
+pub(crate) fn tree_patched<'n>(names: impl Iterator<Item = &'n String>, lists: usize) {
+    TREES_PATCHED.with(|trees| trees.set(trees.get() + 1));
+    if enabled() {
+        TRACED_LEFT.store(TRACED_AFTER_REBUILD, std::sync::atomic::Ordering::Relaxed);
+        let mut names: Vec<&String> = names.collect();
+        names.sort();
+        log::info!("pre-render tree patched, {lists} lists replaced: {names:?}");
+    }
+}
+
+/// The frames of this thread that patched the tree they kept.
+#[cfg(test)]
+pub(crate) fn trees_patched() -> u32 {
+    TREES_PATCHED.with(Cell::get)
 }
 
 /// The parts of a frame as the reducer sees it, in their order.

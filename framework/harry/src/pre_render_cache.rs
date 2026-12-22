@@ -143,7 +143,16 @@ pub struct PreRenderCache {
     /// next frame takes it, works on it and puts it back; it is copied by nobody. A frame
     /// whose structural inputs changed builds a new tree and takes the running animations
     /// from this one.
+    ///
+    /// A frame in which only lists have other items or nodes went or came back keeps the tree
+    /// as well: those nodes are patched in it (`pre_renderer::patch`).
     pub tree: Option<SquooshView>,
+
+    /// The customizations `tree` has its structure from, to see what a patch has to change.
+    pub(crate) tree_customizations: Option<Arc<RenderCustomizations>>,
+
+    /// The unique id of the next node that comes into `tree`.
+    pub(crate) next_unique_id: u32,
 
     /// The computed layout from the previous frame.
     /// Reused if the resolved tree and root size match the current frame.
@@ -181,6 +190,30 @@ pub struct CustomizationHashes {
     pub display: u64,
     /// The text contents: set in the resolved tree in place and laid out again there.
     pub content: u64,
+}
+
+/// Hashes what of a list item is structural: which node it is, and `structural`, the
+/// structural hash of the customizations of what is in it.
+fn hash_item_structure(
+    item: &customizations::render_customizations::ListItem,
+    structural: u64,
+    hasher: &mut DefaultHasher,
+) {
+    item.unique_id().hash(hasher);
+    item.node_selector().hash(hasher);
+    structural.hash(hasher);
+}
+
+/// The structural hash of a list: two lists with the same one make the same nodes.
+pub(crate) fn list_structure(
+    list: &customizations::render_customizations::ListCustomization,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for item in list.items() {
+        let structural = customization_hashes(item.render_customization()).structural;
+        hash_item_structure(item, structural, &mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Calculates stable hashes for `RenderCustomizations`.
@@ -223,10 +256,8 @@ pub fn customization_hashes(customizations: &RenderCustomizations) -> Customizat
         if let Some(v) = collection.get_list_customization() {
             let mut items_display_hasher = DefaultHasher::new();
             for item in v.items() {
-                item.unique_id().hash(&mut node_structural_hasher);
-                item.node_selector().hash(&mut node_structural_hasher);
                 let item_hashes = customization_hashes(item.render_customization());
-                item_hashes.structural.hash(&mut node_structural_hasher);
+                hash_item_structure(item, item_hashes.structural, &mut node_structural_hasher);
                 item.content_descriptor().hash(&mut items_display_hasher);
                 item_hashes.display.hash(&mut items_display_hasher);
                 key.hash(&mut content_hasher);

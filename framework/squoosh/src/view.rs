@@ -207,6 +207,7 @@ impl SquooshViewBuilder {
             variable_bindings: self.variable_bindings,
             explicit_variable_modes: self.explicit_variable_modes,
             component_info: self.component_info,
+            display_when_shown: None,
         }
     }
 }
@@ -261,6 +262,8 @@ pub struct SquooshView {
     explicit_variable_modes: HashMap<String, String>,
     /// Component information if this view is a component instance.
     component_info: Option<SquooshComponentInfo>,
+    /// The layout display of the design, while a customization has the view gone (`set_gone`).
+    display_when_shown: Option<crate::drawable::layout::Display>,
 }
 
 impl SquooshView {
@@ -290,6 +293,7 @@ impl SquooshView {
             drawn_style: None,
             drawn_drawable: None,
             drawn_version: next_drawn_version(),
+            display_when_shown: None,
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -322,6 +326,7 @@ impl SquooshView {
             drawn_style: None,
             drawn_drawable: None,
             drawn_version: next_drawn_version(),
+            display_when_shown: None,
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -898,6 +903,20 @@ impl SquooshView {
     pub fn style_mut(&mut self) -> &mut Style {
         self.resolved_design_written();
         &mut self.style
+    }
+
+    /// Takes the view out of the layout, or gives it back the display its design has. The same
+    /// again changes nothing.
+    pub fn set_gone(&mut self, gone: bool) {
+        if gone && self.display_when_shown.is_none() {
+            let gone = crate::drawable::layout::Display::None;
+            let display = std::mem::replace(&mut self.style_mut().layout.display, gone);
+            self.display_when_shown = Some(display);
+        } else if !gone {
+            if let Some(display) = self.display_when_shown.take() {
+                self.style_mut().layout.display = display;
+            }
+        }
     }
 
     /// Returns the current drawable for this view.

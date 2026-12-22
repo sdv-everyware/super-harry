@@ -21,7 +21,7 @@ use customizations::{AnimationOverride, AnimationSpec, Customized};
 use harry_animation::api::UpdateRequest;
 use squoosh::drawable::bounds::Rect;
 use squoosh::view::SquooshView;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// The subtrees the animation pass leaves out because nothing in them changed, kept from frame
@@ -106,6 +106,23 @@ impl StillSubtrees {
         }
     }
 
+    /// The unique ids of the nodes of `tree` with one of `names`, and of the nodes above them.
+    pub(crate) fn nodes_to<'n>(
+        &mut self,
+        tree: &SquooshView,
+        names: impl Iterator<Item = &'n String>,
+    ) -> HashSet<u32> {
+        if self.paths.is_empty() {
+            index_paths(tree, &mut Vec::new(), &mut self.paths);
+        }
+        names.filter_map(|name| self.paths.get(name)).flatten().copied().collect()
+    }
+
+    /// Nodes of the kept tree were replaced: where the names are is found again.
+    pub(crate) fn nodes_replaced(&mut self) {
+        self.paths.clear();
+    }
+
     /// Whether the node `id`, given `parent_opacity`, can be left out with its subtree.
     fn is_still(&self, id: u32, parent_opacity: f32) -> bool {
         self.still.get(&id).is_some_and(|(opacity, _)| *opacity == parent_opacity)
@@ -161,6 +178,9 @@ impl<'a> PreRenderer<'a> {
     /// * `animate_all_changes` - If true, forces animation of all property changes, even if
     ///   the node identity hasn't changed.
     /// * `still` - The subtrees left out because nothing in them changed, see `StillSubtrees`.
+    /// * `replaced` - The nodes of a kept tree whose children were replaced, by unique id, as
+    ///   they were before: what was in them is the previous view of what is in them now.
+    #[allow(clippy::too_many_arguments)]
     pub fn animate(
         &mut self,
         view: &mut SquooshView,
@@ -169,6 +189,7 @@ impl<'a> PreRenderer<'a> {
         previous_view: Option<&mut SquooshView>,
         animate_all_changes: bool,
         still: &mut StillSubtrees,
+        replaced: &mut HashMap<u32, SquooshView>,
     ) -> UpdateRequest {
         self.animate_recursive(
             view,
@@ -180,6 +201,7 @@ impl<'a> PreRenderer<'a> {
             &None,
             &self.customizations,
             still,
+            replaced,
             false,
         )
     }
@@ -191,14 +213,21 @@ impl<'a> PreRenderer<'a> {
         view: &mut SquooshView,
         dynamic_layout: &DynamicLayout,
         parent_opacity: f32,
-        mut previous_view: Option<&mut SquooshView>,
+        previous_view: Option<&mut SquooshView>,
         animate_all_changes: bool,
         parent_animation_override: &Option<AnimationOverride>,
         inherited_spec: &Option<AnimationSpec>,
         customizations: &RenderCustomizations,
         still: &mut StillSubtrees,
+        replaced: &mut HashMap<u32, SquooshView>,
         in_list: bool,
     ) -> UpdateRequest {
+        // Only a kept tree has replaced nodes, and it has no previous view of its own.
+        let mut before = replaced.remove(&view.unique_id());
+        let mut previous_view = match before.as_mut() {
+            Some(before) => Some(before),
+            None => previous_view,
+        };
         // `customizations` is the scope of the node: the global one, or inside a list item the
         // item's own (as in generation, get_customized_children).
         let view_customization = customizations.get(view.node_name());
@@ -299,6 +328,7 @@ impl<'a> PreRenderer<'a> {
                 &spec_for_children,
                 child_customizations,
                 still,
+                replaced,
                 children_in_list,
             );
             if child_request < request {
