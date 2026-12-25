@@ -129,15 +129,12 @@ impl Scene {
                 .map_err(|e| Error::Msg(e.to_string()))?;
 
             while !context.rotate_surfaces(&self.tag).map_err(|e| Error::Msg(e.to_string()))? {
-                log::trace!("Failed to get a render surface, retrying...");
+                log::trace!("Failed to get a render surface, waiting...");
                 surface_retries += 1;
 
-                // Wait for about the duration of a frame (assuming 60fps).
-                thread::sleep(Duration::from_millis(16));
-
-                // Try to get a new surface again.
+                // For about the duration of a frame at most (assuming 60fps).
                 context
-                    .check_for_returned_surfaces(&self.tag)
+                    .wait_for_returned_surface(&self.tag, Duration::from_millis(16))
                     .map_err(|e| Error::Msg(e.to_string()))?;
             }
         }

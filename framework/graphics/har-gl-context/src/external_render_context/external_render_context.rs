@@ -29,8 +29,6 @@ use std::ffi::c_void;
 use std::sync::mpsc::channel;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
-use std::sync::mpsc::TryRecvError;
-use std::thread;
 use std::time::Duration;
 
 /// Number of surfaces to use for rendering (including surfaces shared for presentation).
@@ -132,9 +130,11 @@ pub struct ExternalScene {
     /// Surface that has been rendered as is ready for presentation.
     ready_surface: Option<SharedSurface>,
 
-    /// Receivers for surfaces that have been previously shared and are
-    /// awaiting return.
-    pending_surface_receivers: Vec<Receiver<SharedSurface>>,
+    /// Where the renderer returns the shared surfaces when it is finished with them.
+    returned_surfaces: Receiver<SharedSurface>,
+
+    /// The other end of `returned_surfaces`, which each shared surface gets a copy of.
+    return_sender: Sender<SharedSurface>,
 }
 
 /// A unique identifier for this HAR Rendering Context.
@@ -233,6 +233,7 @@ impl HarExternalRenderContext {
             )?
         };
 
+        let (return_sender, returned_surfaces) = channel();
         let scene = ExternalScene {
             width,
             height,
@@ -241,7 +242,8 @@ impl HarExternalRenderContext {
             surface_pool,
             render_surface,
             ready_surface: None,
-            pending_surface_receivers: vec![],
+            returned_surfaces,
+            return_sender,
         };
         self.scenes.insert(tag.clone(), scene);
 
@@ -309,48 +311,36 @@ impl HarExternalRenderContext {
     pub unsafe fn check_for_returned_surfaces(&mut self, tag: &str) -> Result<bool, HarGlError> {
         let scene = self.get_mut_scene_by_tag(tag)?;
 
-        // Keep track of whether any surfaces were returned and if any errors occur.
         let mut returned = false;
-        let mut error: Option<HarGlError> = None;
-
-        // Check all pending surface receivers for any returns from the renderer.
-        scene.pending_surface_receivers.retain(|receiver| {
-            match receiver.try_recv() {
-                Ok(surface) => {
-                    // A SharedSurface was returned, try to unshare it now.
-                    match scene.surface_pool.unshare_surface(surface) {
-                        Ok(()) => {
-                            // Remember that a surface was returned.
-                            returned = true;
-                        }
-                        Err(e) => {
-                            // Failed to unshare the surface.
-                            error = Some(e);
-                        }
-                    }
-                    // Remove this receiver in either case.
-                    false
-                }
-                Err(TryRecvError::Empty) => {
-                    // Retain this receiver.
-                    true
-                }
-                Err(TryRecvError::Disconnected) => {
-                    error =
-                        Some(HarGlError::new(ErrorKind::Unknown, "The Renderer has disconnected"));
-                    // Retain this receiver.
-                    true
-                }
-            }
-        });
-
-        // Return an error if one was encountered while checking for surfaces.
-        if let Some(error) = error {
-            return Err(error);
+        while let Ok(surface) = scene.returned_surfaces.try_recv() {
+            scene.surface_pool.unshare_surface(surface)?;
+            returned = true;
         }
-
-        // Otherwise, return whether a surface was returned.
         Ok(returned)
+    }
+
+    /// Waits until the renderer returns a surface, for `timeout` at most.
+    ///
+    /// Returns whether a surface was returned. The thread goes on as soon as there is one: a
+    /// sleep of a fixed time instead would cost up to a whole frame each time the renderer
+    /// still has all surfaces.
+    ///
+    /// # Safety
+    ///
+    /// This external render context must be current on the calling thread.
+    pub unsafe fn wait_for_returned_surface(
+        &mut self,
+        tag: &str,
+        timeout: Duration,
+    ) -> Result<bool, HarGlError> {
+        let scene = self.get_mut_scene_by_tag(tag)?;
+
+        // The scene has a sender of its own, so the channel is never disconnected here.
+        let Ok(surface) = scene.returned_surfaces.recv_timeout(timeout) else {
+            return Ok(false);
+        };
+        scene.surface_pool.unshare_surface(surface)?;
+        Ok(true)
     }
 
     /// Indicates whether there are surfaces available for rendering (not
@@ -427,21 +417,13 @@ impl HarExternalRenderContext {
             // SAFETY: The context is made current before calling this function, so the following
             // operation is safe.
             while unsafe { !self.rotate_surfaces(tag)? } {
-                // TODO: b/360133142 - Rather than polling, this should be done by something like
-                // a select() over the receivers, so that the thread will block until a surface
-                // is returned, and then immediately resume.  Unfortunately, select() isn't a thing
-                // in mpsc :-(
-                log::trace!("Failed to get a render surface, retrying...");
+                log::trace!("Failed to get a render surface, waiting...");
                 surface_retries += 1;
 
-                // Wait for about the duration of a frame (assuming 60fps).
-                thread::sleep(Duration::from_millis(16));
-
-                // Try to get a new surface again.
                 // SAFETY: The context is made current before calling this function, so the
                 // following operation is safe.
                 unsafe {
-                    self.check_for_returned_surfaces(tag)?;
+                    self.wait_for_returned_surface(tag, Duration::from_millis(16))?;
                 }
             }
 
@@ -486,16 +468,11 @@ impl HarExternalRenderContext {
         };
         log::trace!("Fetching current target buffer as external image.");
         if let Some(surface) = scene.ready_surface.take() {
-            // Create a channel to allow the SharedSurface to be returned when the renderer is
-            // finished with it.
-            let (surface_tx, surface_rx) = channel();
-            scene.pending_surface_receivers.push(surface_rx);
-
             // Create an ExternalImage from the SharedSurface and return it.
             return Some(SharedSurfaceExternalImage {
                 surface,
                 tag: scene.tag.clone(),
-                return_receipt: surface_tx,
+                return_receipt: scene.return_sender.clone(),
             });
         }
         None
@@ -582,6 +559,44 @@ mod tests {
 
         assert_eq!(id1, id2);
         assert_ne!(id1, id3);
+    }
+
+    #[test]
+    fn the_scene_goes_on_as_soon_as_a_surface_is_returned() {
+        const TAG: &str = "#scene";
+        let mut egl = setup();
+        let display = egl.display().as_egl_display();
+        let mut context = HarExternalRenderContext::init("test_ctx".to_string(), Some(display))
+            .expect("the tests' display has a context");
+
+        // SAFETY: `init` made the context current on this thread, the only one that uses it.
+        unsafe {
+            context.add_scene(TAG.to_string(), 16, 16).unwrap();
+            // The renderer keeps every surface but the one that is drawn to.
+            let mut kept = Vec::new();
+            while context.rotate_surfaces(TAG).unwrap() {
+                kept.push(context.present_surface(TAG).expect("the drawn surface is ready"));
+            }
+            assert_eq!(kept.len(), SURFACE_COUNT - 1);
+            assert!(!context.check_for_returned_surfaces(TAG).unwrap());
+            assert!(!context.wait_for_returned_surface(TAG, Duration::from_millis(1)).unwrap());
+
+            // It returns one from its own thread while the scene waits.
+            let image = kept.remove(0);
+            let started = std::time::Instant::now();
+            let renderer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                drop(image);
+            });
+            assert!(context.wait_for_returned_surface(TAG, Duration::from_secs(20)).unwrap());
+            assert!(started.elapsed() < Duration::from_secs(10), "it waited for the whole time");
+            renderer.join().unwrap();
+            assert!(context.rotate_surfaces(TAG).unwrap(), "the returned surface is drawn to");
+
+            // One that came back while nobody waited is found as well.
+            drop(kept);
+            assert!(context.check_for_returned_surfaces(TAG).unwrap());
+        }
     }
 
     #[test]
