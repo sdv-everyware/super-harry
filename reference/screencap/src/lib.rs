@@ -39,6 +39,7 @@
 //! [3] https://docs.kernel.org/driver-api/dma-buf.html#cpu-access-to-dma-buffer-objects
 
 use anyhow::{bail, Result};
+use std::sync::OnceLock;
 
 #[cfg(target_os = "android")]
 use anyhow::Context;
@@ -444,6 +445,8 @@ pub struct DisplayBuffer {
     roi: Option<Rect>,
     /// The ID of the DRM plane this buffer came from.
     plane_id: u32,
+    /// `channel_sums()`, once it was asked for. The pixels do not change after the capture.
+    channel_sums: OnceLock<[Vec<u64>; 4]>,
 }
 
 impl DisplayBuffer {
@@ -456,7 +459,41 @@ impl DisplayBuffer {
         roi: Option<Rect>,
         plane_id: u32,
     ) -> Self {
-        Self { data, width, height, pixel_format, roi, plane_id }
+        Self { data, width, height, pixel_format, roi, plane_id, channel_sums: OnceLock::new() }
+    }
+
+    /// For red, green, blue and alpha the sums over the rectangles from the top left corner (an
+    /// integral image): the entry `y * (width + 1) + x` has the sum over the `y` rows above and
+    /// the `x` columns to the left.
+    ///
+    /// They are computed once for a buffer, whichever of the telltales' searches asks first.
+    pub fn channel_sums(&self) -> &[Vec<u64>; 4] {
+        self.channel_sums.get_or_init(|| {
+            let bytes = match self.pixel_format {
+                DrmFourcc::Argb8888 | DrmFourcc::Xrgb8888 => [2, 1, 0, 3],
+                _ => [0, 1, 2, 3],
+            };
+            bytes.map(|byte| self.sums_of(byte))
+        })
+    }
+
+    /// The sums of one byte of each pixel.
+    fn sums_of(&self, byte: usize) -> Vec<u64> {
+        let stride = self.width + 1;
+        let mut sums = vec![0; stride * (self.height + 1)];
+        for y in 0..self.height {
+            let (above, row) = sums.split_at_mut((y + 1) * stride);
+            let above = &above[y * stride + 1..];
+            let pixels = &self.data[y * self.width * 4..(y + 1) * self.width * 4];
+            let mut in_row = 0;
+            for ((sum, above), pixel) in
+                row[1..stride].iter_mut().zip(above).zip(pixels.chunks_exact(4))
+            {
+                in_row += u64::from(pixel[byte]);
+                *sum = above + in_row;
+            }
+        }
+        sums
     }
 
     /// Returns the raw pixel data of the buffer.
@@ -848,14 +885,14 @@ impl Screencapper {
                             roi.x as usize,
                             roi.y as usize,
                         );
-                        results.push(DisplayBuffer {
+                        results.push(DisplayBuffer::new(
                             data,
-                            width: clamped_w as usize,
-                            height: clamped_h as usize,
-                            pixel_format: fb_format,
-                            roi: Some(*roi),
+                            clamped_w as usize,
+                            clamped_h as usize,
+                            fb_format,
+                            Some(*roi),
                             plane_id,
-                        });
+                        ));
                         Ok::<(), anyhow::Error>(())
                     })??;
             }
@@ -949,14 +986,14 @@ impl Screencapper {
             0,
             0,
         );
-        results.push(DisplayBuffer {
+        results.push(DisplayBuffer::new(
             data,
-            width: width as usize,
-            height: height as usize,
-            pixel_format: fb_format,
-            roi: None,
+            width as usize,
+            height as usize,
+            fb_format,
+            None,
             plane_id,
-        });
+        ));
     }
 }
 
@@ -1134,6 +1171,31 @@ pub fn screencap_device(device_path: &Path, output_directory: &Path) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A format whose bytes are red, green, blue and alpha.
+    #[cfg(target_os = "android")]
+    const RGBA: DrmFourcc = DrmFourcc::Abgr8888;
+    #[cfg(not(target_os = "android"))]
+    const RGBA: DrmFourcc = DrmFourcc::Other(0);
+
+    fn picture(pixel_format: DrmFourcc) -> DisplayBuffer {
+        // 3 x 2 pixels
+        let data = (1..=24).collect();
+        DisplayBuffer::new(data, 3, 2, pixel_format, None, 1)
+    }
+
+    #[test]
+    fn channel_sums_are_the_sums_from_the_top_left_corner() {
+        let rgba = picture(RGBA);
+        let [red, green, blue, alpha] = rgba.channel_sums();
+        // The red bytes are 1, 5, 9 and 13, 17, 21.
+        assert_eq!(red[..], [0, 0, 0, 0, 0, 1, 6, 15, 0, 14, 36, 66]);
+        assert_eq!((green[11], blue[11], alpha[11]), (72, 78, 84));
+
+        let bgra = picture(DrmFourcc::Argb8888);
+        let [b_red, b_green, b_blue, b_alpha] = bgra.channel_sums();
+        assert_eq!((b_red, b_green, b_blue, b_alpha), (blue, green, red, alpha));
+    }
 
     #[test]
     fn test_bgra_from_rgba() {

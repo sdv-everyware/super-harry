@@ -110,8 +110,6 @@ struct CvScratch {
     full_grayscale: Vec<f32>,
     watcher_grayscale: Vec<f32>,
     full_grayscale_valid: bool,
-    integral_rgba: [Vec<u64>; 4],
-    integral_rgba_valid: bool,
     integral_edges: std::collections::HashMap<u8, Vec<u32>>,
     integral_edges_valid: std::collections::HashSet<u8>,
     feature_points: Vec<har_ransac::Point>,
@@ -127,7 +125,6 @@ impl CvScratch {
     /// Clears frame-specific validation flags.
     pub fn clear(&mut self) {
         self.full_grayscale_valid = false;
-        self.integral_rgba_valid = false;
         self.integral_edges_valid.clear();
     }
 }
@@ -170,47 +167,6 @@ impl CvProcessor {
             let end = start + (roi.width as usize * 4);
             if end <= data.len() {
                 out.extend_from_slice(&data[start..end]);
-            }
-        }
-    }
-
-    fn compute_integral_rgba(
-        data: &[u8],
-        w: usize,
-        h: usize,
-        format: DrmFourcc,
-        out: &mut [Vec<u64>; 4],
-    ) {
-        let size = (w + 1) * (h + 1);
-        for vec in out.iter_mut() {
-            vec.clear();
-            vec.resize(size, 0);
-        }
-        let stride = w + 1;
-
-        for y in 0..h {
-            let mut row_r = 0u64;
-            let mut row_g = 0u64;
-            let mut row_b = 0u64;
-            let mut row_a = 0u64;
-            for x in 0..w {
-                let chunk = &data[(y * w + x) * 4..(y * w + x) * 4 + 4];
-                let (r, g, b, a) = match format {
-                    DrmFourcc::Argb8888 | DrmFourcc::Xrgb8888 => {
-                        (chunk[2], chunk[1], chunk[0], chunk[3])
-                    }
-                    _ => (chunk[0], chunk[1], chunk[2], chunk[3]),
-                };
-                row_r += r as u64;
-                row_g += g as u64;
-                row_b += b as u64;
-                row_a += a as u64;
-
-                let idx = (y + 1) * stride + (x + 1);
-                out[0][idx] = out[0][y * stride + (x + 1)] + row_r;
-                out[1][idx] = out[1][y * stride + (x + 1)] + row_g;
-                out[2][idx] = out[2][y * stride + (x + 1)] + row_b;
-                out[3][idx] = out[3][y * stride + (x + 1)] + row_a;
             }
         }
     }
@@ -326,21 +282,7 @@ impl CvProcessor {
                     filters,
                 ),
                 WatcherTask::ColorCheck { expected_rgba, tolerance } => {
-                    let int_rgba = if should_search {
-                        if !scratch.integral_rgba_valid {
-                            Self::compute_integral_rgba(
-                                data,
-                                b_width,
-                                b_height,
-                                pixel_format,
-                                &mut scratch.integral_rgba,
-                            );
-                            scratch.integral_rgba_valid = true;
-                        }
-                        Some(&scratch.integral_rgba)
-                    } else {
-                        None
-                    };
+                    let int_rgba = should_search.then(|| buffer.channel_sums());
                     Self::perform_color_check(
                         &id,
                         working_data,
