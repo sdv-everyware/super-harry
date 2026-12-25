@@ -160,6 +160,7 @@ impl State {
                 framebuffer: None,
                 guest_info: GuestInfo { state: GuestState::Disconnected, uptime: 0 },
                 last_update: Instant::now(),
+                timeout_refresh: None,
             },
             instrument_cluster: GuestInfo { state: GuestState::Disconnected, uptime: 0 },
             ego_car: Default::default(),
@@ -777,6 +778,8 @@ pub struct CameraPreviewState {
     pub guest_info: GuestInfo,
     /// The last time the state was updated.
     pub last_update: Instant,
+    /// The pending call of the presenter for the end of the heartbeat timeout.
+    pub timeout_refresh: Option<crate::state::timer::DelayedActionRequest>,
 }
 
 /// The current state of the Buggy node.

@@ -31,6 +31,7 @@ use har_platform_api::looper::HarGlDisplay;
 use har_platform_api::looper::LooperMessage;
 use harry::reducer::Actions;
 use harry_app_core::state::actions::CustomActions;
+use harry_app_core::ui::customizers::EGO_CAR_SCENE;
 use std::collections::HashMap;
 use std::sync::mpsc::channel;
 use std::sync::mpsc::Sender;
@@ -155,6 +156,41 @@ impl Scene {
     fn set_visible(&mut self, display: &DisplayId, visible: bool) {
         self.is_visible.insert(*display, visible);
     }
+
+    fn is_on_screen(&self) -> bool {
+        self.is_visible.values().any(|visible| *visible)
+    }
+}
+
+/// Follows a scene that came on a display or left it, and tells the reducer about the ego car: it
+/// asks for the frames of the car's scene only while that is on the screen.
+fn set_scene_visible(
+    scenes: &mut [Scene],
+    actions_tx: &Sender<Actions<CustomActions>>,
+    tag: &str,
+    display: &DisplayId,
+    visible: bool,
+    (width, height): (u32, u32),
+) {
+    log::info!("External renderer scene '{}' display: {}, visible: {}", tag, display, visible);
+
+    // If the incoming visibility corresponds to the tag we run we must handle the surface
+    // readiness for that context.
+    for scene in scenes.iter_mut().filter(|scene| scene.tag == tag) {
+        let was_on_screen = scene.is_on_screen();
+        scene.set_visible(display, visible);
+        if visible {
+            scene.viewport_width = width;
+            scene.viewport_height = height;
+        }
+        let on_screen = scene.is_on_screen();
+        if tag == EGO_CAR_SCENE && on_screen != was_on_screen {
+            let action = Actions::CustomAction(CustomActions::EgoCarOnScreen(on_screen));
+            if let Err(e) = actions_tx.send(action) {
+                log::error!("Failed to tell the reducer that the ego car is visible: {:?}", e);
+            }
+        }
+    }
 }
 
 /// Start an offscreen rendering process with a dedicated GL context.
@@ -273,22 +309,14 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
                             width,
                             height,
                         )) => {
-                            log::info!(
-                                "External renderer scene '{}' display: {}, visible: {}",
-                                tag,
-                                display,
+                            set_scene_visible(
+                                &mut scenes,
+                                &actions_tx,
+                                &tag,
+                                &display,
                                 visible,
+                                (width, height),
                             );
-
-                            // If the incoming visibility corresponds to the tag we run we
-                            // must handle the surface readiness for that context.
-                            scenes.iter_mut().filter(|s| s.tag == tag).for_each(|s| {
-                                s.set_visible(&display, visible);
-                                if visible {
-                                    s.viewport_width = width;
-                                    s.viewport_height = height;
-                                }
-                            });
                         }
                         Err(e) => {
                             log::error!("Failed to receive sync message: {:?}", e);
@@ -307,7 +335,7 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
                 scene.set_frame_token(performance_token);
                 scene.content.animate();
 
-                if scene.is_visible.values().any(|v| v == &true) {
+                if scene.is_on_screen() {
                     // SAFETY: The GL context associated with `offscreen_render_context`
                     // is always current on this thread.
                     let make_current_result =
@@ -363,22 +391,14 @@ pub unsafe fn start<PerformanceMonitor: 'static + HarPerformanceMonitor>(
                         width,
                         height,
                     )) => {
-                        // Continue to update scene visibility
-                        log::info!(
-                            "External renderer scene '{}' display: {}, visible: {}",
-                            tag,
-                            display,
-                            visible
+                        set_scene_visible(
+                            &mut scenes,
+                            &actions_tx,
+                            &tag,
+                            &display,
+                            visible,
+                            (width, height),
                         );
-
-                        // Update the is_visible flag for the scene that matches the tag.
-                        scenes.iter_mut().filter(|s| s.tag == tag).for_each(|s| {
-                            s.set_visible(&display, visible);
-                            if visible {
-                                s.viewport_width = width;
-                                s.viewport_height = height;
-                            }
-                        });
                     }
                     Ok(ExternalRendererMessage::RenderStart) => {
                         has_pending_render_start = true;

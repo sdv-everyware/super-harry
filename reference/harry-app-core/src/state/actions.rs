@@ -137,6 +137,8 @@ pub enum CustomActions {
     ChangeThemeMode(String),
     /// Toggles the visibility of the on-screen debug overlay menu.
     ToggleDebugMenu,
+    /// The scene of the ego car came on a display or left the last one.
+    EgoCarOnScreen(bool),
     /// Directly changes the simulated vehicle speed value.
     ChangeSpeed(f32),
     /// Directly changes a component layout variant.
@@ -515,9 +517,7 @@ impl StateAction<State, CustomSideEffects> for CommunicationData<AndroidData> {
                                     let elapsed = state.camera_preview.last_update.elapsed();
                                     if elapsed >= CAMERA_HEARTBEAT_TIMEOUT {
                                         // A timer expired.
-                                        state.camera_preview.last_update = Instant::now();
-                                        state.camera_preview.guest_info.state =
-                                            GuestState::Disconnected;
+                                        camera_disconnected(state);
                                     }
                                 }
                             }
@@ -655,11 +655,24 @@ impl StateAction<State, CustomSideEffects> for CommunicationData<AndroidData> {
         // receive any heartbeat message during last 100ms.
         if let GuestState::Running(_) = state.camera_preview.guest_info.state {
             if state.camera_preview.last_update.elapsed() >= CAMERA_HEARTBEAT_TIMEOUT {
-                state.camera_preview.guest_info.state = GuestState::Disconnected;
-                state.camera_preview.last_update = Instant::now();
+                camera_disconnected(state);
             }
         }
     }
+}
+
+/// Marks the guest camera as disconnected.
+///
+/// The presenter shows our own camera when that has lasted for the timeout, so it is called again
+/// then: no other frame may come by itself.
+fn camera_disconnected(state: &mut State) {
+    state.camera_preview.guest_info.state = GuestState::Disconnected;
+    state.camera_preview.last_update = Instant::now();
+    state.camera_preview.timeout_refresh = Some(
+        state
+            .timer
+            .send_action_delayed(|| harry::reducer::Actions::Refresh, CAMERA_HEARTBEAT_TIMEOUT),
+    );
 }
 
 impl StateAction<CameraPreviewState, CustomSideEffects> for FrameBufferEventDesc {
@@ -830,6 +843,9 @@ impl StateAction<State, CustomSideEffects> for CustomActions {
                 if let Some(var_mode) = HarryVariableMode::from_string(mode) {
                     state.settings.variable_mode = var_mode;
                 }
+            }
+            CustomActions::EgoCarOnScreen(on_screen) => {
+                state.ego_car.on_screen = *on_screen;
             }
             CustomActions::ChangeSpeed(speed) => {
                 state.vehicle.speed = *speed;
@@ -1394,6 +1410,21 @@ mod tests {
     use std::sync::{Arc, RwLock};
     use std::time::{SystemTime, UNIX_EPOCH};
     use task_scheduler::TaskScheduler;
+
+    #[test]
+    fn the_presenter_is_called_when_the_timeout_of_a_lost_camera_is_over() {
+        let (tx, rx) = channel();
+        let mut state = State::empty_state(
+            DelayedActions::new(TaskScheduler::default(), tx),
+            crate::test_log::TestLog::default(),
+        );
+        super::camera_disconnected(&mut state);
+        let since = state.camera_preview.last_update;
+
+        let action = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(matches!(action, harry::reducer::Actions::Refresh));
+        assert!(since.elapsed() >= super::CAMERA_HEARTBEAT_TIMEOUT);
+    }
 
     #[test]
     fn updates_vehicle_state() {

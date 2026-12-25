@@ -224,16 +224,39 @@ impl From<TextContentInt> for CustomizerOutput {
     }
 }
 
+/// What the scene of the ego car needs of the frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EgoCarScene {
+    /// The scene is not on a display.
+    #[default]
+    Hidden,
+    /// The car stands: only what moves in the scene by itself (the camera after a change of the
+    /// gear, a door) needs frames.
+    Standing,
+    /// The car drives: the road moves under it with every frame.
+    Driving,
+}
+
+/// The name of the scene in the design and at its renderer.
+pub const EGO_CAR_SCENE: &str = "#cluster/ego-car";
+
 /// Customizer for applying externally rendered image data to the cluster display placeholder.
+///
+/// The external renderer draws a picture for each frame, so the frames asked for here are the
+/// pace of the scene. While the car drives this is the pace of the display.
 #[derive(Clone, Debug, Default)]
 pub struct EgoCarCustomizer {}
 
-impl Customizer<bool> for EgoCarCustomizer {
-    fn format(&mut self, _value: bool) -> CustomizerOutput {
-        CustomizerOutput::new_update_in(
-            RenderCustomization::ExternalImage(ExternalImageContent::new("#cluster/ego-car")),
-            Duration::from_millis(33),
-        )
+impl Customizer<EgoCarScene> for EgoCarCustomizer {
+    fn format(&mut self, scene: EgoCarScene) -> CustomizerOutput {
+        let image = RenderCustomization::ExternalImage(ExternalImageContent::new(EGO_CAR_SCENE));
+        match scene {
+            EgoCarScene::Hidden => CustomizerOutput::new_finished(image),
+            EgoCarScene::Standing => {
+                CustomizerOutput::new_update_in(image, Duration::from_millis(33))
+            }
+            EgoCarScene::Driving => CustomizerOutput::new_update_next_frame(image),
+        }
     }
 }
 
