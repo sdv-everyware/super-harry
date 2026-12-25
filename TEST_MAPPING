@@ -183,6 +183,9 @@
       "name": "har_safety_monitor_test"
     },
     {
+      "name": "har_log_tests"
+    },
+    {
       "name": "har_screencap_test"
     },
     {
