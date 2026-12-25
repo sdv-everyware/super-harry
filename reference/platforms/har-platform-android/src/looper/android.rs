@@ -252,10 +252,12 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
             let external_image: Arc<dyn ExternalImage> = external_image.into();
             for id in display_ids {
                 let Some(display_context) = self.display_contexts.get_mut(id) else {
-                    log::error!(
-                        "Failed to render external image '{}', display context {} not found",
-                        external_image.tag(),
-                        id
+                    // Not an error: a renderer registers for the displays it can serve, and
+                    // the registration has said which of them the device does not have.
+                    log::debug!(
+                        "No display {} for the external image '{}'",
+                        id,
+                        external_image.tag()
                     );
                     continue;
                 };
@@ -300,6 +302,7 @@ unsafe impl<FactoryType: RendererHelper> Looper<FactoryType> for LooperImpl<Fact
                 };
                 display_context.external_renderers.insert(context_id.clone(), renderer);
             }
+            // All of them: a display can be added later (AddDisplay).
             self.external_context_to_display_ids.insert(context_id, displays.clone());
         } else if let LooperMessage::RegisterExternalScene(context_id, tag) = message {
             let Some(display_ids) = self.external_context_to_display_ids.get(&context_id) else {
