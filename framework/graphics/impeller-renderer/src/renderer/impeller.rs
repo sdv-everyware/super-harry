@@ -108,6 +108,9 @@ pub struct ImpellerRenderer {
     /// drawn as transparent holes. A change of the set drops the kept pictures, so that the
     /// ones with such an image are recorded again, with the hole or with the image.
     holes: HashSet<String>,
+    /// The images whose texture was updated in place, such as a camera preview. A picture
+    /// that draws one gets no raster.
+    live_images: HashSet<String>,
 }
 
 /// A picture kept from frame to frame: what was recorded for it, and its raster once it was
@@ -265,6 +268,7 @@ impl Default for ImpellerRenderer {
             screenshot: None,
             debug_actions: DebugActions::default(),
             holes: HashSet::new(),
+            live_images: HashSet::new(),
         }
     }
 }
@@ -530,6 +534,7 @@ impl ImpellerRenderer {
             screenshot: None,
             debug_actions: DebugActions::new(),
             holes: HashSet::new(),
+            live_images: HashSet::new(),
         };
         Ok(impeller)
     }
@@ -1011,7 +1016,7 @@ impl Renderer for ImpellerRenderer {
                     count_drawn_picture(id, how, entries.len());
                     let kept = KeptPicture {
                         list: recorded,
-                        bounds: raster_bounds(entries),
+                        bounds: raster_bounds(entries, &self.live_images),
                         hits: Cell::new(0),
                         raster: RefCell::new(None),
                         last_drawn: Cell::new(frame),
@@ -1579,6 +1584,11 @@ impl Renderer for ImpellerRenderer {
                                 }
                                 // Mark it non-dirty to avoid loading it again.
                                 self.resources.mark_clean(name.to_image_key().as_str());
+                                // The first update of an image drops the pictures: one of
+                                // them may hold a raster of its old pixels.
+                                if self.live_images.insert(name.to_image_key()) {
+                                    self.pictures.clear();
+                                }
                                 continue;
                             }
                         }

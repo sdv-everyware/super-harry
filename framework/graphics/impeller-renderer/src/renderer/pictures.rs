@@ -242,7 +242,7 @@ fn ink_outset(style: &Style) -> f32 {
 /// - an external image is in it, which changes without the display list;
 /// - a transform in it has a perspective, so that no rect on the plane holds what it draws;
 /// - it draws nothing.
-pub fn raster_bounds(entries: &[DisplayListEntry]) -> Option<Rect> {
+pub fn raster_bounds(entries: &[DisplayListEntry], live_images: &HashSet<String>) -> Option<Rect> {
     // The transforms of the open nodes, each with the ones around it applied.
     let mut transforms = vec![Transform::identity()];
     // left, top, right, bottom
@@ -267,6 +267,10 @@ pub fn raster_bounds(entries: &[DisplayListEntry]) -> Option<Rect> {
                 continue;
             }
             DisplayListAppearance::ExternalImage { .. } => return None,
+            // The pixels change in place: a raster would keep showing old ones.
+            DisplayListAppearance::Image { name, .. } if live_images.contains(&name.to_image_key()) => {
+                return None
+            }
             DisplayListAppearance::Rect { rect, style }
             | DisplayListAppearance::RoundedRect { rect, style, .. } => (*rect, ink_outset(style)),
             DisplayListAppearance::Text { area, style, .. }
@@ -764,6 +768,7 @@ impl PictureWalk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use har_types::resources::ResourceToken;
     use squoosh::drawable::style::ShadowStyle;
     use std::sync::Arc;
 
@@ -805,7 +810,7 @@ mod tests {
             rect_with(Style::default()),
             pop(),
         ];
-        let (left, top, right, bottom) = edges(raster_bounds(&list)).unwrap();
+        let (left, top, right, bottom) = edges(raster_bounds(&list, &HashSet::new())).unwrap();
         assert!(left <= -RASTER_MARGIN && top <= -RASTER_MARGIN, "{left} {top}");
         assert!(right >= 400.0 + RASTER_MARGIN && bottom >= 90.0 + RASTER_MARGIN, "{right} {bottom}");
         assert!(right < 410.0 && bottom < 100.0, "no larger than needed: {right} {bottom}");
@@ -813,7 +818,7 @@ mod tests {
 
     #[test]
     fn test_raster_bounds_hold_a_shadow_and_a_stroke() {
-        let plain = edges(raster_bounds(&[rect_with(Style::default())])).unwrap();
+        let plain = edges(raster_bounds(&[rect_with(Style::default())], &HashSet::new())).unwrap();
         let shadow = ShadowStyle {
             blur_radius: 8.0,
             spread_radius: 2.0,
@@ -822,7 +827,7 @@ mod tests {
             offset_y: 6.0,
         };
         let style = Style { box_shadow: vec![BoxShadow::Outset(shadow)], ..Default::default() };
-        let with_shadow = edges(raster_bounds(&[rect_with(style)])).unwrap();
+        let with_shadow = edges(raster_bounds(&[rect_with(style)], &HashSet::new())).unwrap();
         assert!(with_shadow.3 >= plain.3 + 6.0 + 2.0 + 8.0, "{with_shadow:?} {plain:?}");
         assert!(with_shadow.0 <= plain.0 - 8.0, "the blur reaches every side: {with_shadow:?}");
 
@@ -831,16 +836,27 @@ mod tests {
             ..Default::default()
         };
         let style = Style { stroke, ..Default::default() };
-        let with_stroke = edges(raster_bounds(&[rect_with(style)])).unwrap();
+        let with_stroke = edges(raster_bounds(&[rect_with(style)], &HashSet::new())).unwrap();
         assert!(with_stroke.0 <= plain.0 - 4.0 && with_stroke.2 >= plain.2 + 4.0, "{with_stroke:?}");
     }
 
     #[test]
     fn test_raster_bounds_hold_a_rotated_shape() {
         let list = [push(Transform::make_rotate_z(std::f32::consts::FRAC_PI_2)), rect_with(Style::default()), pop()];
-        let (left, top, right, bottom) = edges(raster_bounds(&list)).unwrap();
+        let (left, top, right, bottom) = edges(raster_bounds(&list, &HashSet::new())).unwrap();
         assert!(right - left >= 40.0 && bottom - top >= 100.0, "100 by 40 turned: {left} {top} {right} {bottom}");
         assert!(right - left < 60.0, "{left} {right}");
+    }
+
+    #[test]
+    fn test_no_raster_for_an_image_updated_in_place() {
+        let name = ResourceToken::new(1, 1);
+        let image = DisplayListAppearance::Image { name, width: 100, height: 40, fill: false, opacity: 1.0 };
+        let list = [sized(image, 100.0, 40.0)];
+        assert!(raster_bounds(&list, &HashSet::new()).is_some(), "a still image is rastered");
+        let other = HashSet::from([ResourceToken::new(2, 1).to_image_key()]);
+        assert!(raster_bounds(&list, &other).is_some());
+        assert_eq!(raster_bounds(&list, &HashSet::from([name.to_image_key()])), None);
     }
 
     #[test]
@@ -850,13 +866,13 @@ mod tests {
             100.0,
             40.0,
         );
-        assert_eq!(raster_bounds(&[rect_with(Style::default()), camera]), None);
+        assert_eq!(raster_bounds(&[rect_with(Style::default()), camera], &HashSet::new()), None);
 
         let mut perspective = Transform::identity();
         perspective.m14 = 0.001;
-        assert_eq!(raster_bounds(&[push(perspective), rect_with(Style::default()), pop()]), None);
+        assert_eq!(raster_bounds(&[push(perspective), rect_with(Style::default()), pop()], &HashSet::new()), None);
 
-        assert_eq!(raster_bounds(&[push(Transform::identity()), pop()]), None);
+        assert_eq!(raster_bounds(&[push(Transform::identity()), pop()], &HashSet::new()), None);
     }
 
     #[test]
