@@ -16,6 +16,87 @@ use squoosh::view::SquooshView;
 /// to typographic baselines.
 pub type BaselineCache = Arc<Mutex<HashMap<u32, f32>>>;
 
+/// The texts the layout helper measured, kept from frame to frame, see `MeasuredTexts`.
+pub type MeasuredTextCache = Arc<Mutex<MeasuredTexts>>;
+
+/// What the layout helper measured for a text: its content, its style and the area it was
+/// given say what comes out, so the same three are not measured twice.
+///
+/// A layout of the whole tree asks for every text of the screen, most of them more than
+/// once, and a tree that is built again asks for all of them again although nearly all say
+/// what they said. Measuring is the layout's main cost: a text costs a paragraph of the
+/// text engine.
+///
+/// Fonts loaded later change what a text measures: the helper's font generation is part of
+/// what is kept, and another generation starts anew.
+#[derive(Default)]
+pub struct MeasuredTexts {
+    generation: u64,
+    /// By content: the styles and areas it was measured with.
+    texts: HashMap<String, Vec<MeasuredText>>,
+    kept: usize,
+}
+
+struct MeasuredText {
+    style: Arc<squoosh::drawable::style::Style>,
+    area: [u32; 4],
+    measurement: har_platform_api::looper::TextMeasurement,
+}
+
+impl MeasuredTexts {
+    /// More than a screen has, with what a clock and a scrolled list add over time. Reached,
+    /// everything goes: the texts of the screen are measured once more.
+    const KEPT_AT_MOST: usize = 4096;
+
+    fn area_bits(area: &squoosh::drawable::bounds::Rect) -> [u32; 4] {
+        [area.x.to_bits(), area.y.to_bits(), area.width.to_bits(), area.height.to_bits()]
+    }
+
+    /// What `text` measured with `style` in `area` under the fonts of `generation`, if it
+    /// was measured.
+    pub(crate) fn get(
+        &mut self,
+        generation: u64,
+        text: &str,
+        style: &Arc<squoosh::drawable::style::Style>,
+        area: &squoosh::drawable::bounds::Rect,
+    ) -> Option<har_platform_api::looper::TextMeasurement> {
+        if self.generation != generation {
+            self.texts.clear();
+            self.kept = 0;
+            self.generation = generation;
+            return None;
+        }
+        let area = Self::area_bits(area);
+        self.texts.get(text)?.iter().find_map(|kept| {
+            (kept.area == area && (Arc::ptr_eq(&kept.style, style) || *kept.style == **style))
+                .then_some(kept.measurement)
+        })
+    }
+
+    /// Keeps what `text` measured with `style` in `area` under the fonts of `generation`.
+    pub(crate) fn keep(
+        &mut self,
+        generation: u64,
+        text: &str,
+        style: &Arc<squoosh::drawable::style::Style>,
+        area: &squoosh::drawable::bounds::Rect,
+        measurement: har_platform_api::looper::TextMeasurement,
+    ) {
+        if self.generation != generation || self.kept >= Self::KEPT_AT_MOST {
+            self.texts.clear();
+            self.kept = 0;
+            self.generation = generation;
+        }
+        self.texts.entry(text.to_string()).or_default().push(MeasuredText {
+            style: style.clone(),
+            area: Self::area_bits(area),
+            measurement,
+        });
+        self.kept += 1;
+    }
+}
+
 /// A cache that persists state between frames to optimize the rendering pipeline.
 ///
 /// # Purpose
@@ -62,7 +143,16 @@ pub struct PreRenderCache {
     /// next frame takes it, works on it and puts it back; it is copied by nobody. A frame
     /// whose structural inputs changed builds a new tree and takes the running animations
     /// from this one.
+    ///
+    /// A frame in which only lists have other items or nodes went or came back keeps the tree
+    /// as well: those nodes are patched in it (`pre_renderer::patch`).
     pub tree: Option<SquooshView>,
+
+    /// The customizations `tree` has its structure from, to see what a patch has to change.
+    pub(crate) tree_customizations: Option<Arc<RenderCustomizations>>,
+
+    /// The unique id of the next node that comes into `tree`.
+    pub(crate) next_unique_id: u32,
 
     /// The computed layout from the previous frame.
     /// Reused if the resolved tree and root size match the current frame.
@@ -77,9 +167,17 @@ pub struct PreRenderCache {
     /// The ID of the root node requested in the last frame.
     pub last_root_node_id: String,
 
+    /// The subtrees of `tree` the animation pass leaves out while nothing in them changes.
+    pub(crate) still_subtrees: crate::pre_renderer::StillSubtrees,
+    /// The entries of the still subtrees, which the display list pass copies instead of
+    /// making them again.
+    pub(crate) kept_entries: crate::pre_renderer::KeptEntries,
+
     /// A persistent cache mapping text view unique IDs to typographic baseline offsets
     /// across frames.
     pub baseline_cache: BaselineCache,
+    /// What the layout helper measured for the texts, across frames and across trees.
+    pub measured_texts: MeasuredTextCache,
 }
 
 
@@ -92,6 +190,30 @@ pub struct CustomizationHashes {
     pub display: u64,
     /// The text contents: set in the resolved tree in place and laid out again there.
     pub content: u64,
+}
+
+/// Hashes what of a list item is structural: which node it is, and `structural`, the
+/// structural hash of the customizations of what is in it.
+fn hash_item_structure(
+    item: &customizations::render_customizations::ListItem,
+    structural: u64,
+    hasher: &mut DefaultHasher,
+) {
+    item.unique_id().hash(hasher);
+    item.node_selector().hash(hasher);
+    structural.hash(hasher);
+}
+
+/// The structural hash of a list: two lists with the same one make the same nodes.
+pub(crate) fn list_structure(
+    list: &customizations::render_customizations::ListCustomization,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for item in list.items() {
+        let structural = customization_hashes(item.render_customization()).structural;
+        hash_item_structure(item, structural, &mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Calculates stable hashes for `RenderCustomizations`.
@@ -134,10 +256,8 @@ pub fn customization_hashes(customizations: &RenderCustomizations) -> Customizat
         if let Some(v) = collection.get_list_customization() {
             let mut items_display_hasher = DefaultHasher::new();
             for item in v.items() {
-                item.unique_id().hash(&mut node_structural_hasher);
-                item.node_selector().hash(&mut node_structural_hasher);
                 let item_hashes = customization_hashes(item.render_customization());
-                item_hashes.structural.hash(&mut node_structural_hasher);
+                hash_item_structure(item, item_hashes.structural, &mut node_structural_hasher);
                 item.content_descriptor().hash(&mut items_display_hasher);
                 item_hashes.display.hash(&mut items_display_hasher);
                 key.hash(&mut content_hasher);
@@ -603,5 +723,63 @@ mod tests {
         let (_, disp1) = compute_customization_hashes(&c1);
         let (_, disp2) = compute_customization_hashes(&c2);
         assert_ne!(disp1, disp2, "Debug outline color change should affect display hash");
+    }
+}
+
+#[cfg(test)]
+mod measured_texts_tests {
+    use super::*;
+    use har_platform_api::looper::TextMeasurement;
+    use squoosh::drawable::bounds::{Rect, Size};
+    use squoosh::drawable::style::Style;
+
+    fn measurement(width: f32) -> TextMeasurement {
+        TextMeasurement { size: Size::new(width, 20.0), baseline: 15.0 }
+    }
+
+    #[test]
+    fn a_text_is_kept_for_its_content_its_style_and_its_area() {
+        let mut measured = MeasuredTexts::default();
+        let style = Arc::new(Style::default());
+        let area = Rect::new(0.0, 0.0, 200.0, 40.0);
+        measured.keep(0, "Kitchen", &style, &area, measurement(70.0));
+
+        // The same three, also with a style that is another copy of the same values.
+        assert_eq!(measured.get(0, "Kitchen", &style, &area), Some(measurement(70.0)));
+        let copy = Arc::new(Style::default());
+        assert_eq!(measured.get(0, "Kitchen", &copy, &area), Some(measurement(70.0)));
+
+        // Another content, another style, another area: each is measured.
+        assert_eq!(measured.get(0, "Bedroom", &style, &area), None);
+        let faint = Arc::new(Style { opacity: 0.5, ..Style::default() });
+        assert_eq!(measured.get(0, "Kitchen", &faint, &area), None);
+        let narrow = Rect::new(0.0, 0.0, 50.0, 40.0);
+        assert_eq!(measured.get(0, "Kitchen", &style, &narrow), None);
+    }
+
+    #[test]
+    fn other_fonts_measure_every_text_again() {
+        let mut measured = MeasuredTexts::default();
+        let style = Arc::new(Style::default());
+        let area = Rect::new(0.0, 0.0, 200.0, 40.0);
+        measured.keep(0, "Kitchen", &style, &area, measurement(70.0));
+
+        assert_eq!(measured.get(1, "Kitchen", &style, &area), None, "fonts were loaded since");
+        measured.keep(1, "Kitchen", &style, &area, measurement(90.0));
+        assert_eq!(measured.get(1, "Kitchen", &style, &area), Some(measurement(90.0)));
+    }
+
+    #[test]
+    fn what_is_kept_has_an_end() {
+        let mut measured = MeasuredTexts::default();
+        let style = Arc::new(Style::default());
+        let area = Rect::new(0.0, 0.0, 200.0, 40.0);
+        for second in 0..=MeasuredTexts::KEPT_AT_MOST {
+            measured.keep(0, &second.to_string(), &style, &area, measurement(10.0));
+        }
+        assert_eq!(measured.kept, 1, "full, it starts anew with the text that came");
+        assert_eq!(measured.get(0, "0", &style, &area), None);
+        let last = MeasuredTexts::KEPT_AT_MOST.to_string();
+        assert_eq!(measured.get(0, &last, &style, &area), Some(measurement(10.0)));
     }
 }

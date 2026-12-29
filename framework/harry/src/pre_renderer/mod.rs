@@ -17,12 +17,15 @@
 #[cfg(test)]
 pub(crate) mod alloc_count;
 mod animation;
+pub(crate) use animation::StillSubtrees;
+pub(crate) use generation::KeptEntries;
 mod generation;
 pub(crate) use generation::BumpExt;
 pub(crate) mod layout;
 mod meters;
 mod overrides;
-mod pass_timing;
+pub(crate) mod pass_timing;
+mod patch;
 #[cfg(test)]
 mod test_utils;
 
@@ -32,6 +35,7 @@ use crate::pre_render_cache::{
     customization_hashes, hash_local_variable_collection, BaselineCache, PreRenderCache,
 };
 use crate::pre_renderer::layout::DynamicLayout;
+use crate::pre_renderer::patch::StructureChange;
 use crate::text_helper::TextHelper;
 use customizations::render_customizations::RenderCustomizations;
 use customizations::{AnimationSpec, UpdatePolicy};
@@ -141,6 +145,9 @@ impl<'a> PreRenderer<'a> {
         allocator_capacity: usize,
     ) -> Result<(DisplayList<'bump>, UpdatePolicy), rustutils::bump::AllocError> {
         let mut timer = pass_timing::FrameTimer::start();
+        // What a text measured stays with the cache: a tree built again, and a layout
+        // computed again, measure only the texts that are new.
+        self.text_helper.keep_measured_texts(pre_render_cache.measured_texts.clone());
         let mut squoosh_view;
         let hashes = customization_hashes(&self.customizations);
         let (current_structural_layout_hash, current_display_hash) =
@@ -157,12 +164,25 @@ impl<'a> PreRenderer<'a> {
         // NodeQuery::name(id).encode() returns the string key used in the repository.
         let current_root_key = NodeQuery::name(root_node_name).encode();
 
-        let reuse_resolved_tree = pre_render_cache.tree.is_some()
-            && pre_render_cache.last_structural_layout_hash == current_structural_layout_hash
+        let same_design = pre_render_cache.tree.is_some()
             && pre_render_cache.last_tokens == *design_tokens_and_variables
             && pre_render_cache.last_local_variable_collection_hash
                 == current_local_variable_collection_hash
             && pre_render_cache.last_root_node_id == current_root_key;
+        let same_structure =
+            pre_render_cache.last_structural_layout_hash == current_structural_layout_hash;
+
+        // Another structure that differs in a few nodes only: they are changed in the tree.
+        // The ids of the nodes that come in only grow, until a tree is built again.
+        const PATCH_UP_TO_UID: u32 = i32::MAX as u32 / 2;
+        let structure_change = pre_render_cache
+            .tree_customizations
+            .as_ref()
+            .filter(|_| same_design && !same_structure)
+            .filter(|_| pre_render_cache.next_unique_id < PATCH_UP_TO_UID)
+            .and_then(|was| StructureChange::between(was, &self.customizations));
+        let reuse_resolved_tree = same_design && (same_structure || structure_change.is_some());
+        let mut patched = None;
 
         // Texts whose content changed since the tree was built: set in place below and laid
         // out again where they are, the tree and the rest of the layout are kept.
@@ -176,7 +196,25 @@ impl<'a> PreRenderer<'a> {
             // itself, no copy: a frame writes only its drawn state (layout params, drawn
             // style, animations), the resolved design and texts stay.
             squoosh_view = pre_render_cache.tree.take().unwrap();
-            if pre_render_cache.last_content_hash != hashes.content {
+            if let Some(change) = &structure_change {
+                log::trace!("*** Structure changed in a few nodes: patching the tree ***");
+                let still = &mut pre_render_cache.still_subtrees;
+                let on_path = still.nodes_to(&squoosh_view, change.names());
+                still.nodes_replaced();
+                let nodes = self.patch_tree(
+                    &mut squoosh_view,
+                    change,
+                    on_path,
+                    &mut pre_render_cache.next_unique_id,
+                    design_tokens_and_variables,
+                );
+                pass_timing::tree_patched(change.names(), nodes.replaced.len());
+                patched = Some(nodes);
+                pre_render_cache.last_structural_layout_hash = current_structural_layout_hash;
+                pre_render_cache.tree_customizations = Some(self.customizations.clone());
+            }
+            // Items that came in have the texts of the design until theirs are set.
+            if patched.is_some() || pre_render_cache.last_content_hash != hashes.content {
                 log::trace!("*** Texts changed: set in place ***");
                 changed_texts = overrides::set_texts(&mut squoosh_view, &self.customizations);
                 pre_render_cache.last_content_hash = hashes.content;
@@ -227,7 +265,13 @@ impl<'a> PreRenderer<'a> {
             )
             .expect("Error resolving variables in document");
 
+            // The texts of list items, which the overrides do not set: left for the next frame
+            // whose texts change, it had all of them to lay out again.
+            overrides::set_texts(&mut squoosh_view, &self.customizations);
+
             // Update the cache.
+            pre_render_cache.next_unique_id = start_uid;
+            pre_render_cache.tree_customizations = Some(self.customizations.clone());
             previous_tree = pre_render_cache.tree.take();
             pre_render_cache.last_structural_layout_hash = current_structural_layout_hash;
             pre_render_cache.last_content_hash = hashes.content;
@@ -256,7 +300,7 @@ impl<'a> PreRenderer<'a> {
             && (pre_render_cache.last_root_width - root_width).abs() < f32::EPSILON
             && (pre_render_cache.last_root_height - root_height).abs() < f32::EPSILON;
 
-        let texts_relaid = reuse_layout && !changed_texts.is_empty();
+        let texts_relaid = reuse_layout && (!changed_texts.is_empty() || patched.is_some());
         let mut layout_is_new = false;
         let dynamic_layout = if texts_relaid {
             log::trace!("*** Cache Hit: Laying the changed texts out again ***");
@@ -264,6 +308,9 @@ impl<'a> PreRenderer<'a> {
             let layout = pre_render_cache.cached_layout.as_mut().unwrap();
             match Arc::get_mut(layout) {
                 Some(layout) => {
+                    if let Some(patched) = &patched {
+                        layout.patch(&squoosh_view, patched, &self.text_helper);
+                    }
                     layout.relayout_texts(&changed_texts, &self.text_helper);
                     pre_render_cache.cached_layout.as_ref().unwrap()
                 }
@@ -295,19 +342,31 @@ impl<'a> PreRenderer<'a> {
         // is not drawn gets them in the frame that shows it.
         if layout_is_new {
             dynamic_layout.apply_to_view(&mut squoosh_view);
+        } else if let Some(patched) = &patched {
+            dynamic_layout.apply_to_patched(&mut squoosh_view, patched);
         }
         timer.mark(pass_timing::Pass::Layout);
 
         // PASS 4: Animate.
         log::trace!("*** Animate ***");
+        // Subtrees in which nothing changed are left out while the tree and its layout are
+        // kept. A text laid out again can move what is around it: then every node is walked.
+        let mut still = std::mem::take(&mut pre_render_cache.still_subtrees);
+        let layout_kept = !layout_is_new && !texts_relaid;
+        still.begin_frame(&squoosh_view, &self.customizations, reuse_resolved_tree, layout_kept);
         let root_opacity = squoosh_view.style().opacity;
+        let tree_changed = !reuse_resolved_tree || patched.is_some();
+        let mut replaced = patched.map(|patched| patched.replaced).unwrap_or_default();
         let animation_request = self.animate(
             &mut squoosh_view,
             dynamic_layout,
             root_opacity,
             previous_tree.as_mut(),
             false,
+            &mut still,
+            &mut replaced,
         );
+        pre_render_cache.still_subtrees = still;
         timer.mark(pass_timing::Pass::Animate);
 
         // PASS 5: Generate DL.
@@ -327,12 +386,20 @@ impl<'a> PreRenderer<'a> {
                 }
             };
         let mut dl = DisplayList::new(entries);
-        if let Err(err) = self.generate_dl(
+        let mut kept = std::mem::take(&mut pre_render_cache.kept_entries);
+        if tree_changed {
+            kept.tree_rebuilt();
+        }
+        let generated = self.generate_dl(
             &mut dl,
             &squoosh_view,
             squoosh_view.layout_params().bounds().cloned(),
             allocator,
-        ) {
+            &pre_render_cache.still_subtrees,
+            &mut kept,
+        );
+        pre_render_cache.kept_entries = kept;
+        if let Err(err) = generated {
             pre_render_cache.tree = Some(squoosh_view);
             return Err(err);
         }
@@ -628,8 +695,35 @@ mod tests {
         now: Instant,
         customizations: RenderCustomizations,
     ) -> Drawn {
-        use crate::pre_renderer::layout::tests::CharWidthLayoutHelper;
         use display_list::DisplayListAppearance;
+
+        render_at(repository, cache, now, customizations, |dl, next| {
+            let mut drawn = Drawn { dots: Vec::new(), texts: Vec::new(), next };
+            for entry in dl.iter() {
+                match (&entry.name, &entry.appearance) {
+                    (Some(name), DisplayListAppearance::Rect { style, .. }) if name == "Dot" => {
+                        drawn.dots.push(style.opacity)
+                    }
+                    (_, DisplayListAppearance::Text { text, .. }) => {
+                        drawn.texts.push((text.to_string(), entry.bounds.x))
+                    }
+                    _ => {}
+                }
+            }
+            drawn
+        })
+    }
+
+    /// A frame at `now` through the whole pipeline, as the reducer makes it: `cache` holds
+    /// the tree from frame to frame. `read` gets the display list and the next update.
+    fn render_at<R>(
+        repository: &mut SquooshVariantRepository,
+        cache: &mut PreRenderCache,
+        now: Instant,
+        customizations: RenderCustomizations,
+        read: impl FnOnce(&DisplayList, UpdatePolicy) -> R,
+    ) -> R {
+        use crate::pre_renderer::layout::tests::CharWidthLayoutHelper;
 
         let doc = DesignComposeDefinition {
             variable_map: protobuf::MessageField::some(VariableMap::default()),
@@ -653,20 +747,7 @@ mod tests {
         let capacity = backing.len();
         let mut bump = rustutils::bump::Bump::new_slice(&mut backing);
         let (dl, next) = prerenderer.render("Root", cache, vec![], &mut bump, capacity).unwrap();
-
-        let mut drawn = Drawn { dots: Vec::new(), texts: Vec::new(), next };
-        for entry in dl.iter() {
-            match (&entry.name, &entry.appearance) {
-                (Some(name), DisplayListAppearance::Rect { style, .. }) if name == "Dot" => {
-                    drawn.dots.push(style.opacity)
-                }
-                (_, DisplayListAppearance::Text { text, .. }) => {
-                    drawn.texts.push((text.to_string(), entry.bounds.x))
-                }
-                _ => {}
-            }
-        }
-        drawn
+        read(&dl, next)
     }
 
     /// The frames of `list_of_rows` up to the end of a transition: one row, then a second
@@ -771,6 +852,12 @@ mod tests {
         assert_eq!(customization_hashes(frame).structural, customization_hashes(before).structural);
     }
 
+    /// Changes a node that is not there in a way that is not patched: the tree is built again.
+    fn change_what_builds_a_tree(customizations: &mut RenderCustomizations) {
+        let size = customizations::render_customizations::NodeSizeOverride::new(Some(1.0), None);
+        customizations.set_node_size_override("Elsewhere", size);
+    }
+
     /// What a frame of `list_of_rows` draws on a tree built for it, with nothing kept.
     fn first_frame_at(now: Instant, customizations: RenderCustomizations) -> Drawn {
         frame_at(&mut list_of_rows(), &mut PreRenderCache::default(), now, customizations)
@@ -801,6 +888,288 @@ mod tests {
                 "the first row and the three nodes in it are not walked"
             );
         }
+    }
+
+    #[test]
+    fn test_pass_timing_counts_the_moving_nodes_and_the_still_subtrees() {
+        let mut repository = list_of_rows();
+        let mut cache = PreRenderCache::default();
+        let start = Instant::now();
+        let mut frame = |ms: u64, customizations: RenderCustomizations| {
+            frame_at(&mut repository, &mut cache, start + Duration::from_millis(ms), customizations)
+        };
+        frame(0, rows(&[("a", 1.0, "a")]));
+        let two_rows = rows(&TWO_ROWS);
+        frame(0, two_rows.clone());
+        frame(50, two_rows.clone());
+        assert_eq!(pass_timing::nodes_animated(), 9, "the list, its two rows and their nodes");
+        let (moving, still) = (pass_timing::nodes_moving(), pass_timing::nodes_still());
+        assert!(moving > 0, "the new row fades in: {moving} moving, {still} still");
+        assert!(still < 9, "the list and the fading row are not still: {moving} moving, {still} still");
+
+        frame(200, two_rows);
+        assert_eq!(pass_timing::nodes_moving(), 0, "the fade ended");
+        assert_eq!(pass_timing::nodes_still(), 9, "nothing asks for a frame");
+    }
+
+    /// The templates of a "Root" with two pages side by side, "A" and "B", each with two
+    /// boxes: "A1", "A2" and "B1", "B2". No lists: every node has the global customizations.
+    fn two_pages() -> SquooshVariantRepository {
+        use squoosh::drawable::bounds::Size;
+        use squoosh::drawable::drawable::Drawable;
+        use squoosh::drawable::layout::{Dimension, FlexDirection};
+        use squoosh::drawable::shape::Shape;
+        use squoosh::drawable::style::Style;
+        use squoosh::view::{SquooshView, SquooshViewBuilder};
+
+        let node = |name: &str, id: u32, size: f32, children: Vec<SquooshView>| {
+            let mut style = Style { opacity: 1.0, ..Style::default() };
+            style.layout.flex_direction = FlexDirection::Row;
+            style.layout.size.width = Dimension::Points(size);
+            style.layout.size.height = Dimension::Points(size);
+            style.node_size = Size::new(size, size);
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+                .style(style)
+                .children(children)
+                .build()
+        };
+        let page = |name: &str, id: u32| {
+            let boxes = vec![
+                node(&format!("{name}1"), id + 1, 40.0, vec![]),
+                node(&format!("{name}2"), id + 2, 40.0, vec![]),
+            ];
+            node(name, id, 200.0, boxes)
+        };
+        let root = node("Root", 1, 400.0, vec![page("A", 10), page("B", 20)]);
+        let mut repository = SquooshVariantRepository::new(None);
+        repository.insert(NodeQuery::name("Root").encode(), root);
+        repository
+    }
+
+    /// Every entry of a frame of `two_pages`, with all it says and where it is.
+    fn entries_at(
+        repository: &mut SquooshVariantRepository,
+        cache: &mut PreRenderCache,
+        now: Instant,
+        customizations: RenderCustomizations,
+    ) -> Vec<String> {
+        render_at(repository, cache, now, customizations, |dl, _| {
+            dl.iter()
+                .map(|entry| format!("{:?} at {:?}", entry.appearance, entry.absolute_bounds))
+                .collect()
+        })
+    }
+
+    /// The customizations of `two_pages` with page "A" moved to `x`, as a slide does it.
+    fn page_a_at(x: f32) -> RenderCustomizations {
+        use customizations::render_customizations::NodePositionOverride;
+        let mut customizations = RenderCustomizations::new();
+        customizations.set_node_position_override("A", NodePositionOverride::new(Some(x), None));
+        customizations
+    }
+
+    /// What `frames_and_a_first_frame` returns.
+    struct Frames {
+        /// The entries of the frame before the last one.
+        previous: Vec<String>,
+        /// The entries of the last frame.
+        last: Vec<String>,
+        /// The nodes the animation pass walked in the last frame.
+        walked: u32,
+        /// The nodes the display list pass walked in the last frame.
+        drawn: u32,
+        /// The entries the display list pass copied in the last frame.
+        copied: u32,
+        /// The entries of the last frame drawn on a new tree, with nothing kept.
+        first: Vec<String>,
+    }
+
+    /// Frames of `two_pages`, one per customization, 16 ms apart, on one cache.
+    fn frames_and_a_first_frame(frames: Vec<RenderCustomizations>) -> Frames {
+        let mut repository = two_pages();
+        let mut cache = PreRenderCache::default();
+        let start = Instant::now();
+        let last = frames.last().unwrap().clone();
+        let (mut previous, mut entries) = (Vec::new(), Vec::new());
+        for (i, customizations) in frames.into_iter().enumerate() {
+            let now = start + Duration::from_millis(16 * i as u64);
+            previous = std::mem::replace(
+                &mut entries,
+                entries_at(&mut repository, &mut cache, now, customizations),
+            );
+        }
+        let walked = pass_timing::nodes_animated();
+        let drawn = pass_timing::nodes_drawn();
+        let copied = pass_timing::entries_copied_in_frame();
+        let first = entries_at(&mut two_pages(), &mut PreRenderCache::default(), start, last);
+        Frames { previous, last: entries, walked, drawn, copied, first }
+    }
+
+    /// What `entries` draw: the entries without the marks of the pictures. Which subtrees
+    /// are pictures depends on what was still in the frames before, and the hashes count the
+    /// writes of the drawn state: a new tree has other ones than a kept one for the same
+    /// drawing.
+    fn drawing(entries: &[String]) -> Vec<String> {
+        entries.iter().filter(|entry| !entry.contains("Picture {")).cloned().collect()
+    }
+
+    /// The entries that end the pictures of the pages "A" and "B", with their hashes.
+    fn page_hashes(entries: &[String]) -> Vec<&str> {
+        let pages = picture_ends(entries)
+            .into_iter()
+            .filter(|end| end.contains("id: 10,") || end.contains("id: 20,"))
+            .collect::<Vec<_>>();
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        pages
+    }
+
+    /// The unique ids of the nodes that are pictures in `entries`, in their order.
+    fn pictures(entries: &[String]) -> Vec<u32> {
+        entries
+            .iter()
+            .filter_map(|entry| entry.strip_prefix("BeginPicture { id: "))
+            .map(|rest| rest.split(' ').next().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_a_frame_that_moves_one_page_walks_only_the_path_to_it() {
+        let Frames { last: moved, walked, first, .. } =
+            frames_and_a_first_frame(vec![page_a_at(0.0), page_a_at(0.0), page_a_at(-100.0)]);
+        assert_eq!(
+            walked,
+            2,
+            "the root and page A: the boxes of A and page B with its boxes did not change"
+        );
+        assert_eq!(
+            drawing(&moved),
+            drawing(&first),
+            "the frame draws what a frame with nothing kept draws"
+        );
+        assert!(moved.iter().any(|entry| entry.contains("-100.0")), "page A moved: {moved:#?}");
+    }
+
+    /// The entries that end a picture, with their hashes, without where they are.
+    fn picture_ends(entries: &[String]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter(|entry| entry.contains("EndPicture"))
+            .map(|entry| entry.split(" at ").next().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_a_frame_that_changes_nothing_copies_every_entry() {
+        // The first frame animates every node, the second makes the entries of the tree the
+        // animation pass left out, the third copies them.
+        let Frames { previous, last: copied_whole, drawn, copied, first, .. } =
+            frames_and_a_first_frame(vec![page_a_at(0.0), page_a_at(0.0), page_a_at(0.0)]);
+        assert_eq!(drawn, 0, "no node is walked for its entries");
+        assert_eq!(copied as usize, copied_whole.len());
+        assert_eq!(copied_whole, previous);
+        assert_eq!(drawing(&copied_whole), drawing(&first));
+    }
+
+    #[test]
+    fn test_a_frame_that_moves_one_page_copies_the_entries_of_what_is_still() {
+        let Frames { previous, last: moved, drawn, copied, first, .. } =
+            frames_and_a_first_frame(vec![
+                page_a_at(0.0),
+                page_a_at(0.0),
+                page_a_at(-50.0),
+                page_a_at(-100.0),
+            ]);
+        assert_eq!(drawn, 2, "the root and page A: the boxes of A and page B are copied");
+        assert!(copied > 0 && (copied as usize) < moved.len(), "{copied} of {}", moved.len());
+        assert_eq!(
+            drawing(&moved),
+            drawing(&first),
+            "the copied entries are where a frame with nothing kept puts them"
+        );
+        assert!(moved.iter().any(|entry| entry.contains("-100.0")), "page A moved: {moved:#?}");
+        assert_eq!(
+            picture_ends(&moved),
+            picture_ends(&previous),
+            "the pictures keep their hashes: the renderer draws them again, moved"
+        );
+        assert_eq!(
+            pictures(&moved),
+            [10, 11, 12, 20],
+            "the boxes of A are pictures beside what changed: a renderer keeps each"
+        );
+        assert_eq!(pictures(&first), [10, 20], "a first frame has the pages only");
+    }
+
+    #[test]
+    fn test_a_picture_has_the_same_hash_copied_as_a_whole_and_walked() {
+        // The third frame copies the entries of the whole tree. The fourth walks the root
+        // and page A, and makes the entries of what is still in them.
+        let Frames { previous: copied_whole, last: walked, drawn, first, .. } =
+            frames_and_a_first_frame(vec![
+                page_a_at(0.0),
+                page_a_at(0.0),
+                page_a_at(0.0),
+                page_a_at(-50.0),
+            ]);
+        assert_eq!(drawn, 7, "every node: the entries of the subtrees were kept as one");
+        assert_eq!(
+            pictures(&copied_whole),
+            [1, 10, 20],
+            "nothing changed: the tree is one picture, with the pages in it"
+        );
+        assert_eq!(pictures(&walked), [10, 11, 12, 20]);
+        assert_eq!(page_hashes(&walked), page_hashes(&copied_whole));
+        assert_eq!(drawing(&walked), drawing(&first));
+    }
+
+    #[test]
+    fn test_a_frame_that_changes_nothing_walks_no_node() {
+        let Frames { previous, last: kept, walked, first, .. } =
+            frames_and_a_first_frame(vec![page_a_at(0.0), page_a_at(0.0)]);
+        assert_eq!(walked, 0);
+        assert_eq!(drawing(&kept), drawing(&first));
+        assert_eq!(drawing(&kept), drawing(&previous));
+        assert_eq!(
+            page_hashes(&kept),
+            page_hashes(&previous),
+            "the pictures keep their hashes: the renderer draws them again"
+        );
+    }
+
+    #[test]
+    fn test_the_opacity_of_a_page_reaches_its_still_boxes() {
+        let mut dimmed = page_a_at(0.0);
+        dimmed.set_opacity("A", 0.5);
+        let Frames { last: drawn, walked, first, .. } =
+            frames_and_a_first_frame(vec![page_a_at(0.0), page_a_at(0.0), dimmed]);
+        assert_eq!(walked, 4, "the root, page A and its two boxes");
+        assert_eq!(drawing(&drawn), drawing(&first), "the boxes of A are drawn at half their opacity");
+    }
+
+    #[test]
+    fn test_a_page_shown_again_draws_what_changed_in_it_while_it_was_hidden() {
+        let mut hidden = page_a_at(0.0);
+        hidden.set_visibility("B", false);
+        let mut changed_while_hidden = hidden.clone();
+        changed_while_hidden.set_opacity("B1", 0.25);
+        let mut shown = page_a_at(0.0);
+        shown.set_opacity("B1", 0.25);
+        let Frames { last: drawn, first, .. } = frames_and_a_first_frame(vec![
+            page_a_at(0.0),
+            page_a_at(0.0),
+            hidden,
+            changed_while_hidden.clone(),
+            changed_while_hidden,
+            shown,
+        ]);
+        assert_eq!(
+            drawing(&drawn),
+            drawing(&first),
+            "box B1 is drawn at the opacity it got while B was hidden"
+        );
     }
 
     #[test]
@@ -939,7 +1308,6 @@ mod tests {
 
     #[test]
     fn test_a_subtree_hidden_in_its_transition_shows_what_changed_on_a_tree_built_again() {
-        use customizations::render_customizations::DisplayState;
         for hide in HIDES {
             let mut repository = list_of_rows();
             let mut cache = PreRenderCache::default();
@@ -949,7 +1317,7 @@ mod tests {
 
             // The frame that shows the row again also changes the structure somewhere else:
             // the tree is built again, and what ran in the old one moves over.
-            dimmed.set_display("Elsewhere", DisplayState::Gone);
+            change_what_builds_a_tree(&mut dimmed);
             assert_ne!(
                 customization_hashes(&dimmed).structural,
                 customization_hashes(&rows(&TWO_ROWS)).structural
@@ -962,6 +1330,362 @@ mod tests {
                 "the dot is drawn as its customization says, not as its transition ended"
             );
             assert_eq!(shown, first_frame_at(at, dimmed), "as on a tree built for it");
+        }
+    }
+
+    #[test]
+    fn test_a_tree_built_again_measures_only_the_texts_that_are_new() {
+        use crate::pre_renderer::layout::tests::CharWidthLayoutHelper;
+
+        let mut repository = list_of_rows();
+        let mut cache = PreRenderCache::default();
+        let now = Instant::now();
+        let mut customizations = rows(&TWO_ROWS);
+        let first = frame_at(&mut repository, &mut cache, now, customizations.clone());
+        let measured = CharWidthLayoutHelper::measured();
+        assert!(measured > 0, "the first layout measures its texts");
+
+        // The structure changes somewhere else: the tree and its layout are made again.
+        change_what_builds_a_tree(&mut customizations);
+        assert_ne!(
+            customization_hashes(&customizations).structural,
+            customization_hashes(&rows(&TWO_ROWS)).structural
+        );
+        let again = frame_at(&mut repository, &mut cache, now, customizations.clone());
+        assert_eq!(
+            CharWidthLayoutHelper::measured(),
+            measured,
+            "every text says what it said: none is measured again"
+        );
+        assert_eq!(again.texts, first.texts, "and each is drawn where it was");
+
+        // A row that says something else, and the structure changes back: the new text is
+        // measured, and what is drawn is what a tree built for it draws.
+        let longer = [("a", 1.0, "a longer text"), ("b", 1.0, "a")];
+        let changed = frame_at(&mut repository, &mut cache, now, rows(&longer));
+        let measured_for_the_new_text = CharWidthLayoutHelper::measured();
+        assert!(measured_for_the_new_text > measured, "a new text is measured");
+        let built_for_it = first_frame_at(now, rows(&longer));
+        let measured_by_a_tree_built_for_it =
+            CharWidthLayoutHelper::measured() - measured_for_the_new_text;
+        assert!(
+            measured_for_the_new_text - measured < measured_by_a_tree_built_for_it,
+            "only the new text: fewer calls than a tree that never measured the others makes"
+        );
+        assert_eq!(changed.texts, built_for_it.texts, "as on a tree built for it");
+    }
+
+    /// A column "Root" with the texts "Title" and "Below" and, between them, the list "Slot"
+    /// and the box "Extra" with a text in it. The templates for the slot are the variants
+    /// "Switch", a text, and "Slider", which is higher and has a list "Inner" of its own for
+    /// "Knob"s. A node "Extra" is in the slider too, as names may repeat.
+    ///
+    /// Below them are two instances of the component "Card", "Card one" and "Card two". Its
+    /// variant "state=edit" has another layout, a list "Keys" and an instance "Badge" of a
+    /// component of its own. "Card one" makes the "field" of whatever variant it has fainter.
+    fn panel() -> SquooshVariantRepository {
+        use squoosh::drawable::bounds::Size;
+        use squoosh::drawable::drawable::Drawable;
+        use squoosh::drawable::layout::{Dimension, FlexDirection};
+        use squoosh::drawable::shape::Shape;
+        use squoosh::drawable::style::Style;
+        use squoosh::view::{SquooshView, SquooshViewBuilder};
+
+        let auto = || {
+            let mut style = Style { opacity: 1.0, ..Style::default() };
+            style.layout.flex_direction = FlexDirection::Column;
+            style.layout.size.width = Dimension::Auto;
+            style.layout.size.height = Dimension::Auto;
+            style
+        };
+        let node = |name: &str, id: u32, variant: Option<&str>, children: Vec<SquooshView>| {
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .variant(variant.map(str::to_string))
+                .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+                .style(auto())
+                .children(children)
+                .build()
+        };
+        let text = |name: &str, id: u32| {
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .drawable(Drawable::Text { content: "a".to_string(), res_name: None })
+                .style(auto())
+                .build()
+        };
+        // An instance has the first variant in the design.
+        let instance = |name: &str, id: u32, set: &str, overrides| {
+            let mut style = auto();
+            style.layout.margin.top = Dimension::Points(5.0);
+            SquooshViewBuilder::new()
+                .node_name(name.into())
+                .unique_id(id)
+                .variant(Some("state=default".to_string()))
+                .component_info(Some(new_component_info(name, name, set, overrides)))
+                .drawable(Drawable::Shape { shape: Shape::Rect { is_mask: false } })
+                .style(style)
+                .children(vec![text("of the design", id + 1)])
+                .build()
+        };
+        let faint = squoosh::drawable::style_override::StyleOverride {
+            opacity: Some(0.5),
+            ..Default::default()
+        };
+        let faint_field = std::collections::HashMap::from([(
+            "field".to_string(),
+            squoosh::overrides::SquooshComponentOverrides {
+                style: Some(faint),
+                ..Default::default()
+            },
+        )]);
+        let mut root = node(
+            "Root",
+            1,
+            None,
+            vec![
+                text("Title", 2),
+                node("Slot", 3, None, vec![text("placeholder", 4)]),
+                node("Extra", 5, None, vec![text("extra text", 6)]),
+                text("Below", 7),
+                instance("Card one", 8, "Card", Some(faint_field)),
+                instance("Card two", 10, "Card", None),
+            ],
+        );
+        root.style_mut().node_size = Size::new(800.0, 600.0);
+
+        let mut repository = SquooshVariantRepository::new(None);
+        let mut add = |name: &str, view| {
+            repository.insert(NodeQuery::name(name).encode(), view);
+        };
+        add("Root", root);
+        add("Switch", node("Switch", 20, Some("on"), vec![text("label", 21)]));
+        add(
+            "Slider",
+            node(
+                "Slider",
+                30,
+                Some("off"),
+                vec![
+                    text("label", 31),
+                    node("Inner", 32, None, vec![]),
+                    node("Extra", 33, None, vec![text("extra text", 34)]),
+                ],
+            ),
+        );
+        add("Knob", node("Knob", 40, None, vec![text("label", 41), text("value", 42)]));
+        let plain = node("state=default", 50, Some("state=default"), vec![text("field", 51)]);
+        let mut edit = node(
+            "state=edit",
+            60,
+            Some("state=edit"),
+            vec![
+                text("field", 61),
+                node("Keys", 62, None, vec![]),
+                instance("Badge", 63, "Badge", None),
+            ],
+        );
+        edit.style_mut().layout.flex_direction = FlexDirection::Row;
+        repository.add_variant("Card", "state=default", plain);
+        repository.add_variant("Card", "state=edit", edit);
+        for (state, id) in [("state=low", 70), ("state=high", 72)] {
+            let badge = node(state, id, Some(state), vec![text(state, id + 1)]);
+            repository.add_variant("Badge", state, badge);
+        }
+        repository
+    }
+
+    /// A list of `items`, each an id, its template and what its "label" says.
+    fn items(items: &[(&str, &str, &str)]) -> ListCustomization {
+        let item = |(id, template, label): &(&str, &str, &str)| {
+            let mut texts = RenderCustomizations::new();
+            texts.set_text_content("label", *label);
+            customizations::render_customizations::ListItem::new(
+                id.to_string(),
+                id.to_string(),
+                NodeSelector::simple_node(*template),
+                texts,
+            )
+        };
+        ListCustomization::new(items.iter().map(item).collect())
+    }
+
+    /// Everything a frame draws, entry by entry, but for the ids of its pictures.
+    fn all_drawn(dl: &DisplayList, next: UpdatePolicy) -> Vec<String> {
+        use display_list::DisplayListAppearance as A;
+        let mut drawn: Vec<String> = dl
+            .iter()
+            .filter(|entry| !matches!(entry.appearance, A::BeginPicture { .. } | A::EndPicture { .. }))
+            .map(|entry| format!("{entry:?}"))
+            .collect();
+        drawn.push(format!("next frame: {next:?}"));
+        drawn
+    }
+
+    /// The structures of `panel` one after the other, each a change that is patched.
+    fn panel_changes() -> Vec<RenderCustomizations> {
+        use customizations::render_customizations::DisplayState::{Gone, Visible};
+        let mut frames = Vec::new();
+        let mut c = RenderCustomizations::new();
+        c.set_text_content("Title", "Kitchen");
+        c.set_list_override("Slot", items(&[("c", "Switch", "on")]));
+        c.set_list_override("Inner", items(&[("k", "Knob", "low")]));
+        c.set_list_override("Keys", items(&[("q", "Knob", "q")]));
+        c.set_override("Card one", "state=default");
+        c.set_override("Card two", "state=default");
+        c.set_override("Badge", "state=low");
+        frames.push(c.clone());
+        // another component in the slot, with a list and a node "Extra" of its own
+        c.set_list_override("Slot", items(&[("c", "Slider", "sixty five")]));
+        frames.push(c.clone());
+        // the list in it gets an item, and a text elsewhere says something else
+        c.set_list_override("Inner", items(&[("k", "Knob", "low"), ("l", "Knob", "high")]));
+        c.set_text_content("Title", "Living room");
+        frames.push(c.clone());
+        // both nodes "Extra" go, in the slot and outside
+        c.set_display("Extra", Gone);
+        frames.push(c.clone());
+        // a list and what is around it change at once, while "Extra" is gone
+        c.set_list_override("Slot", items(&[("b", "Slider", "b"), ("c", "Switch", "off")]));
+        c.set_list_override("Inner", items(&[("l", "Knob", "high")]));
+        frames.push(c.clone());
+        // "Extra" comes back, and a node has a text that had none
+        c.set_display("Extra", Visible);
+        c.set_text_content("Below", "below it all");
+        frames.push(c.clone());
+        // the root goes and comes back, the slot is empty
+        c.set_display("Root", Gone);
+        frames.push(c.clone());
+        c.set_display("Root", Visible);
+        c.set_list_override("Slot", items(&[]));
+        frames.push(c.clone());
+        c.set_list_override("Slot", items(&[("c", "Switch", "on")]));
+        frames.push(c.clone());
+        // one card gets the other variant, with a list and an instance in it
+        c.set_override("Card two", "state=edit");
+        frames.push(c.clone());
+        // both cards have it, and something else changes too
+        c.set_override("Card one", "state=edit");
+        c.set_list_override("Keys", items(&[("q", "Knob", "q"), ("w", "Knob", "w")]));
+        frames.push(c.clone());
+        // the instance inside, the same variant twice, while a card goes back
+        c.set_override("Badge", "state=high");
+        c.set_override("Card two", "state=default");
+        frames.push(c.clone());
+        // a card that is gone changes its variant and comes back
+        c.set_display("Card one", Gone);
+        c.set_override("Card one", "state=default");
+        frames.push(c.clone());
+        c.set_display("Card one", Visible);
+        frames.push(c.clone());
+        c.set_override("Card one", "state=edit");
+        frames.push(c);
+        frames
+    }
+
+    #[test]
+    fn test_a_patched_tree_draws_what_a_tree_built_for_the_frame_draws() {
+        let mut repository = panel();
+        let mut cache = PreRenderCache::default();
+        let now = Instant::now();
+        let patched_before = pass_timing::trees_patched();
+        let frames = panel_changes();
+        for (index, customizations) in frames.iter().enumerate() {
+            let customizations = customizations.clone();
+            let patched =
+                render_at(&mut repository, &mut cache, now, customizations.clone(), all_drawn);
+            let built = render_at(
+                &mut panel(),
+                &mut PreRenderCache::default(),
+                now,
+                customizations,
+                all_drawn,
+            );
+            assert_eq!(patched, built, "frame {index}");
+        }
+        assert_eq!(
+            pass_timing::trees_patched() - patched_before,
+            frames.len() as u32 - 1,
+            "one tree was built, for the first frame"
+        );
+    }
+
+    #[test]
+    fn test_a_patched_tree_animates_as_a_tree_built_again() {
+        use customizations::AnimationOverride;
+        use harry_animation::animations::Animations;
+        use harry_animation::api::RepeatType;
+        use harry_animation::smooth_animation::{Easing, SmoothAnimation};
+
+        let (mut patched_repository, mut built_repository) = (panel(), panel());
+        let (mut patched, mut built) = (PreRenderCache::default(), PreRenderCache::default());
+        let start = Instant::now();
+        let mut in_transition = 0;
+        for (index, mut customizations) in panel_changes().into_iter().enumerate() {
+            for list in ["Slot", "Inner", "Card one", "Card two", "Badge"] {
+                let smooth = SmoothAnimation::new(
+                    Duration::from_millis(100),
+                    RepeatType::NoRepeat,
+                    Easing::linear(),
+                );
+                let animation = AnimationOverride::new_custom(None, Animations::Smooth(smooth));
+                customizations.set_animation_override(list, animation);
+            }
+            // The change, frames on its way, and the next change before the transition ended.
+            for ms in [0, 16, 60] {
+                let now = start + Duration::from_millis(index as u64 * 80 + ms);
+                let by_patch = render_at(
+                    &mut patched_repository,
+                    &mut patched,
+                    now,
+                    customizations.clone(),
+                    all_drawn,
+                );
+                // Without the customizations its tree was built for, nothing is patched.
+                built.tree_customizations = None;
+                let by_build = render_at(
+                    &mut built_repository,
+                    &mut built,
+                    now,
+                    customizations.clone(),
+                    all_drawn,
+                );
+                assert_eq!(by_patch, by_build, "change {index} after {ms} ms");
+                in_transition += by_patch.last().is_some_and(|n| !n.contains("Finished")) as u32;
+            }
+        }
+        assert!(in_transition > 5, "transitions ran: {in_transition}");
+    }
+
+    #[test]
+    fn test_a_patch_leaves_the_other_nodes_alone() {
+        fn versions(view: &squoosh::view::SquooshView, to: &mut Vec<(String, u32, u64)>) {
+            to.push((view.node_name().to_string(), view.unique_id(), view.drawn_version()));
+            view.children().iter().for_each(|child| versions(child, to));
+        }
+        let of = |cache: &PreRenderCache, name: &str| {
+            let mut all = Vec::new();
+            versions(cache.tree.as_ref().unwrap(), &mut all);
+            all.into_iter().filter(|node| node.0 == name).collect::<Vec<_>>()
+        };
+        let mut repository = panel();
+        let mut cache = PreRenderCache::default();
+        let now = Instant::now();
+        let changes = panel_changes();
+        render_at(&mut repository, &mut cache, now, changes[0].clone(), |_, _| ());
+        let title = of(&cache, "Title");
+        let extra_text = of(&cache, "extra text");
+        render_at(&mut repository, &mut cache, now, changes[1].clone(), |_, _| ());
+        assert_eq!(of(&cache, "Title"), title, "the same node, drawn as before");
+        assert_eq!(of(&cache, "extra text").last(), extra_text.last(), "also below the slot");
+        for change in changes {
+            render_at(&mut repository, &mut cache, now, change, |_, _| ());
+            let mut all = Vec::new();
+            versions(cache.tree.as_ref().unwrap(), &mut all);
+            let unique: std::collections::HashSet<_> = all.iter().map(|node| node.1).collect();
+            assert_eq!(unique.len(), all.len(), "every node has an id of its own");
         }
     }
 

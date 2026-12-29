@@ -37,18 +37,40 @@ pub fn resolve_variables(
     local_variable_collection: Option<LocalVariableCollection>,
     root_view: &mut SquooshView,
 ) -> Result<(), Error> {
+    resolve_variables_below(
+        variable_map,
+        design_tokens_and_variables,
+        local_variable_collection,
+        &HashMap::new(),
+        root_view,
+    )
+}
+
+/// As `resolve_variables`, for a subtree of a tree: `modes` are the explicit variable modes of
+/// the nodes above it, those of the nearest node last.
+pub(crate) fn resolve_variables_below(
+    variable_map: &VariableMap,
+    design_tokens_and_variables: &DesignTokensAndVariables,
+    local_variable_collection: Option<LocalVariableCollection>,
+    modes: &HashMap<CollectionId, ModeId>,
+    root_view: &mut SquooshView,
+) -> Result<(), Error> {
     let collection_name = design_tokens_and_variables
         .collection_name
         .as_ref()
         .and_then(|collection_name| variable_map.collection_ids_by_name.get(collection_name))
         .and_then(|collection_id| variable_map.collections_by_id.get(collection_id));
 
-    let info = VariableResolutionInfo::new(
+    let mut info = VariableResolutionInfo::new(
         collection_name,
         &design_tokens_and_variables.variable_mode,
         variable_map,
         local_variable_collection,
     );
+    // As the walk from the root takes them (resolve_variables_recursive).
+    if matches!(info.variable_mode, VariableMode::Default) {
+        info.variable_mode_overrides = modes.clone();
+    }
 
     resolve_variables_recursive(&info, root_view);
     Ok(())

@@ -29,5 +29,9 @@ pub use display_list::DisplayListAppearance;
 pub use display_list::DisplayListEntry;
 /// Re-export of `MaskLayer` for applying alpha masks.
 pub use display_list::MaskLayer;
+/// Re-export of `OwnedTexts`: the texts of a copied entry in memory of their own.
+pub use display_list::OwnedTexts;
+/// Re-export of `TextStore`: where the texts of a copied entry go.
+pub use display_list::TextStore;
 /// Re-export of `StyledTextRunRef` for borrowed styled text runs.
 pub use display_list::StyledTextRunRef;

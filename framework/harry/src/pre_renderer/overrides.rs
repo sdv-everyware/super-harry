@@ -42,7 +42,7 @@ impl<'a> PreRenderer<'a> {
         self.apply_component_overrides(squoosh_view);
     }
 
-    fn perform_overrides_recursive(
+    pub(super) fn perform_overrides_recursive(
         &mut self,
         squoosh_view: &mut SquooshView,
         new_uid_start: &mut u32,
@@ -97,6 +97,11 @@ impl<'a> PreRenderer<'a> {
             if let Some(variant_view) = self.squoosh_repository.get_squoosh_variant(&query_string) {
                 // Use the new encapsulated method to perform the swap
                 squoosh_view.swap_with_variant(variant_view, has_parent_component);
+                // Two instances of one variant would share the ids of the nodes in it, and the
+                // layout and what is kept from frame to frame are found by id.
+                for child in squoosh_view.children_mut() {
+                    *new_uid_start = Self::bump_list_item_uid(child, *new_uid_start);
+                }
             } else {
                 panic!(
                     "Could not find node {:?} in SquooshVariantRepository (variant: {:?}, query_string: {:?}), component: {:?}",
@@ -108,6 +113,21 @@ impl<'a> PreRenderer<'a> {
             }
         }
 
+        self.expand_list(squoosh_view, new_uid_start);
+
+        let is_component_instance = squoosh_view.component_info().is_some();
+        let child_has_parent_component = has_parent_component || is_component_instance;
+
+        // Recursively perform overrides on this view's children.
+        for child in squoosh_view.children_mut() {
+            self.perform_overrides_recursive(child, new_uid_start, child_has_parent_component);
+        }
+    }
+
+    /// Gives a node with a list customization the items of the list as its children, with
+    /// unique ids of their own. The overrides of the items are not applied yet.
+    pub(super) fn expand_list(&mut self, squoosh_view: &mut SquooshView, new_uid_start: &mut u32) {
+        let view_customization = self.customizations.get(squoosh_view.node_name());
         // When a list customization was specified, clear the existing children and add
         // the listed nodes in the same order.
         if let Some(list_customization) = view_customization.get_list_customization() {
@@ -187,21 +207,13 @@ impl<'a> PreRenderer<'a> {
             }
             squoosh_view.set_children(current_children);
         }
-
-        let is_component_instance = squoosh_view.component_info().is_some();
-        let child_has_parent_component = has_parent_component || is_component_instance;
-
-        // Recursively perform overrides on this view's children.
-        for child in squoosh_view.children_mut() {
-            self.perform_overrides_recursive(child, new_uid_start, child_has_parent_component);
-        }
     }
 
     fn apply_component_overrides(&self, squoosh_view: &mut SquooshView) {
         self.apply_component_overrides_recursive(squoosh_view, &[]);
     }
 
-    fn apply_component_overrides_recursive(
+    pub(super) fn apply_component_overrides_recursive(
         &self,
         squoosh_view: &mut SquooshView,
         component_stack: &[SquooshComponentInfo],
@@ -211,7 +223,7 @@ impl<'a> PreRenderer<'a> {
         // If the view is explicitly set to "gone", treat it as display: none.
         // This ensures it takes up no space during the layout pass (Pass 3).
         if let Some(DisplayState::Gone) = view_customization.get_display() {
-            squoosh_view.style_mut().layout.display = squoosh::drawable::layout::Display::None;
+            squoosh_view.set_gone(true);
         }
 
         if let Some(text_override) = view_customization.get_text() {
@@ -432,7 +444,7 @@ mod tests {
         );
         assert_eq!(parent_view.unique_id(), 100, "Original unique_id must be preserved");
 
-        // new_uid_start should NOT be incremented for component swap
+        // new_uid_start is only incremented for the children of the variant, it has none
         assert_eq!(new_uid_start, 1000);
     }
 

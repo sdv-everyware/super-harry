@@ -207,6 +207,8 @@ impl SquooshViewBuilder {
             variable_bindings: self.variable_bindings,
             explicit_variable_modes: self.explicit_variable_modes,
             component_info: self.component_info,
+            display_when_shown: None,
+            swapped_from: None,
         }
     }
 }
@@ -261,6 +263,11 @@ pub struct SquooshView {
     explicit_variable_modes: HashMap<String, String>,
     /// Component information if this view is a component instance.
     component_info: Option<SquooshComponentInfo>,
+    /// The layout display of the design, while a customization has the view gone (`set_gone`).
+    display_when_shown: Option<crate::drawable::layout::Display>,
+    /// The view of the design that a variant took the place of (`swap_with_variant`), without
+    /// its children: what another variant starts from.
+    swapped_from: Option<Box<SquooshView>>,
 }
 
 impl SquooshView {
@@ -290,6 +297,8 @@ impl SquooshView {
             drawn_style: None,
             drawn_drawable: None,
             drawn_version: next_drawn_version(),
+            display_when_shown: None,
+            swapped_from: None,
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -322,6 +331,8 @@ impl SquooshView {
             drawn_style: None,
             drawn_drawable: None,
             drawn_version: next_drawn_version(),
+            display_when_shown: None,
+            swapped_from: None,
             update_request: UpdateRequest::None,
             list_data: ListViewData::None,
             variable_bindings: Vec::new(),
@@ -900,6 +911,20 @@ impl SquooshView {
         &mut self.style
     }
 
+    /// Takes the view out of the layout, or gives it back the display its design has. The same
+    /// again changes nothing.
+    pub fn set_gone(&mut self, gone: bool) {
+        if gone && self.display_when_shown.is_none() {
+            let gone = crate::drawable::layout::Display::None;
+            let display = std::mem::replace(&mut self.style_mut().layout.display, gone);
+            self.display_when_shown = Some(display);
+        } else if !gone {
+            if let Some(display) = self.display_when_shown.take() {
+                self.style_mut().layout.display = display;
+            }
+        }
+    }
+
     /// Returns the current drawable for this view.
     pub fn drawable(&self) -> &Drawable {
         &self.drawable
@@ -1140,6 +1165,10 @@ impl SquooshView {
     /// while preserving layout-critical properties (transform, layout style, node size)
     /// and identity (unique_id, node_name) of the original view.
     pub fn swap_with_variant(&mut self, variant: &SquooshView, has_parent_component: bool) {
+        let children = std::mem::take(&mut self.children);
+        let swapped_from = Box::new(self.clone());
+        drop(children);
+
         // 1. Capture properties from self (the "old" view) that must be preserved.
         // We need to preserve the transform because it's relative to the parent,
         // and the variant definition doesn't know about the instance's position.
@@ -1163,6 +1192,7 @@ impl SquooshView {
         // 2. Overwrite *self with the variant.
         // This brings in the variant's intrinsic layout (Padding, AlignItems, Size, etc.)
         *self = variant.clone();
+        self.swapped_from = Some(swapped_from);
 
         // 3. Restore the preserved extrinsic properties onto the new variant instance.
         self.layout_params.transform = original_transform;
@@ -1194,6 +1224,13 @@ impl SquooshView {
             merged_component_info = self.component_info.clone();
         }
         self.component_info = merged_component_info;
+    }
+
+    /// The view of the design that a variant took the place of, without its children. Swapped
+    /// with another variant, it is what a tree built with that variant has here. None when no
+    /// variant was swapped in.
+    pub fn swapped_from(&self) -> Option<&SquooshView> {
+        self.swapped_from.as_deref()
     }
 
     /// Restores extrinsic layout fields from the original instance.

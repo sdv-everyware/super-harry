@@ -50,7 +50,7 @@ use squoosh::drawable::text::TextDecoration;
 use squoosh::drawable::text::TextStyle;
 
 /// Converts a Squoosh Style struct to a TextStyle struct.
-fn style_to_text_style(node_style: &Style) -> TextStyle {
+pub(crate) fn style_to_text_style(node_style: &Style) -> TextStyle {
     TextStyle {
         text_color: node_style.text_color.clone(),
         font_size: node_style.font_size,
@@ -380,27 +380,6 @@ fn max_paragraph_width(layout: &Layout, rect: &ImpellerRect) -> Option<f32> {
 }
 
 /// Render a given string within a given rect using impeller.
-pub fn render_text(
-    dlb: &mut DisplayListBuilder,
-    tc: &TypographyContext,
-    text: &str,
-    style: &Style,
-    resources: &Resources,
-    rect: &ImpellerRect,
-) {
-    render_styled_text(
-        dlb,
-        tc,
-        &[StyledTextRunRef {
-            text: std::borrow::Cow::Borrowed(text),
-            style: style_to_text_style(style),
-        }],
-        style,
-        resources,
-        rect,
-    );
-}
-
 pub fn render_styled_text(
     dlb: &mut DisplayListBuilder,
     tc: &TypographyContext,

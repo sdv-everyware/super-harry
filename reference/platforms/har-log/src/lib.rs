@@ -30,10 +30,84 @@ pub fn init_logger(tag: &'static str) {
         eprintln!("Failed to init tracing: {err}");
     }
 
-    sdv_log::init_logger(tag)
-        .unwrap_or_else(|err| eprintln!("Error during logger initialization: {err:?}"));
+    match sdv_log::init_logger(tag) {
+        Ok(()) => liblog_level::follow(tag),
+        Err(err) => eprintln!("Error during logger initialization: {err:?}"),
+    }
     #[cfg(not(soong))]
     redirect_panic_to_logger();
+}
+
+/// The most detailed level that `is_loggable` lets pass.
+#[cfg(any(test, all(soong, target_os = "android")))]
+fn most_detailed(is_loggable: impl Fn(log::Level) -> bool) -> LevelFilter {
+    log::Level::iter()
+        .filter(|level| is_loggable(*level))
+        .last()
+        .map_or(LevelFilter::Off, |level| level.to_level_filter())
+}
+
+/// Keeps the level of the `log` crate at the one of liblog, which the `log.tag` properties set.
+///
+/// The SDV logger passes every record down to liblog, and liblog drops what is below the level of
+/// the tag. The text of the record is made before that: with the default level the reducer and
+/// the renderers wrote whole display lists and customizations into strings with every frame, for
+/// nothing.
+#[cfg(all(soong, target_os = "android"))]
+mod liblog_level {
+    use super::most_detailed;
+    use android_log_sys::{__android_log_is_loggable, LogPriority};
+    use log::Level;
+    use std::ffi::{c_int, CStr, CString};
+    use std::time::Duration;
+
+    /// How long a change of a property waits at most: `setprop log.tag.<tag> V` works on a
+    /// running app.
+    const PERIOD: Duration = Duration::from_secs(1);
+
+    /// Sets the level now and follows liblog's from then on.
+    pub fn follow(tag: &str) {
+        let Ok(tag) = CString::new(tag) else {
+            return;
+        };
+        update(&tag);
+        let follower =
+            std::thread::Builder::new().name("har-log-level".to_string()).spawn(move || loop {
+                std::thread::sleep(PERIOD);
+                update(&tag);
+            });
+        if let Err(e) = follower {
+            // Without the follower nothing may be held back that a property could ask for later.
+            log::set_max_level(log::LevelFilter::Trace);
+            log::warn!("The log level is not followed: {e}");
+        }
+    }
+
+    fn update(tag: &CStr) {
+        let level = most_detailed(|level| is_loggable(tag, level));
+        if level != log::max_level() {
+            log::set_max_level(level);
+        }
+    }
+
+    fn is_loggable(tag: &CStr, level: Level) -> bool {
+        let priority = match level {
+            Level::Error => LogPriority::ERROR,
+            Level::Warn => LogPriority::WARN,
+            Level::Info => LogPriority::INFO,
+            Level::Debug => LogPriority::DEBUG,
+            Level::Trace => LogPriority::VERBOSE,
+        };
+        // SAFETY: `tag` is a string with a NUL at its end, and liblog does not keep it. The
+        // default is the one that liblog takes when it writes a record.
+        unsafe {
+            __android_log_is_loggable(
+                priority as c_int,
+                tag.as_ptr(),
+                LogPriority::VERBOSE as c_int,
+            ) != 0
+        }
+    }
 }
 
 // For non-Soong builds for android targets.
@@ -129,4 +203,49 @@ fn redirect_panic_to_logger() {
     log_panics::Config::new()
         .backtrace_mode(log_panics::BacktraceMode::Resolved)
         .install_panic_hook();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use log::Level;
+
+    #[test]
+    fn the_level_is_the_most_detailed_one_that_is_loggable() {
+        assert_eq!(most_detailed(|_| false), LevelFilter::Off);
+        assert_eq!(most_detailed(|level| level <= Level::Error), LevelFilter::Error);
+        assert_eq!(most_detailed(|level| level <= Level::Info), LevelFilter::Info);
+        assert_eq!(most_detailed(|_| true), LevelFilter::Trace);
+    }
+
+    /// The text of a record below the level of the tag is not made.
+    #[cfg(all(soong, target_os = "android"))]
+    #[test]
+    fn a_record_that_liblog_would_drop_is_not_formatted() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Seen<'a>(&'a AtomicBool);
+        impl std::fmt::Display for Seen<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.store(true, Ordering::Relaxed);
+                write!(f, "a record of the test")
+            }
+        }
+
+        extern "C" {
+            fn __android_log_set_minimum_priority(priority: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: liblog sets a number of its own. It is the level of this process where no
+        // `log.tag` property is set.
+        unsafe {
+            __android_log_set_minimum_priority(android_log_sys::LogPriority::INFO as _);
+        }
+
+        init_logger("har-log-test");
+        for level in Level::iter() {
+            let formatted = AtomicBool::new(false);
+            log::log!(level, "{}", Seen(&formatted));
+            assert_eq!(formatted.load(Ordering::Relaxed), level <= Level::Info, "{level}");
+        }
+    }
 }

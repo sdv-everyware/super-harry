@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use crate::pre_render_cache::BaselineCache;
+use crate::pre_render_cache::{BaselineCache, MeasuredTextCache};
 use crate::pre_renderer::BumpExt;
 use customizations::render_customizations::RenderCustomizations;
 use customizations::Customized;
@@ -48,6 +48,9 @@ pub struct TextHelper {
     locale: Locale,
     layout_helper: Option<Arc<Mutex<dyn LayoutHelper + Send>>>,
     pub(crate) baseline_cache: BaselineCache,
+    /// What was measured before. A helper's own until `keep_measured_texts` gives it the one
+    /// that lives from frame to frame.
+    measured_texts: MeasuredTextCache,
 }
 
 impl TextHelper {
@@ -126,7 +129,39 @@ impl TextHelper {
             layout_helper,
             subtree_customization: None,
             baseline_cache,
+            measured_texts: MeasuredTextCache::default(),
         }
+    }
+
+    /// The helper keeps what it measures in `measured_texts`, and measures nothing that is
+    /// in there (`MeasuredTexts`).
+    pub(crate) fn keep_measured_texts(&mut self, measured_texts: MeasuredTextCache) {
+        self.measured_texts = measured_texts;
+    }
+
+    /// Measures a simple text with the layout helper, or takes what the same content, style
+    /// and area measured before.
+    fn measure_text(
+        &self,
+        helper: &Arc<Mutex<dyn LayoutHelper + Send>>,
+        appearance: &DisplayListAppearance,
+    ) -> Result<Option<har_platform_api::looper::TextMeasurement>, har_platform_api::error::Error>
+    {
+        let helper = helper.lock().unwrap();
+        let DisplayListAppearance::Text { area, text, style } = appearance else {
+            return helper.measure_appearance(appearance);
+        };
+        let generation = helper.loaded_generation();
+        if let Ok(mut measured) = self.measured_texts.lock() {
+            if let Some(measurement) = measured.get(generation, text, style, area) {
+                return Ok(Some(measurement));
+            }
+        }
+        let measurement = helper.measure_appearance(appearance)?;
+        if let (Some(measurement), Ok(mut measured)) = (measurement, self.measured_texts.lock()) {
+            measured.keep(generation, text, style, area, measurement);
+        }
+        Ok(measurement)
     }
 
     /// Returns the current locale used for localization.
@@ -179,7 +214,7 @@ impl TextHelper {
                     res_name,
                     content,
                 );
-                match helper.lock().unwrap().measure_appearance(&text_appearance) {
+                match self.measure_text(helper, &text_appearance) {
                     Ok(Some(measurement)) => {
                         match self.baseline_cache.lock() {
                             Ok(mut cache) => {

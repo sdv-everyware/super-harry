@@ -623,6 +623,8 @@ pub struct ViewDescriptors {
     // Therefore, `views` MUST be declared BEFORE `token`.
     views: ConsumableField<rustutils::bump::VecRef<'static, ViewDescriptor<'static>>>,
     token: ConsumableField<RenderToken>,
+    /// The next frame is being made already: an animation runs (`RedrawPacer`).
+    next_frame_follows: bool,
 }
 
 impl ViewDescriptors {
@@ -714,7 +716,21 @@ impl ViewDescriptors {
             >(vec)
         };
 
-        Self { views: ConsumableField::new(views), token: ConsumableField::new(token) }
+        Self {
+            views: ConsumableField::new(views),
+            token: ConsumableField::new(token),
+            next_frame_follows: false,
+        }
+    }
+
+    /// Says whether the next frame follows this one at once, as while an animation runs.
+    pub fn set_next_frame_follows(&mut self, follows: bool) {
+        self.next_frame_follows = follows;
+    }
+
+    /// See `set_next_frame_follows`.
+    pub fn next_frame_follows(&self) -> bool {
+        self.next_frame_follows
     }
 
     /// Merges another `RenderToken` into the one owned by this `ViewDescriptors`.
@@ -1018,6 +1034,38 @@ impl PendingFrame {
             new_vd.merge_token(self.vd.into_render_token());
             Self { vd: new_vd, doc: new_doc.or(self.doc), camera: self.camera || new_camera }
         }
+    }
+}
+
+/// How long a redraw waits for a frame that was announced (`RedrawPacer`). A frame of an
+/// animation is there much sooner. One that is not there by then is late, and what asked for
+/// the redraw (a camera that has new pixels) is not held up with it.
+pub const REDRAW_WAITS_FOR_FRAME: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Decides whether a redraw is drawn now or left to the frame that follows.
+///
+/// A redraw draws the last display list again, for an image in it that has new pixels (a
+/// frame of a camera that is drawn in the scene). While an animation runs, the next display
+/// list is on its way and shows those pixels as well. Drawing the old one again in between
+/// takes the looper as long as a frame of the animation, which then waits: with a camera on
+/// the screen an animation showed only every second frame it could.
+#[derive(Debug, Default)]
+pub struct RedrawPacer {
+    /// When the last frame was drawn, if it said that the next one follows.
+    awaited_since: Option<std::time::Instant>,
+}
+
+impl RedrawPacer {
+    /// A frame was drawn at `now`. `next_follows` is its `ViewDescriptors::next_frame_follows`.
+    pub fn frame_drawn(&mut self, next_follows: bool, now: std::time::Instant) {
+        self.awaited_since = next_follows.then_some(now);
+    }
+
+    /// Whether a redraw asked for at `now` is drawn. Not while the frame that follows is
+    /// awaited: that frame shows what the redraw is for.
+    pub fn redraw_now(&self, now: std::time::Instant) -> bool {
+        self.awaited_since
+            .is_none_or(|since| now.saturating_duration_since(since) >= REDRAW_WAITS_FOR_FRAME)
     }
 }
 
@@ -2298,6 +2346,48 @@ mod tests {
         }
 
         assert!(matches!(&output[1], LooperMessage::DisplayList(_)));
+    }
+
+    #[test]
+    fn test_a_redraw_waits_for_the_frame_that_follows() {
+        let start = std::time::Instant::now();
+        let after = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut pacer = RedrawPacer::default();
+        assert!(pacer.redraw_now(start), "no frame was drawn yet");
+
+        // A frame of an animation: the next one is on its way, and shows the camera's frame.
+        pacer.frame_drawn(true, start);
+        assert!(!pacer.redraw_now(after(1)));
+        assert!(!pacer.redraw_now(after(99)));
+        assert!(pacer.redraw_now(after(100)), "the frame is late: the camera does not wait");
+
+        // The frames keep coming: each one is waited for anew.
+        pacer.frame_drawn(true, after(120));
+        assert!(!pacer.redraw_now(after(150)));
+
+        // The last frame of the animation: nothing follows, a redraw is drawn at once.
+        pacer.frame_drawn(false, after(160));
+        assert!(pacer.redraw_now(after(161)));
+    }
+
+    #[test]
+    fn test_merged_frames_say_what_the_last_one_says() {
+        let frame = |follows: bool| {
+            let mut frame =
+                ViewDescriptors::new(RenderToken::zero(), vec![create_view_descriptor(0, 1)]);
+            frame.set_next_frame_follows(follows);
+            LooperMessage::DisplayList(frame)
+        };
+        let follows = |input: Vec<LooperMessage>| {
+            let output = filter_messages(input);
+            assert_eq!(output.len(), 1, "the frames merge into the last one");
+            match &output[0] {
+                LooperMessage::DisplayList(frame) => frame.next_frame_follows(),
+                other => panic!("Expected a display list, got {other:?}"),
+            }
+        };
+        assert!(!follows(vec![frame(true), frame(false)]), "the animation ended");
+        assert!(follows(vec![frame(false), frame(true)]), "an animation started");
     }
 
     #[test]

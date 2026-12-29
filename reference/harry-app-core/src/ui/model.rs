@@ -185,7 +185,7 @@ pub struct UiModel {
     pub battery_level: TextContentInt,
     /// The ego car.
     #[Design(node = "#cluster/ego-car", customizer = "EgoCarCustomizer")]
-    pub ego_car: bool,
+    pub ego_car: EgoCarScene,
 
     /// Parked placeholder visibility
     #[Design(node = "#cluster/Parked")]
@@ -289,7 +289,7 @@ impl UiModel {
             camera_preview_visible: false,
             remaining_range: Default::default(),
             battery_level: Default::default(),
-            ego_car: false,
+            ego_car: EgoCarScene::Hidden,
             parked_placeholder_visible: false,
             driving_placeholder_visible: false,
             side_effects,

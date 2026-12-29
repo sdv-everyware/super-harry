@@ -22,11 +22,13 @@
 pub struct EgoCarState {
     /// Is the driver door open or closed?
     pub driver_door_open: bool,
+    /// Is the scene of the car on a display? Its renderer says so.
+    pub on_screen: bool,
 }
 
 /// Provide a default
 impl Default for EgoCarState {
     fn default() -> Self {
-        EgoCarState { driver_door_open: false }
+        EgoCarState { driver_door_open: false, on_screen: false }
     }
 }

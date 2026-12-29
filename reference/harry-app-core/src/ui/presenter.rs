@@ -18,6 +18,7 @@ use crate::audio::assets::AppAudioAsset;
 use crate::state::actions::CustomActions;
 use crate::state::app_state::{ActiveAlert, GuestState, State};
 use crate::state::side_effects::CustomSideEffects;
+use crate::ui::customizers::EgoCarScene;
 use crate::ui::ivi_model::{
     ButtonState, DotsSequenceVariant, HeartbeatIndicatorVariant, HeatLevelVariant,
 };
@@ -157,8 +158,13 @@ impl Presenter<State, UiModel> for UiModelPresenter {
             animation_name: resolve_override("#HAR-UI"),
         };
 
-        model.ego_car =
-            matches!(variant, HarUIStyle::ModernADAS | HarUIStyle::RetroADAS | HarUIStyle::Compact);
+        model.ego_car = if !state.ego_car.on_screen {
+            EgoCarScene::Hidden
+        } else if state.vehicle.speed == 0.0 {
+            EgoCarScene::Standing
+        } else {
+            EgoCarScene::Driving
+        };
 
         model.har_ui_wrapper_variant = state.settings.wrapper_variant.clone();
 
@@ -766,6 +772,44 @@ mod tests {
 
     fn make_anim_name(s: &str) -> AnimationName {
         AnimationName::from(s)
+    }
+
+    #[test]
+    fn the_scene_of_the_ego_car_asks_for_the_frames_it_needs() {
+        use customizations::{Customizer, UpdatePolicy};
+
+        let (tx_actions, _rx_actions) = mpsc::channel();
+        let (tx_side_effects, _rx_side_effects) = mpsc::channel();
+        let mut state = State::empty_state(
+            crate::state::timer::DelayedActions::new(
+                task_scheduler::TaskScheduler::default(),
+                tx_actions,
+            ),
+            crate::test_log::TestLog::default(),
+        );
+        let mut model = UiModel::new(
+            HashMap::new(),
+            tx_side_effects,
+            Arc::new(Mutex::new(HarryLocalizedContentProvider::default())),
+            None,
+            ImageContentData {
+                id: har_types::resources::ResourceToken::new(1, 3),
+                width: 10,
+                height: 10,
+            },
+        );
+        let mut policy = |on_screen: bool, speed: f32| {
+            harry::reducer::reducer(&mut state, CustomActions::EgoCarOnScreen(on_screen));
+            state.vehicle.speed = speed;
+            UiModelPresenter::present(&mut model, &state);
+            crate::ui::customizers::EgoCarCustomizer::default().format(model.ego_car).update_policy
+        };
+
+        assert_eq!(policy(true, 0.0), UpdatePolicy::UpdateInMillis(Duration::from_millis(33)));
+        assert_eq!(policy(true, 30.0), UpdatePolicy::NextFrame);
+        assert_eq!(policy(true, -3.0), UpdatePolicy::NextFrame);
+        assert_eq!(policy(false, 0.0), UpdatePolicy::Finished);
+        assert_eq!(policy(false, 30.0), UpdatePolicy::Finished);
     }
 
     #[test]

@@ -295,6 +295,141 @@ pub struct DisplayListEntry<'a> {
     pub interactive: bool,
 }
 
+/// Where the texts of a copied entry go, see `DisplayListEntry::copy_into`: the arena of
+/// another frame, or memory of their own.
+pub trait TextStore<'b> {
+    /// What storing a text can fail with.
+    type Error;
+    /// Stores `text`.
+    fn text(&mut self, text: &str) -> Result<std::borrow::Cow<'b, str>, Self::Error>;
+    /// Stores the runs of a styled text.
+    fn runs(
+        &mut self,
+        runs: &[StyledTextRunRef<'_>],
+    ) -> Result<std::borrow::Cow<'b, [StyledTextRunRef<'b>]>, Self::Error>;
+}
+
+/// A `TextStore` whose texts own their memory: the copy outlives the arena of its frame.
+pub struct OwnedTexts;
+
+impl TextStore<'static> for OwnedTexts {
+    type Error = std::convert::Infallible;
+
+    fn text(&mut self, text: &str) -> Result<std::borrow::Cow<'static, str>, Self::Error> {
+        Ok(std::borrow::Cow::Owned(text.to_string()))
+    }
+
+    fn runs(
+        &mut self,
+        runs: &[StyledTextRunRef<'_>],
+    ) -> Result<std::borrow::Cow<'static, [StyledTextRunRef<'static>]>, Self::Error> {
+        Ok(std::borrow::Cow::Owned(
+            runs.iter()
+                .map(|run| StyledTextRunRef {
+                    text: std::borrow::Cow::Owned(run.text.to_string()),
+                    style: run.style.clone(),
+                })
+                .collect(),
+        ))
+    }
+}
+
+impl DisplayListEntry<'_> {
+    /// A copy of the entry whose texts are in `store`, with its absolute bounds moved by
+    /// `shift`. A frame that draws a subtree as the frame before did copies the entries of
+    /// that frame into its own arena this way, instead of making them again.
+    pub fn copy_into<'b, S: TextStore<'b>>(
+        &self,
+        store: &mut S,
+        shift: (f32, f32),
+    ) -> Result<DisplayListEntry<'b>, S::Error> {
+        use DisplayListAppearance as A;
+        let appearance = match &self.appearance {
+            A::Rect { rect, style } => A::Rect { rect: *rect, style: style.clone() },
+            A::RoundedRect { rect, corner_radius, corner_smoothing, style } => A::RoundedRect {
+                rect: *rect,
+                corner_radius: *corner_radius,
+                corner_smoothing: *corner_smoothing,
+                style: style.clone(),
+            },
+            A::Text { area, text, style } => {
+                A::Text { area: *area, text: store.text(text)?, style: style.clone() }
+            }
+            A::StyledText { area, text, style } => {
+                A::StyledText { area: *area, text: store.runs(text)?, style: style.clone() }
+            }
+            A::Path { path, stroke, style } => {
+                A::Path { path: path.clone(), stroke: stroke.clone(), style: style.clone() }
+            }
+            A::VectorRect { path, stroke, corner_radius, style } => A::VectorRect {
+                path: path.clone(),
+                stroke: stroke.clone(),
+                corner_radius: *corner_radius,
+                style: style.clone(),
+            },
+            A::Arc {
+                path,
+                stroke,
+                stroke_cap,
+                start_angle_degrees,
+                sweep_angle_degrees,
+                inner_radius,
+                corner_radius,
+                style,
+            } => A::Arc {
+                path: path.clone(),
+                stroke: stroke.clone(),
+                stroke_cap: *stroke_cap,
+                start_angle_degrees: *start_angle_degrees,
+                sweep_angle_degrees: *sweep_angle_degrees,
+                inner_radius: *inner_radius,
+                corner_radius: *corner_radius,
+                style: style.clone(),
+            },
+            A::PushTransform3D { transform, level } => {
+                A::PushTransform3D { transform: transform.clone(), level: *level }
+            }
+            A::PopTransform3D { level } => A::PopTransform3D { level: *level },
+            A::PushClipRegion { clip_region, level } => {
+                A::PushClipRegion { clip_region: clip_region.clone(), level: *level }
+            }
+            A::PopClipRegion { level } => A::PopClipRegion { level: *level },
+            A::BeginPicture { id } => A::BeginPicture { id: *id },
+            A::EndPicture { id, content_hash } => {
+                A::EndPicture { id: *id, content_hash: *content_hash }
+            }
+            A::Image { name, width, height, fill, opacity } => A::Image {
+                name: *name,
+                width: *width,
+                height: *height,
+                fill: *fill,
+                opacity: *opacity,
+            },
+            A::PushMaskLayer { mask_layer, level } => {
+                A::PushMaskLayer { mask_layer: mask_layer.clone(), level: *level }
+            }
+            A::PopMaskLayer { level } => A::PopMaskLayer { level: *level },
+            A::ExternalImage { tag, rect, opacity } => {
+                A::ExternalImage { tag: store.text(tag)?, rect: *rect, opacity: *opacity }
+            }
+            A::DebugOutline { rect, color } => A::DebugOutline { rect: *rect, color: *color },
+        };
+        let mut absolute_bounds = self.absolute_bounds;
+        absolute_bounds.x += shift.0;
+        absolute_bounds.y += shift.1;
+        Ok(DisplayListEntry {
+            bounds: self.bounds,
+            absolute_bounds,
+            appearance,
+            name: match &self.name {
+                Some(name) => Some(store.text(name)?),
+                None => None,
+            },
+            interactive: self.interactive,
+        })
+    }
+}
+
 /// A collection of `DisplayListEntry` items representing the visual structure of a view.
 ///
 /// `DisplayList` serves as a container for drawing commands and visual elements that
